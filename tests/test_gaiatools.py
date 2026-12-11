@@ -15,11 +15,14 @@ from astropy.coordinates import SkyCoord
 from astropy.table import Table
 from astropy_healpix import HEALPix
 
-from vircampype.pipeline.errors import PipelineValueError
+from vircampype.pipeline.errors import PipelineError, PipelineValueError
 from vircampype.tools import gaiatools
 from vircampype.tools.gaiatools import (
+    _HTTPRangeFile,
+    _matching_row_groups,
     _region_ranges,
     _to_astropy,
+    download_gaia_cone,
     load_gaia_cone,
     select_gaia_references,
 )
@@ -637,6 +640,330 @@ class TestBuildMasterAstrometry(GaiaTreeCase):
 
     def test_no_warp(self):
         self.check(warp_gaia=False)
+
+
+class _FakeResponse:
+    """Minimal requests.Response stand-in for range and text GETs."""
+
+    def __init__(self, status_code: int, body: bytes = b"", headers=None):
+        self.status_code = status_code
+        self._body = body
+        self.headers = headers or {}
+        self.closed = False
+
+    @property
+    def text(self) -> str:
+        return self._body.decode("utf-8")
+
+    def iter_content(self, chunk_size: int = 65536):
+        for start in range(0, len(self._body), chunk_size):
+            yield self._body[start : start + chunk_size]
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeCDNSession:
+    """Serves a local ``GaiaSource/`` directory tree as an HTTP/Range CDN."""
+
+    def __init__(self, root: str, base_url: str = "https://cdn.example/gdr4"):
+        self.root = root
+        self.base_url = base_url.rstrip("/")
+        self.requests: list[tuple[str, str | None]] = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def get(self, url: str, headers=None, stream=False, timeout=None):
+        range_hdr = (headers or {}).get("Range")
+        self.requests.append((url, range_hdr))
+        prefix = self.base_url + "/"
+        if not url.startswith(prefix):
+            return _FakeResponse(404)
+        rel = url.removeprefix(prefix)
+        path = os.path.join(self.root, rel)
+        if not os.path.isfile(path):
+            return _FakeResponse(404)
+        with open(path, "rb") as stream_in:
+            data = stream_in.read()
+        if range_hdr is None:
+            return _FakeResponse(200, data)
+        span = range_hdr.removeprefix("bytes=")
+        start_s, end_s = span.split("-", 1)
+        start, end = int(start_s), int(end_s)
+        chunk = data[start : end + 1]
+        return _FakeResponse(
+            206,
+            chunk,
+            headers={"Content-Range": f"bytes {start}-{end}/{len(data)}"},
+        )
+
+
+class TestRemoteCDN(GaiaTreeCase):
+    """Online Gaia DR4 CDN fetch (HTTP byte-range Parquet reads + row-group pruning)."""
+
+    BASE_URL = "https://cdn.example/gdr4"
+
+    def test_remote_matches_local_cone(self):
+        rows = [
+            row(22.5, EDGE_DEC + 0.05, 1),
+            row(22.5, EDGE_DEC - 0.05, 2),
+            row(22.6, EDGE_DEC, 3),
+            row(200.0, -50.0, 4),  # far away, different region
+        ]
+        self.gaia(rows, n_files=2)
+        sc = SkyCoord(22.5, EDGE_DEC, unit="deg")
+        local = load_gaia_cone(self.root, sc, 0.2)
+        session = _FakeCDNSession(self.root, self.BASE_URL)
+        with mock.patch("requests.Session", return_value=session):
+            remote = download_gaia_cone(sc, 0.2, base_url=self.BASE_URL)
+        self.assertEqual(remote.colnames, local.colnames)
+        self.assertEqual(len(remote), len(local))
+        for name in local.colnames:
+            np.testing.assert_array_equal(
+                np.asarray(remote[name]), np.asarray(local[name])
+            )
+            self.assertEqual(remote[name].unit, local[name].unit)
+        # Only byte-range requests were used for Parquet files
+        parquet_reqs = [
+            r for u_req, r in session.requests if u_req.endswith(".parquet")
+        ]
+        self.assertTrue(parquet_reqs)
+        self.assertTrue(all(r and r.startswith("bytes=") for r in parquet_reqs))
+
+    def test_build_master_astrometry_online_default(self):
+        from tests.test_cube import make_test_setup
+        from vircampype.fits.common import FitsFiles
+        from vircampype.fits.images.sky import SkyImagesProcessed
+
+        ra0, dec0 = 150.0, 30.0
+        rows = [row(ra0 + 0.01 * k, dec0, k) for k in range(3)]
+        self.gaia(rows)
+        # local_gaia_catalog left as None (default online fetch)
+        setup = make_test_setup(self.root, warp_gaia=False, silent=True)
+        self.assertIsNone(setup.local_gaia_catalog)
+        center = SkyCoord(ra0, dec0, unit="deg")
+        corners = SkyCoord([ra0, ra0], [dec0 - 0.05, dec0 + 0.05], unit="deg")
+        session = _FakeCDNSession(self.root, gaiatools.GAIA_CDN_URL)
+        cls = SkyImagesProcessed
+        with (
+            mock.patch("requests.Session", return_value=session),
+            mock.patch.object(
+                cls, "centroid_all", mock.PropertyMock(return_value=center)
+            ),
+            mock.patch.object(
+                cls, "footprints_flat", mock.PropertyMock(return_value=corners)
+            ),
+            mock.patch.object(cls, "n_files", mock.PropertyMock(return_value=1)),
+        ):
+            cls(setup=setup, file_paths=[]).build_master_astrometry()
+        master = FitsFiles(setup=setup).get_master_astrometry()
+        self.assertEqual(len(master), 1)
+        self.assertEqual(master.headers_primary[0]["GAIAREL"], "DR4")
+
+    def test_row_group_pruning_dec_ra_wrap_pole_and_nulls(self):
+        path = os.path.join(self.root, "multi_rg.parquet")
+        groups = [
+            [row(10.0, -40.0, 1)],  # rg 0: far in dec
+            [row(180.0, 0.0, 2)],  # rg 1: far in ra
+            [row(359.95, 0.0, 3)],  # rg 2: near RA=0 wrap
+            [row(0.05, 0.0, 4)],  # rg 3: near RA=0 wrap
+            [row(120.0, 89.8, 5)],  # rg 4: near north pole
+            [row(0.02, -40.0, 6) | {"ra": None}],  # rg 5: null ra, far dec -> kept
+            [row(180.0, 0.0, 7) | {"dec": None}],  # rg 6: null dec, far ra -> kept
+            [
+                row(10.0, -0.8999999999999998, 8)
+            ],  # rg 7: float boundary at dec=-1.9, r=1
+        ]
+        writer = pq.ParquetWriter(path, GAIA_SCHEMA)
+        try:
+            for grp in groups:
+                writer.write_table(pa.Table.from_pylist(grp, schema=GAIA_SCHEMA))
+        finally:
+            writer.close()
+
+        pf = pq.ParquetFile(path)
+        # Cone centered at RA=0.0, Dec=0.0, radius=0.2 keeps wrap + both null groups
+        self.assertEqual(_matching_row_groups(pf, 0.0, 0.0, 0.2), [2, 3, 5, 6])
+        # Polar cone skips RA pruning and keeps polar + both null groups
+        self.assertEqual(_matching_row_groups(pf, 0.0, 89.9, 0.5), [4, 5, 6])
+        # Floating-point boundary: matches row filter (abs(dec - (-1.9)) <= 1.0)
+        self.assertIn(7, _matching_row_groups(pf, 10.0, -1.9, 1.0))
+
+    def test_http_retries_and_errors(self):
+        import requests
+
+        data = b"0123456789abcdef"
+        url = f"{self.BASE_URL}/GaiaSource/data/region=0/sector_001/x.parquet"
+        calls = []
+
+        class FlakySession:
+            def __init__(self, responses):
+                self._responses = list(responses)
+
+            def get(self, u_req, headers=None, stream=False, timeout=None):
+                calls.append((u_req, headers))
+                item = self._responses.pop(0)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+        # 503 then ConnectionError then 206 succeeds
+        sess = FlakySession(
+            [
+                _FakeResponse(503, headers={"Retry-After": "0"}),
+                requests.ConnectionError("reset"),
+                _FakeResponse(
+                    206, data[4:10], headers={"Content-Range": "bytes 4-9/16"}
+                ),
+            ]
+        )
+        with mock.patch.object(gaiatools.time, "sleep"):
+            rf = _HTTPRangeFile(sess, url, len(data))
+            rf.seek(4)
+            self.assertEqual(rf.read(6), data[4:10])
+            self.assertEqual(rf.tell(), 10)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0][1]["Accept-Encoding"], "identity")
+
+        # 404 fails immediately without retrying
+        calls.clear()
+        with self.assertRaisesRegex(PipelineError, "HTTP 404"):
+            _HTTPRangeFile(FlakySession([_FakeResponse(404)]), url, len(data)).read(4)
+        self.assertEqual(len(calls), 1)
+
+        # 200 OK (range ignored) fails without accepting the full body
+        with self.assertRaisesRegex(PipelineError, "byte-range"):
+            _HTTPRangeFile(
+                FlakySession([_FakeResponse(200, data)]), url, len(data)
+            ).read(4)
+
+        # Encoded range response (Content-Encoding != identity) is rejected
+        with self.assertRaisesRegex(PipelineError, "encoded byte-range"):
+            _HTTPRangeFile(
+                FlakySession(
+                    [
+                        _FakeResponse(
+                            206,
+                            data[:4],
+                            headers={
+                                "Content-Range": "bytes 0-3/16",
+                                "Content-Encoding": "gzip",
+                            },
+                        )
+                    ]
+                ),
+                url,
+                len(data),
+            ).read(4)
+
+        # Content-Range with '*' total is rejected
+        with self.assertRaisesRegex(PipelineError, "omits total file size"):
+            _HTTPRangeFile(
+                FlakySession(
+                    [
+                        _FakeResponse(
+                            206, data[:4], headers={"Content-Range": "bytes 0-3/*"}
+                        )
+                    ]
+                ),
+                url,
+                len(data),
+            ).read(4)
+
+        # Content-Range total mismatch raises PipelineValueError
+        with self.assertRaisesRegex(PipelineValueError, "inventory lists 16"):
+            _HTTPRangeFile(
+                FlakySession(
+                    [
+                        _FakeResponse(
+                            206, data[:4], headers={"Content-Range": "bytes 0-3/99"}
+                        )
+                    ]
+                ),
+                url,
+                len(data),
+            ).read(4)
+
+        # Single retry budget: alternating 503 and truncated bodies stop at max_attempts
+        calls.clear()
+        mixed = [
+            _FakeResponse(503, headers={"Retry-After": "0"}),
+            _FakeResponse(206, data[:2], headers={"Content-Range": "bytes 0-3/16"}),
+            _FakeResponse(503, headers={"Retry-After": "0"}),
+            _FakeResponse(206, data[:2], headers={"Content-Range": "bytes 0-3/16"}),
+        ]
+        with (
+            mock.patch.object(gaiatools.time, "sleep"),
+            self.assertRaisesRegex(PipelineError, "Truncated read"),
+        ):
+            _HTTPRangeFile(FlakySession(mixed), url, len(data), max_attempts=4).read(4)
+        self.assertEqual(len(calls), 4)
+
+        # Retry-After exceeding the max wait stops immediately (numeric and HTTP-date)
+        calls.clear()
+        with self.assertRaisesRegex(PipelineError, "Retry-After"):
+            _HTTPRangeFile(
+                FlakySession([_FakeResponse(429, headers={"Retry-After": "120"})]),
+                url,
+                len(data),
+            ).read(4)
+        self.assertEqual(len(calls), 1)
+        # HTTP-date Retry-After in the near past/present parses to 0s and retries
+        calls.clear()
+        past_date = "Wed, 21 Oct 2015 07:28:00 GMT"
+        sess_date = FlakySession(
+            [
+                _FakeResponse(429, headers={"Retry-After": past_date}),
+                _FakeResponse(206, data[:4], headers={"Content-Range": "bytes 0-3/16"}),
+            ]
+        )
+        with mock.patch.object(gaiatools.time, "sleep") as sleep_mock:
+            self.assertEqual(
+                _HTTPRangeFile(sess_date, url, len(data)).read(4), data[:4]
+            )
+            sleep_mock.assert_called_once_with(0.0)
+
+    def test_remote_inventory_validation(self):
+        self.gaia([row(45.0, 0.0)])
+        table_dir = os.path.join(self.root, "GaiaSource")
+        # Remove one region from _data_file_sizes.txt -> fails full-sky tiling check
+        path_sizes = os.path.join(table_dir, "_data_file_sizes.txt")
+        with open(path_sizes) as stream:
+            lines = [line for line in stream if "region=B/" not in line]
+        with open(path_sizes, "w") as stream:
+            stream.writelines(lines)
+        session = _FakeCDNSession(self.root, self.BASE_URL)
+        with (
+            mock.patch("requests.Session", return_value=session),
+            self.assertRaisesRegex(PipelineValueError, "do not tile the sky"),
+        ):
+            download_gaia_cone(
+                SkyCoord(45.0, 0.0, unit="deg"), 0.2, base_url=self.BASE_URL
+            )
+
+        # Path traversal in inventory is rejected
+        self.gaia([row(45.0, 0.0)])
+        path_md5 = os.path.join(table_dir, "_MD5SUM.txt")
+        with open(path_md5) as stream:
+            bad_md5 = stream.read().replace("sector_001/", "../sector_001/")
+        with open(path_md5, "w") as stream:
+            stream.write(bad_md5)
+        with open(path_sizes) as stream:
+            bad_sizes = stream.read().replace("sector_001/", "../sector_001/")
+        with open(path_sizes, "w") as stream:
+            stream.write(bad_sizes)
+        session = _FakeCDNSession(self.root, self.BASE_URL)
+        with (
+            mock.patch("requests.Session", return_value=session),
+            self.assertRaisesRegex(PipelineValueError, "Unsafe relative path"),
+        ):
+            download_gaia_cone(
+                SkyCoord(45.0, 0.0, unit="deg"), 0.2, base_url=self.BASE_URL
+            )
 
 
 if __name__ == "__main__":

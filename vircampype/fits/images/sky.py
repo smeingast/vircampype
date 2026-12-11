@@ -1465,7 +1465,7 @@ class SkyImagesProcessed(SkyImages):
         )
 
     def build_master_astrometry(self):
-        """Build the Gaia DR4 astrometric reference catalog from the local bulk tables."""
+        """Build the Gaia DR4 astrometric reference catalog (ESA CDN or local bulk tables)."""
         # Processing info
         print_header(header="MASTER-ASTROMETRY", right=None, silent=self.setup.silent)
 
@@ -1480,15 +1480,6 @@ class SkyImagesProcessed(SkyImages):
 
         # Check if the file is already there and skip if it is
         if not check_file_exists(file_path=outpath, silent=self.setup.silent):
-            # Gaia DR4 is only read from the local ESA bulk tables
-            root = self.setup.local_gaia_catalog
-            if root is None:
-                raise PipelineValueError(
-                    "local_gaia_catalog is not set; it must point to the Gaia DR4 "
-                    "full_tables directory (with GaiaSource/)",
-                    logger=log,
-                )
-
             # Print processing info
             message_calibration(
                 n_current=1,
@@ -1505,9 +1496,12 @@ class SkyImagesProcessed(SkyImages):
             )
             log.info(f"Gaia cone radius: {radius:.3f} deg")
 
-            # Read the cone and select reference stars (NSS rows are dropped)
+            # Read the cone (local bulk tables if set, else online from ESA DR4 CDN)
+            # and select reference stars (NSS rows are dropped)
             table = gaiatools.load_gaia_cone(
-                root=root, skycoord=self.centroid_all, radius=radius
+                root=self.setup.local_gaia_catalog,
+                skycoord=self.centroid_all,
+                radius=radius,
             )
             table, _ = gaiatools.select_gaia_references(
                 table, ruwe_max=self.setup.gaia_ruwe_max, ipd_max=gaiatools.IPD_MAX

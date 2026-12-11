@@ -17,9 +17,9 @@ An overview of the survey is given in [Meingast et al. 2023a](https://arxiv.org/
 
 - **Calibration pipeline**: bad pixel masks, per-channel linearity correction, dark subtraction, flat-fielding, gain tables
 - **Science pipeline**: sky subtraction, source masking (stars, halos and extended emission), destriping, background subtraction, NaN interpolation
-- **Astrometry**: SCAMP-based astrometric calibration against Gaia DR4 (read from a local copy of the ESA bulk tables), with proper motion propagation and optional header caching
+- **Astrometry**: SCAMP-based astrometric calibration against Gaia DR4, with proper motion propagation and optional header caching
 - **Photometry**: 2MASS-based photometric calibration with an illumination correction fitted to aperture-corrected magnitudes
-- **Local reference catalogs**: Gaia DR4 from the local ESA bulk tables (required); optional pre-downloaded 2MASS catalog to avoid online queries
+- **Local reference catalogs**: optional local Gaia DR4 and 2MASS catalogs to avoid online queries
 - **Coaddition**: SWarp-based resampling, stacking, and tile construction; optional single-exposure pawprint products
 - **Catalog building**: source catalogs and a Phase 3 source list (`<product>.sources.fits`, one table per detector for stacks and pawprints) for every tile, stack and pawprint product, with full RA/Dec position-error covariance (including the SCAMP cross-axis correlation)
 - **Completeness testing**: artificial star injection/recovery via SkyMaker and PSFEx to measure detection completeness as a function of magnitude
@@ -48,20 +48,10 @@ The following tools must be installed and available in `PATH`:
 
 **Important:** This pipeline requires a [modified SExtractor build](https://github.com/smeingast/sextractor/tree/feature/multi-seeing-class-star) that supports multi-seeing CLASS_STAR output. The upstream astromatic SExtractor will **not** work (classification runs for every source list). The pipeline verifies this at every start and will raise an error if the installed binary lacks multi-seeing support. The same fork (commit `5cb35ce`, pinned in the Dockerfile) adds the `WINPOS_SIGMAP` parameter used by `sex_winpos_cap`; with that option on, the pipeline checks for it at startup as well. The Docker image includes the correct build.
 
-### Gaia DR4 (local bulk tables)
-Science runs read Gaia DR4 from a local copy of the [ESA bulk download](https://cdn.gea.esac.esa.int/Gaia/gdr4/); there is no online fallback (VizieR has no DR4 table and the ESA TAP service caps anonymous queries at 50,000 rows). Keep the ESA layout under one directory and point `local_gaia_catalog` to it:
+### Gaia DR4
+Science runs fetch Gaia DR4 `GaiaSource` directly over HTTPS from the [ESA bulk archive](https://cdn.gea.esac.esa.int/Gaia/gdr4/) using HTTP byte-range requests. The loader reads the table inventories, the Parquet metadata of candidate HEALPix regions, and the 20 required columns from row groups whose bounds can overlap the field. No API key, account, or local catalog download is needed, and the Docker image works out of the box with network access.
 
-```
-full_tables/
-└── GaiaSource/                 # 2,813 Parquet files (~580 GB)
-    ├── _MD5SUM.txt
-    ├── _data_file_sizes.txt
-    └── data/region=<id>/sector_*/*.parquet
-```
-
-Only `GaiaSource/` is read; the other DR4 tables (e.g. `AllSourceAstrometry/`) are not needed.
-
-The pipeline reads only the files whose HEALPix regions overlap the field (plus 0.1 deg), streams them in batches, and refuses to run if the regions do not tile the sky or if a file listed in `_MD5SUM.txt` is missing or has the wrong size (an incomplete copy fails loud). For cluster or Docker runs the directory must be visible inside the containers at the path given in the config: mount the share that holds it on every node and, for `vircampype-cluster`, list it under `nas` (see [`cluster/README.md`](cluster/README.md)).
+If you prefer offline runs and already have a local copy of the ESA DR4 bulk tables, set `local_gaia_catalog` to the directory that holds `GaiaSource/` (`data/region=<id>/sector_*/*.parquet`, `_MD5SUM.txt`, and `_data_file_sizes.txt`; the other DR4 tables are not needed). Both the online and local paths verify that the HEALPix regions tile the sky, compare filenames across `_MD5SUM.txt` and `_data_file_sizes.txt`, and verify file sizes against `_data_file_sizes.txt` for the selected regions (MD5 digests are not recomputed).
 
 ---
 
@@ -114,8 +104,6 @@ qc_plots: true
 
 build_tile: true
 build_stacks: false
-
-local_gaia_catalog: /path/to/gaia_dr4/full_tables
 ```
 
 A separate setup file is needed for calibration data (the pipeline detects calibration runs when `name` contains `calibration`):
@@ -238,7 +226,7 @@ All parameters below are set in the YAML setup file. Default values are used whe
 | `photometric_error_background_beta` | `0.0084` | Coherent-background term `beta` of the inflation (calibrated on VISIONS H repeats) |
 | `photometric_error_background_dmax` | `8.0` | Aperture diameter (px) beyond which the `beta` term is held constant (largest calibrated aperture) |
 | `native_pixel_scale` | `0.337` | Native detector pixel scale (arcsec) used for the resampling ratio |
-| `local_gaia_catalog` | `null` | Gaia DR4 `full_tables` directory of the ESA bulk download (only `GaiaSource/` is read); required for science runs. A path to a Gaia FITS catalog (v3.1 and older) is rejected |
+| `local_gaia_catalog` | `null` | Optional local Gaia DR4 `full_tables` directory (only `GaiaSource/` is read). Default `null` fetches Gaia DR4 online from the ESA CDN; a single-file Gaia FITS catalog (v3.1 and older) is rejected |
 | `gaia_ruwe_max` | `1.4` | Gaia reference stars need `ruwe` below this value (`null` disables the cut; see [Gaia DR4 reference stars](#gaia-dr4-reference-stars)) |
 | `local_2mass_catalog` | `null` | Path to local 2MASS FITS catalog (skip Vizier download) |
 | `reference_mag_lo` / `reference_mag_hi` | `null` | Bright and faint 2MASS magnitude limits for the reference stars (band defaults if unset) |

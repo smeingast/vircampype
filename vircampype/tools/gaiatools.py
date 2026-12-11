@@ -1,14 +1,21 @@
-"""Gaia DR4 astrometric reference stars from the local ESA bulk Parquet tables.
+"""Gaia DR4 astrometric reference stars from the ESA bulk Parquet tables.
 
-``root`` is the DR4 ``full_tables`` directory; only its ``GaiaSource/`` table is read,
-in the ESA layout ``data/region=<id>/sector_*/*.parquet`` plus ``_MD5SUM.txt`` and
+The ``GaiaSource/`` table is read either from a local ``full_tables`` directory
+(``root``) or directly over HTTPS from the official ESA Gaia DR4 CDN
+(``GAIA_CDN_URL``, using HTTP byte-range requests so only the overlapping HEALPix
+regions and needed columns are transferred). Both paths share the ESA layout
+``data/region=<id>/sector_*/*.parquet`` plus ``_MD5SUM.txt`` and
 ``_data_file_sizes.txt``. A region id is one base-pixel character (0-9, A, B) followed
 by nested base-4 digits; it covers a range of HEALPix level-12 (nested) pixels, the
 pixel encoded in ``source_id >> 35``.
 """
 
+import datetime
+import email.utils
+import io
 import logging
 import os
+import time
 from typing import TYPE_CHECKING
 
 import astropy.units as u
@@ -17,7 +24,7 @@ from astropy.coordinates import SkyCoord
 from astropy.io import fits
 from astropy.table import Table
 
-from vircampype.pipeline.errors import PipelineValueError
+from vircampype.pipeline.errors import PipelineError, PipelineValueError
 
 # pyarrow and astropy-healpix are imported where the Parquet tables are read, so that
 # everything else (calibration, the cards and guards) runs without them
@@ -26,10 +33,12 @@ if TYPE_CHECKING:
     import pyarrow.parquet as pq
 
 __all__ = [
+    "GAIA_CDN_URL",
     "GAIA_RELEASE",
     "IPD_MAX",
     "check_gaia_cards",
     "check_resampled_gaia",
+    "download_gaia_cone",
     "gaia_cards",
     "is_masked",
     "load_gaia_cone",
@@ -38,6 +47,16 @@ __all__ = [
 
 # Gaia data release of the reference catalog (written to GAIAREL; DR3/DR4 guards)
 GAIA_RELEASE = "DR4"
+
+# Official ESA Gaia DR4 bulk Parquet CDN root (contains GaiaSource/)
+GAIA_CDN_URL = "https://cdn.gea.esac.esa.int/Gaia/gdr4"
+
+# HTTP retry settings for remote CDN reads
+_HTTP_TIMEOUT = (15, 60)  # (connect, read) seconds
+_HTTP_MAX_ATTEMPTS = 4
+_HTTP_RETRY_STATUSES = {429, 500, 502, 503, 504}
+_HTTP_BACKOFF_BASE = 1.0
+_HTTP_MAX_RETRY_WAIT = 30.0
 
 # Reference-star cut defaults, set by the DR4 cut study (2026-12-10; VIRCAM tiles, SCAMP hold-out residuals):
 # ipd < 5 needed (no cut was worse in all four tested tiles), ipd < 2 no better. Swapping NSS rows to their
@@ -110,18 +129,16 @@ _UNITS = {
 }
 
 
-def _region_ranges(table_dir: str) -> dict[str, tuple[int, int]]:
-    """Level-12 pixel range ``[start, stop)`` of every ``region=<id>`` folder.
+def _parse_region_ranges(
+    region_names: list[str], source: str
+) -> dict[str, tuple[int, int]]:
+    """Level-12 pixel range ``[start, stop)`` of every ``region=<id>`` name.
 
     Raises PipelineValueError for an unparsable region name or if the regions do not
     tile the ``12 * 4**12`` pixels of the sky exactly (e.g. an incomplete copy).
     """
-    path_data = os.path.join(table_dir, "data")
-    if not os.path.isdir(path_data):
-        raise PipelineValueError(f"Gaia data folder not found: '{path_data}'")
-
     ranges = {}
-    for name in os.listdir(path_data):
+    for name in region_names:
         if not name.startswith("region="):
             continue
         rid = name.removeprefix("region=")
@@ -132,9 +149,7 @@ def _region_ranges(table_dir: str) -> dict[str, tuple[int, int]]:
             or rid[0] not in _BASE_PIXELS
             or any(c not in "0123" for c in rid[1:])
         ):
-            raise PipelineValueError(
-                f"Cannot parse Gaia region '{name}' in {path_data}"
-            )
+            raise PipelineValueError(f"Cannot parse Gaia region '{name}' in {source}")
         index = _BASE_PIXELS.index(rid[0]) * 4**level + (
             int(rid[1:], 4) if level else 0
         )
@@ -146,16 +161,91 @@ def _region_ranges(table_dir: str) -> dict[str, tuple[int, int]]:
     for start, stop in sorted(ranges.values()):
         if start != edge:
             raise PipelineValueError(
-                f"Gaia regions in {path_data} do not tile the sky (gap or overlap at "
+                f"Gaia regions in {source} do not tile the sky (gap or overlap at "
                 f"level-12 pixel {edge}); incomplete copy?"
             )
         edge = stop
     if edge != _NPIX:
         raise PipelineValueError(
-            f"Gaia regions in {path_data} do not tile the sky (they end at level-12 "
+            f"Gaia regions in {source} do not tile the sky (they end at level-12 "
             f"pixel {edge} of {_NPIX}); incomplete copy?"
         )
     return ranges
+
+
+def _region_ranges(table_dir: str) -> dict[str, tuple[int, int]]:
+    """Level-12 pixel range ``[start, stop)`` of every ``region=<id>`` folder."""
+    path_data = os.path.join(table_dir, "data")
+    if not os.path.isdir(path_data):
+        raise PipelineValueError(f"Gaia data folder not found: '{path_data}'")
+    return _parse_region_ranges(os.listdir(path_data), path_data)
+
+
+def _parse_inventory(
+    md5_text: str,
+    sizes_text: str,
+    source_md5: str,
+    source_sizes: str,
+    regions: dict[str, tuple[int, int]],
+) -> list[tuple[int, int, str, int]]:
+    """Parse ``_MD5SUM.txt`` and ``_data_file_sizes.txt`` for the selected regions.
+
+    Returns ``(start, stop, rel_path, expected_size)`` per file. Raises
+    PipelineValueError if either inventory is malformed, misses a region, lists a
+    file twice, disagrees with the other inventory, or contains a path outside the
+    region folder.
+    """
+    listed = []
+    for line in md5_text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split(maxsplit=1)
+        if len(parts) != 2:
+            raise PipelineValueError(f"Malformed line in {source_md5}: {line!r}")
+        listed.append(parts[1].strip())
+
+    size_entries = []
+    for line in sizes_text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.rsplit(maxsplit=1)
+        if len(parts) != 2:
+            raise PipelineValueError(f"Malformed line in {source_sizes}: {line!r}")
+        rel = parts[0].strip()
+        try:
+            size = int(parts[1])
+        except ValueError as exc:
+            raise PipelineValueError(
+                f"Non-integer size in {source_sizes}: {line!r}"
+            ) from exc
+        if size < 0:
+            raise PipelineValueError(f"Negative size in {source_sizes}: {line!r}")
+        size_entries.append((rel, size))
+    sizes = dict(size_entries)
+
+    files = []
+    for rid, (start, stop) in sorted(regions.items()):
+        prefix = f"./data/region={rid}/"
+        in_md5 = [rel for rel in listed if rel.startswith(prefix)]
+        in_sizes = [rel for rel, _ in size_entries if rel.startswith(prefix)]
+        if not in_md5:
+            raise PipelineValueError(
+                f"No files listed in {source_md5} for region {rid}"
+            )
+        if len(set(in_md5)) != len(in_md5) or sorted(in_md5) != sorted(in_sizes):
+            raise PipelineValueError(
+                f"{source_md5} and {source_sizes} do not list the same files of "
+                f"region {rid} (once each); damaged inventory?"
+            )
+        for rel in sorted(in_md5):
+            if ".." in rel.split("/"):
+                raise PipelineValueError(
+                    f"Unsafe relative path in {source_md5}: {rel!r}"
+                )
+            files.append((start, stop, rel, sizes[rel]))
+    return files
 
 
 def _files_for_pixels(table_dir: str, pixels: np.ndarray) -> list[tuple[int, int, str]]:
@@ -181,39 +271,427 @@ def _files_for_pixels(table_dir: str, pixels: np.ndarray) -> list[tuple[int, int
         if not os.path.isfile(path):
             raise PipelineValueError(f"Gaia file inventory not found: '{path}'")
     with open(path_md5) as stream:
-        listed = [line.split(maxsplit=1)[1].strip() for line in stream if line.strip()]
+        md5_text = stream.read()
     with open(path_sizes) as stream:
-        size_lines = [line.rsplit(maxsplit=1) for line in stream if line.strip()]
-    sizes = {rel.strip(): int(size) for rel, size in size_lines}
+        sizes_text = stream.read()
 
+    entries = _parse_inventory(md5_text, sizes_text, path_md5, path_sizes, regions)
     files = []
-    for rid, (start, stop) in sorted(regions.items()):
-        prefix = f"./data/region={rid}/"
-        in_md5 = [rel for rel in listed if rel.startswith(prefix)]
-        in_sizes = [
-            rel.strip() for rel, _ in size_lines if rel.strip().startswith(prefix)
-        ]
-        if not in_md5:
-            raise PipelineValueError(f"No files listed in {path_md5} for region {rid}")
-        if len(set(in_md5)) != len(in_md5) or sorted(in_md5) != sorted(in_sizes):
+    for start, stop, rel, expected_size in entries:
+        path = os.path.normpath(os.path.join(table_dir, rel))
+        if not os.path.isfile(path):
+            raise PipelineValueError(f"Gaia file missing: '{path}'")
+        actual_size = os.path.getsize(path)
+        if actual_size != expected_size:
             raise PipelineValueError(
-                f"{path_md5} and {path_sizes} do not list the same files of region "
-                f"{rid} (once each); damaged inventory?"
+                f"Gaia file '{path}' has {actual_size} bytes, "
+                f"{path_sizes} lists {expected_size}; incomplete copy?"
             )
-        for rel in sorted(in_md5):
-            path = os.path.normpath(os.path.join(table_dir, rel))
-            if not os.path.isfile(path):
-                raise PipelineValueError(f"Gaia file missing: '{path}'")
-            if os.path.getsize(path) != sizes[rel]:
-                raise PipelineValueError(
-                    f"Gaia file '{path}' has {os.path.getsize(path)} bytes, "
-                    f"{path_sizes} lists {sizes[rel]}; incomplete copy?"
-                )
-            files.append((start, stop, path))
+        files.append((start, stop, path))
     return files
 
 
-def _open_parquet(path: str, columns: tuple[str, ...]) -> "pq.ParquetFile":
+def _retry_delay(attempt: int, retry_after: str | None = None, url: str = "") -> float:
+    """Seconds to wait before retry ``attempt`` (0-based).
+
+    Parses both numeric delta-seconds and HTTP-date ``Retry-After`` values (RFC
+    9110 §10.2.3). Raises PipelineError if the server requests a wait longer than
+    ``_HTTP_MAX_RETRY_WAIT``.
+    """
+    if retry_after is not None:
+        raw = retry_after.strip()
+        delay: float | None = None
+        try:
+            parsed_num = float(raw)
+            if np.isfinite(parsed_num) and parsed_num >= 0:
+                delay = parsed_num
+        except ValueError:
+            try:
+                dt = email.utils.parsedate_to_datetime(raw)
+            except (TypeError, ValueError):
+                dt = None
+            if dt is not None:
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=datetime.UTC)
+                delay = max(
+                    0.0, (dt - datetime.datetime.now(datetime.UTC)).total_seconds()
+                )
+        if delay is not None:
+            if delay > _HTTP_MAX_RETRY_WAIT:
+                raise PipelineError(
+                    f"Server requested Retry-After={delay:.0f}s for '{url}', "
+                    f"exceeding {_HTTP_MAX_RETRY_WAIT:.0f}s limit"
+                )
+            return delay
+    return _HTTP_BACKOFF_BASE * (2**attempt)
+
+
+def _http_get(
+    session,
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    stream: bool = False,
+    timeout: tuple[float, float] = _HTTP_TIMEOUT,
+    max_attempts: int = _HTTP_MAX_ATTEMPTS,
+):
+    """GET ``url`` with retries on transient network and HTTP errors."""
+    import requests
+
+    last_error: Exception | None = None
+    for attempt in range(max_attempts):
+        try:
+            resp = session.get(url, headers=headers, stream=stream, timeout=timeout)
+        except requests.RequestException as exc:
+            last_error = exc
+            if attempt + 1 < max_attempts:
+                time.sleep(_retry_delay(attempt, url=url))
+                continue
+            raise PipelineError(
+                f"Failed to fetch Gaia file '{url}' after {max_attempts} attempts: "
+                f"{exc}"
+            ) from exc
+
+        if resp.status_code in _HTTP_RETRY_STATUSES:
+            retry_after = resp.headers.get("Retry-After")
+            status = resp.status_code
+            resp.close()
+            if attempt + 1 < max_attempts:
+                time.sleep(_retry_delay(attempt, retry_after, url=url))
+                continue
+            raise PipelineError(
+                f"Failed to fetch Gaia file '{url}' after {max_attempts} attempts "
+                f"(HTTP {status})"
+            )
+
+        if resp.status_code >= 400:
+            status = resp.status_code
+            resp.close()
+            raise PipelineError(f"Failed to fetch Gaia file '{url}' (HTTP {status})")
+
+        return resp
+
+    raise PipelineError(f"Failed to fetch Gaia file '{url}': {last_error}")
+
+
+def _parse_content_range(header: str | None) -> tuple[int, int, int | None] | None:
+    """Parse an HTTP ``Content-Range: bytes start-end/total`` header."""
+    if not header:
+        return None
+    parts = header.strip().split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bytes" or "/" not in parts[1]:
+        return None
+    span, total_str = parts[1].split("/", 1)
+    if "-" not in span:
+        return None
+    try:
+        start_s, end_s = span.split("-", 1)
+        start, end = int(start_s), int(end_s)
+        total = None if total_str.strip() == "*" else int(total_str)
+    except ValueError:
+        return None
+    return start, end, total
+
+
+class _HTTPRangeFile(io.RawIOBase):
+    """Read-only seekable file backed by HTTP ``Range`` requests.
+
+    Used with ``pyarrow.parquet.ParquetFile(..., pre_buffer=False)`` and
+    ``iter_batches(..., use_threads=False)`` so only the Parquet footer and the
+    needed column chunks are transferred, on a single thread.
+    """
+
+    def __init__(
+        self,
+        session,
+        url: str,
+        size: int,
+        timeout: tuple[float, float] = _HTTP_TIMEOUT,
+        max_attempts: int = _HTTP_MAX_ATTEMPTS,
+    ):
+        self._session = session
+        self._url = url
+        self._size = size
+        self._timeout = timeout
+        self._max_attempts = max_attempts
+        self._pos = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self._pos
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if whence == io.SEEK_SET:
+            pos = offset
+        elif whence == io.SEEK_CUR:
+            pos = self._pos + offset
+        elif whence == io.SEEK_END:
+            pos = self._size + offset
+        else:
+            raise ValueError(f"Invalid whence: {whence}")
+        if pos < 0:
+            raise ValueError(f"Negative seek position: {pos}")
+        self._pos = pos
+        return pos
+
+    def _fetch_range(self, start: int, end: int) -> bytes:
+        import requests
+
+        expected = end - start + 1
+        # Ask for raw bytes so byte offsets match the uncompressed Parquet file
+        req_headers = {
+            "Range": f"bytes={start}-{end}",
+            "Accept-Encoding": "identity",
+        }
+        last_error: str | None = None
+        for attempt in range(self._max_attempts):
+            try:
+                resp = self._session.get(
+                    self._url,
+                    headers=req_headers,
+                    stream=True,
+                    timeout=self._timeout,
+                )
+            except requests.RequestException as exc:
+                last_error = str(exc)
+                if attempt + 1 < self._max_attempts:
+                    time.sleep(_retry_delay(attempt, url=self._url))
+                    continue
+                raise PipelineError(
+                    f"Failed to fetch Gaia file '{self._url}' after "
+                    f"{self._max_attempts} attempts: {exc}"
+                ) from exc
+
+            try:
+                if resp.status_code in _HTTP_RETRY_STATUSES:
+                    retry_after = resp.headers.get("Retry-After")
+                    status = resp.status_code
+                    last_error = f"HTTP {status}"
+                    if attempt + 1 < self._max_attempts:
+                        delay = _retry_delay(attempt, retry_after, url=self._url)
+                        resp.close()
+                        time.sleep(delay)
+                        continue
+                    raise PipelineError(
+                        f"Failed to fetch Gaia file '{self._url}' after "
+                        f"{self._max_attempts} attempts (HTTP {status})"
+                    )
+                if resp.status_code >= 400:
+                    raise PipelineError(
+                        f"Failed to fetch Gaia file '{self._url}' "
+                        f"(HTTP {resp.status_code})"
+                    )
+                if resp.status_code != 206:
+                    raise PipelineError(
+                        f"Server did not honor byte-range request for '{self._url}' "
+                        f"(HTTP {resp.status_code})"
+                    )
+                encoding = (resp.headers.get("Content-Encoding") or "").strip().lower()
+                if encoding and encoding != "identity":
+                    raise PipelineError(
+                        f"Server returned encoded byte-range response for "
+                        f"'{self._url}' (Content-Encoding: {encoding!r})"
+                    )
+                parsed = _parse_content_range(resp.headers.get("Content-Range"))
+                if parsed is None:
+                    raise PipelineError(
+                        f"Invalid Content-Range header for '{self._url}': "
+                        f"{resp.headers.get('Content-Range')!r}"
+                    )
+                r_start, r_end, r_total = parsed
+                if r_total is None:
+                    raise PipelineError(
+                        f"Content-Range for '{self._url}' omits total file size: "
+                        f"{resp.headers.get('Content-Range')!r}"
+                    )
+                if r_total != self._size:
+                    raise PipelineValueError(
+                        f"Remote Gaia file '{self._url}' has {r_total} bytes, "
+                        f"inventory lists {self._size}"
+                    )
+                if r_start != start or r_end != end:
+                    raise PipelineError(
+                        f"Unexpected Content-Range for '{self._url}': got "
+                        f"{r_start}-{r_end}, requested {start}-{end}"
+                    )
+                # Read at most expected + 1 bytes so a misbehaving server cannot
+                # stream the whole file into memory
+                chunks = []
+                got = 0
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    chunks.append(chunk)
+                    got += len(chunk)
+                    if got > expected:
+                        raise PipelineError(
+                            f"Response for '{self._url}' exceeded requested "
+                            f"{expected} bytes"
+                        )
+                data = b"".join(chunks)
+            except requests.RequestException as exc:
+                last_error = str(exc)
+                if attempt + 1 < self._max_attempts:
+                    time.sleep(_retry_delay(attempt, url=self._url))
+                    continue
+                raise PipelineError(
+                    f"Failed while reading '{self._url}' bytes {start}-{end}: {exc}"
+                ) from exc
+            finally:
+                resp.close()
+
+            if len(data) == expected:
+                return data
+            last_error = f"got {len(data)} of {expected} bytes"
+            if attempt + 1 < self._max_attempts:
+                time.sleep(_retry_delay(attempt, url=self._url))
+                continue
+            raise PipelineError(
+                f"Truncated read from '{self._url}' bytes {start}-{end}: {last_error}"
+            )
+
+        raise PipelineError(
+            f"Failed to read '{self._url}' bytes {start}-{end}: {last_error}"
+        )
+
+    def read(self, size: int | None = -1) -> bytes:
+        if self._pos >= self._size or size == 0:
+            return b""
+        if size is None or size < 0:
+            n = self._size - self._pos
+        else:
+            n = min(size, self._size - self._pos)
+        data = self._fetch_range(self._pos, self._pos + n - 1)
+        self._pos += len(data)
+        return data
+
+    def readinto(self, b) -> int:
+        data = self.read(len(b))
+        n = len(data)
+        b[:n] = data
+        return n
+
+
+def _files_for_pixels_remote(
+    base_url: str, pixels: np.ndarray, session
+) -> list[tuple[int, int, str, int]]:
+    """Remote Parquet file URLs and sizes for the regions holding ``pixels``.
+
+    Fetches ``_MD5SUM.txt`` and ``_data_file_sizes.txt`` from
+    ``<base_url>/GaiaSource/``, verifies that the listed regions tile the sky, and
+    returns ``(start, stop, url, expected_size)`` per overlapping file.
+    """
+    table_url = f"{base_url.rstrip('/')}/GaiaSource"
+    url_md5 = f"{table_url}/_MD5SUM.txt"
+    url_sizes = f"{table_url}/_data_file_sizes.txt"
+
+    resp_md5 = _http_get(session, url_md5)
+    try:
+        md5_text = resp_md5.text
+    finally:
+        resp_md5.close()
+
+    resp_sizes = _http_get(session, url_sizes)
+    try:
+        sizes_text = resp_sizes.text
+    finally:
+        resp_sizes.close()
+
+    # Extract region=<id> directory names from the size inventory and validate tiling
+    region_names = set()
+    for line in sizes_text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        rel = line.rsplit(maxsplit=1)[0].strip()
+        if rel.startswith("./data/"):
+            rest = rel.removeprefix("./data/")
+            first = rest.split("/", 1)[0]
+            if first.startswith("region="):
+                region_names.add(first)
+
+    ranges = _parse_region_ranges(sorted(region_names), url_sizes)
+    pixels = np.unique(np.asarray(pixels, dtype=np.int64))
+    regions = {
+        rid: (start, stop)
+        for rid, (start, stop) in ranges.items()
+        if np.searchsorted(pixels, start) < np.searchsorted(pixels, stop)
+    }
+    entries = _parse_inventory(md5_text, sizes_text, url_md5, url_sizes, regions)
+    return [
+        (start, stop, f"{table_url}/{rel.removeprefix('./')}", expected_size)
+        for start, stop, rel, expected_size in entries
+    ]
+
+
+def _matching_row_groups(
+    parquet: "pq.ParquetFile", ra0: float, dec0: float, radius: float
+) -> list[int]:
+    """Row-group indices whose ``ra``/``dec`` Parquet statistics can overlap the cone.
+
+    Row groups lacking finite min/max statistics or containing nulls are always kept
+    so the row-level validation still inspects them.
+    """
+    md = parquet.metadata
+    if md.num_row_groups == 0:
+        return []
+
+    rg0 = md.row_group(0)
+    col_idx = {rg0.column(j).path_in_schema: j for j in range(rg0.num_columns)}
+    dec_idx = col_idx.get("dec")
+    ra_idx = col_idx.get("ra")
+
+    # Exact spherical RA half-width (with a small margin), away from the poles
+    dra: float | None = None
+    if abs(dec0) + radius < 89.0:
+        ratio = np.sin(np.deg2rad(radius)) / np.cos(np.deg2rad(abs(dec0) + radius))
+        if ratio < 1.0:
+            candidate = float(np.rad2deg(np.arcsin(ratio))) + 0.01
+            if candidate < 180.0:
+                dra = candidate
+
+    keep = []
+    for i in range(md.num_row_groups):
+        rg = md.row_group(i)
+        # Retain any row group whose ra or dec lacks usable, null-free finite
+        # statistics so the row-level Null ra/dec check always sees it
+        if dec_idx is None or ra_idx is None:
+            keep.append(i)
+            continue
+        st_dec = rg.column(dec_idx).statistics
+        st_ra = rg.column(ra_idx).statistics
+        if any(
+            st is None
+            or not st.has_min_max
+            or st.null_count != 0
+            or not (np.isfinite(st.min) and np.isfinite(st.max))
+            for st in (st_dec, st_ra)
+        ):
+            keep.append(i)
+            continue
+        # Same subtraction as the row filter (np.abs(dec - dec0) <= radius)
+        if dec0 - st_dec.max > radius or st_dec.min - dec0 > radius:
+            continue
+        if dra is not None and 0.0 <= st_ra.min <= st_ra.max <= 360.0:
+            ra_lo, ra_hi = ra0 - dra, ra0 + dra
+            overlaps = any(
+                st_ra.min <= ra_hi + shift and st_ra.max >= ra_lo + shift
+                for shift in (-360.0, 0.0, 360.0)
+            )
+            if not overlaps:
+                continue
+        keep.append(i)
+    return keep
+
+
+def _open_parquet(
+    source, label: str, columns: tuple[str, ...], *, pre_buffer: bool = True
+) -> "pq.ParquetFile":
     """Open a Gaia Parquet file; raise PipelineValueError on a missing column or a
     ``source_id``, ``ra`` or ``dec`` that is not int64 / float64."""
     import pyarrow as pa
@@ -222,12 +700,12 @@ def _open_parquet(path: str, columns: tuple[str, ...]) -> "pq.ParquetFile":
     # Archive types of the identifying columns (IDs exceed 2**53; positions need
     # float64)
     types = {"source_id": pa.int64(), "ra": pa.float64(), "dec": pa.float64()}
-    parquet = pq.ParquetFile(path)
+    parquet = pq.ParquetFile(source, pre_buffer=pre_buffer)
     schema = parquet.schema_arrow
     missing = set(columns) - set(schema.names)
     if missing:
         raise PipelineValueError(
-            f"Gaia file '{path}' lacks columns: {', '.join(sorted(missing))}"
+            f"Gaia file '{label}' lacks columns: {', '.join(sorted(missing))}"
         )
     wrong = [
         f"{name} is {schema.field(name).type}"
@@ -235,7 +713,7 @@ def _open_parquet(path: str, columns: tuple[str, ...]) -> "pq.ParquetFile":
         if name in columns and schema.field(name).type != kind
     ]
     if wrong:
-        raise PipelineValueError(f"Gaia file '{path}': {', '.join(wrong)}")
+        raise PipelineValueError(f"Gaia file '{label}': {', '.join(wrong)}")
     return parquet
 
 
@@ -343,12 +821,23 @@ def check_resampled_gaia(
         check_gaia_cards(header, ruwe_max, f"Resampled pawprint '{path}'", hint)
 
 
-def load_gaia_cone(root: str, skycoord: SkyCoord, radius: float) -> Table:
+def load_gaia_cone(
+    root: str | None,
+    skycoord: SkyCoord,
+    radius: float,
+    *,
+    base_url: str = GAIA_CDN_URL,
+) -> Table:
     """All GaiaSource rows within ``radius`` degrees of ``skycoord``.
 
+    If ``root`` is given, reads from the local ``<root>/GaiaSource/`` bulk tables;
+    if ``root`` is ``None``, streams the needed columns over HTTPS from the ESA
+    Gaia DR4 CDN (``base_url``) using HTTP byte-range requests.
+
     Files are selected by the level-12 HEALPix pixels of the cone padded by 0.1 deg
-    (a few rows lie outside their region); rows are selected by their exact
-    separation. Files are streamed in batches, never read whole.
+    (a few rows lie outside their region); row groups outside the cone's RA/Dec
+    bounds are skipped and rows are selected by their exact separation. Files are
+    streamed in batches, never read whole.
 
     Returns the 20 columns of ``_GAIA_COLUMNS`` with units; nulls as in
     :func:`_to_astropy`. Raises PipelineValueError on a missing column, duplicate
@@ -358,27 +847,26 @@ def load_gaia_cone(root: str, skycoord: SkyCoord, radius: float) -> Table:
     from astropy_healpix import HEALPix
 
     log = logging.getLogger(__name__)
-    table_dir = os.path.join(root, "GaiaSource")
-
     center = skycoord.icrs
     ra0, dec0 = center.ra.deg, center.dec.deg
     hp = HEALPix(nside=2**_HEALPIX_LEVEL, order="nested")
     pixels = hp.cone_search_lonlat(center.ra, center.dec, (radius + _PAD_DEG) * u.deg)
-    files = _files_for_pixels(table_dir, pixels)
-    log.info(
-        f"Reading Gaia cone (ra {ra0:.4f}, dec {dec0:.4f}, radius {radius:.3f} deg) "
-        f"from {len(files)} GaiaSource files"
-    )
 
     sin2_half = np.sin(np.deg2rad(radius) / 2) ** 2
     batches = []
-    for _, _, path in files:
-        parquet = _open_parquet(path, _GAIA_COLUMNS)
+
+    def read_batches(parquet: "pq.ParquetFile", label: str, *, use_threads: bool):
+        row_groups = _matching_row_groups(parquet, ra0, dec0, radius)
+        if not row_groups:
+            return
         for batch in parquet.iter_batches(
-            batch_size=_BATCH_SIZE, columns=list(_GAIA_COLUMNS)
+            batch_size=_BATCH_SIZE,
+            row_groups=row_groups,
+            columns=list(_GAIA_COLUMNS),
+            use_threads=use_threads,
         ):
             if batch.column("ra").null_count or batch.column("dec").null_count:
-                raise PipelineValueError(f"Null ra/dec in Gaia file '{path}'")
+                raise PipelineValueError(f"Null ra/dec in Gaia file '{label}'")
             ra = batch.column("ra").to_numpy()
             dec = batch.column("dec").to_numpy()
 
@@ -394,6 +882,33 @@ def load_gaia_cone(root: str, skycoord: SkyCoord, radius: float) -> Table:
             keep[keep] = hav <= sin2_half
             if keep.any():
                 batches.append(batch.filter(pa.array(keep)))
+
+    if root is not None:
+        table_dir = os.path.join(root, "GaiaSource")
+        files = _files_for_pixels(table_dir, pixels)
+        log.info(
+            f"Reading Gaia {GAIA_RELEASE} cone (ra {ra0:.4f}, dec {dec0:.4f}, "
+            f"radius {radius:.3f} deg) from {len(files)} local GaiaSource files"
+        )
+        for _, _, path in files:
+            parquet = _open_parquet(path, path, _GAIA_COLUMNS)
+            read_batches(parquet, path, use_threads=True)
+    else:
+        import requests
+
+        with requests.Session() as session:
+            remote_files = _files_for_pixels_remote(base_url, pixels, session)
+            log.info(
+                f"Fetching Gaia {GAIA_RELEASE} cone (ra {ra0:.4f}, dec {dec0:.4f}, "
+                f"radius {radius:.3f} deg) from {len(remote_files)} ESA CDN "
+                f"GaiaSource files ({base_url})"
+            )
+            for _, _, url, size in remote_files:
+                with _HTTPRangeFile(session, url, size) as handle:
+                    parquet = _open_parquet(
+                        handle, url, _GAIA_COLUMNS, pre_buffer=False
+                    )
+                    read_batches(parquet, url, use_threads=False)
 
     if not batches:
         raise PipelineValueError(
@@ -412,6 +927,14 @@ def load_gaia_cone(root: str, skycoord: SkyCoord, radius: float) -> Table:
 
     log.info(f"Read {len(table)} Gaia sources")
     return table
+
+
+def download_gaia_cone(
+    skycoord: SkyCoord, radius: float, *, base_url: str = GAIA_CDN_URL
+) -> Table:
+    """Fetch Gaia DR4 ``GaiaSource`` rows within ``radius`` degrees of ``skycoord``
+    directly from the ESA CDN (shortcut for ``load_gaia_cone(None, ...)``)."""
+    return load_gaia_cone(None, skycoord, radius, base_url=base_url)
 
 
 def select_gaia_references(

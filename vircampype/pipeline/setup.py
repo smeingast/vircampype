@@ -112,8 +112,8 @@ class Setup:
     )
     gaia_ruwe_max: float | None = 1.4  # Max Gaia RUWE of reference stars; None: no cut
     local_gaia_catalog: str | None = (
-        None  # Gaia DR4 full_tables directory (only GaiaSource/ is read)
-        # of the ESA bulk download; required for science runs
+        None  # Optional local Gaia DR4 full_tables directory (only GaiaSource/ is
+        # read); None fetches online from the ESA DR4 CDN
     )
     scamp_cache_dir: str | None = (
         None  # Cache for SCAMP .ahead files (gaia_dr4/<name>/)

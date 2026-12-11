@@ -25,6 +25,7 @@ dependencies = [
     "rich >= 13",
     "pyarrow >= 18",
     "astropy-healpix >= 1.0",
+    "requests >= 2.28",
 ]
 
 [project.scripts]
