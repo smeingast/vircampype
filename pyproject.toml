@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vircampype"
-version = "3.1.0"
+version = "3.2.0"
 description = "Pipeline for processing VIRCAM data."
 requires-python = ">= 3.13"
 license = "MIT"
@@ -23,6 +23,8 @@ dependencies = [
     "joblib >= 1.5",
     "regions >= 0.10",
     "rich >= 13",
+    "pyarrow >= 18",
+    "astropy-healpix >= 1.0",
 ]
 
 [project.scripts]

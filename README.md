@@ -17,9 +17,9 @@ An overview of the survey is given in [Meingast et al. 2023a](https://arxiv.org/
 
 - **Calibration pipeline**: bad pixel masks, per-channel linearity correction, dark subtraction, flat-fielding, gain tables
 - **Science pipeline**: sky subtraction, source masking (stars, halos and extended emission), destriping, background subtraction, NaN interpolation
-- **Astrometry**: SCAMP-based astrometric calibration against Gaia, with proper motion propagation and optional header caching
+- **Astrometry**: SCAMP-based astrometric calibration against Gaia DR4 (read from a local copy of the ESA bulk tables), with proper motion propagation and optional header caching
 - **Photometry**: 2MASS-based photometric calibration with an illumination correction fitted to aperture-corrected magnitudes
-- **Local reference catalogs**: optional pre-downloaded Gaia and 2MASS catalogs to avoid online queries
+- **Local reference catalogs**: Gaia DR4 from the local ESA bulk tables (required); optional pre-downloaded 2MASS catalog to avoid online queries
 - **Coaddition**: SWarp-based resampling, stacking, and tile construction; optional single-exposure pawprint products
 - **Catalog building**: source catalogs and a Phase 3 source list (`<product>.sources.fits`, one table per detector for stacks and pawprints) for every tile, stack and pawprint product, with full RA/Dec position-error covariance (including the SCAMP cross-axis correlation)
 - **Completeness testing**: artificial star injection/recovery via SkyMaker and PSFEx to measure detection completeness as a function of magnitude
@@ -33,7 +33,7 @@ An overview of the survey is given in [Meingast et al. 2023a](https://arxiv.org/
 ## Requirements
 
 ### Python
-Python 3.13 or later is required. Python dependencies are declared in `pyproject.toml` and include numpy, scipy, astropy, scikit-learn, scikit-image, matplotlib, astroquery, pyyaml, joblib, regions, rich, and pillow.
+Python 3.13 or later is required. Python dependencies are declared in `pyproject.toml` and include numpy, scipy, astropy, astropy-healpix, pyarrow, scikit-learn, scikit-image, matplotlib, astroquery, pyyaml, joblib, regions, rich, and pillow.
 
 ### External tools
 The following tools must be installed and available in `PATH`:
@@ -47,6 +47,21 @@ The following tools must be installed and available in `PATH`:
 | [SkyMaker](https://github.com/astromatic/skymaker) | Artificial image generation (completeness testing) |
 
 **Important:** This pipeline requires a [modified SExtractor build](https://github.com/smeingast/sextractor/tree/feature/multi-seeing-class-star) that supports multi-seeing CLASS_STAR output. The upstream astromatic SExtractor will **not** work (classification runs for every source list). The pipeline verifies this at every start and will raise an error if the installed binary lacks multi-seeing support. The same fork (commit `5cb35ce`, pinned in the Dockerfile) adds the `WINPOS_SIGMAP` parameter used by `sex_winpos_cap`; with that option on, the pipeline checks for it at startup as well. The Docker image includes the correct build.
+
+### Gaia DR4 (local bulk tables)
+Science runs read Gaia DR4 from a local copy of the [ESA bulk download](https://cdn.gea.esac.esa.int/Gaia/gdr4/); there is no online fallback (VizieR has no DR4 table and the ESA TAP service caps anonymous queries at 50,000 rows). Keep the ESA layout under one directory and point `local_gaia_catalog` to it:
+
+```
+full_tables/
+└── GaiaSource/                 # 2,813 Parquet files (~580 GB)
+    ├── _MD5SUM.txt
+    ├── _data_file_sizes.txt
+    └── data/region=<id>/sector_*/*.parquet
+```
+
+Only `GaiaSource/` is read; the other DR4 tables (e.g. `AllSourceAstrometry/`) are not needed.
+
+The pipeline reads only the files whose HEALPix regions overlap the field (plus 0.1 deg), streams them in batches, and refuses to run if the regions do not tile the sky or if a file listed in `_MD5SUM.txt` is missing or has the wrong size (an incomplete copy fails loud). For cluster or Docker runs the directory must be visible inside the containers at the path given in the config: mount the share that holds it on every node and, for `vircampype-cluster`, list it under `nas` (see [`cluster/README.md`](cluster/README.md)).
 
 ---
 
@@ -99,6 +114,8 @@ qc_plots: true
 
 build_tile: true
 build_stacks: false
+
+local_gaia_catalog: /path/to/gaia_dr4/full_tables
 ```
 
 A separate setup file is needed for calibration data (the pipeline detects calibration runs when `name` contains `calibration`):
@@ -164,7 +181,7 @@ Processes raw science frames through to final co-added products:
 2. **Source masking** — builds per-exposure source masks: per detector plane, compact sources (1 px smoothed, > 3 sigma, halo disks for bright stars) plus extended emission (8x8 block medians minus a fitted plane, > 3 sigma), with BPM pixels excluded; 2MASS stars, bright galaxies and region masks are added
 3. **Master sky** — constructs sky frames from a sliding window of exposures
 4. **Final raw processing** — sky subtraction, destriping, background subtraction, NaN interpolation
-5. **Astrometry (SCAMP)** — astrometric calibration against Gaia DR3
+5. **Astrometry (SCAMP)** — astrometric calibration against Gaia DR4 (see [Gaia DR4 reference stars](#gaia-dr4-reference-stars))
 6. **Photometry (2MASS)** — photometric zero-point calibration, with a data-driven bright limit for the reference stars
 7. **Illumination correction** — variable or constant illumination correction map, fitted to aperture-corrected magnitudes (6 px aperture plus one 6 to 24 px aperture correction per exposure, `PYPE IC APCOR`)
 8. **Resampling (SWarp)** — resamples exposures to a common grid
@@ -221,11 +238,12 @@ All parameters below are set in the YAML setup file. Default values are used whe
 | `photometric_error_background_beta` | `0.0084` | Coherent-background term `beta` of the inflation (calibrated on VISIONS H repeats) |
 | `photometric_error_background_dmax` | `8.0` | Aperture diameter (px) beyond which the `beta` term is held constant (largest calibrated aperture) |
 | `native_pixel_scale` | `0.337` | Native detector pixel scale (arcsec) used for the resampling ratio |
-| `local_gaia_catalog` | `null` | Path to local Gaia FITS catalog (skip Vizier download) |
+| `local_gaia_catalog` | `null` | Gaia DR4 `full_tables` directory of the ESA bulk download (only `GaiaSource/` is read); required for science runs. A path to a Gaia FITS catalog (v3.1 and older) is rejected |
+| `gaia_ruwe_max` | `1.4` | Gaia reference stars need `ruwe` below this value (see [Gaia DR4 reference stars](#gaia-dr4-reference-stars)) |
 | `local_2mass_catalog` | `null` | Path to local 2MASS FITS catalog (skip Vizier download) |
 | `reference_mag_lo` / `reference_mag_hi` | `null` | Bright and faint 2MASS magnitude limits for the reference stars (band defaults if unset) |
 | `reference_mag_lo_auto` | `true` | Move the bright limit brighter where the data show no saturation or non-linearity: the offset to 2MASS of point sources in the first calibrated products is checked in 0.25 mag bins and the limit stops 0.25 mag before a 20 mmag departure (at most 2.25 mag brighter, never fainter than `reference_mag_lo`). Used for the zero points, the source list (`REFMAGLO`; the VISIONS release replaces brighter stars with 2MASS by magnitude alone; `FLAGS & 4`, the saturation bit, stays in `SFLG` but does not make `CFLG`/`QFLG` X), `MAGSAT` and QC (the illumination correction runs earlier and keeps the setup limit); stored in `temp/reference_mag_lo.json` and the catalogue headers (`PYPE REFMAG LO`) |
-| `scamp_cache_dir` | `null` | Directory for caching SCAMP `.ahead` header files |
+| `scamp_cache_dir` | `null` | Directory for caching SCAMP `.ahead` header files (in `<scamp_cache_dir>/gaia_dr4/<name>/`) |
 | `local_cache_dir` | `null` | Local directory for disposable temp (header cache, SWarp swap, completeness sub-tiles). Default `null` uses the system temp dir for caches/swap and `path_pype/<name>/temp` for completeness |
 | `sex_winpos_cap` | `false` | Cap SExtractor's windowed-centroid (WIN) window at the local stellar size in the tile catalogue (requires the fork's `WINPOS_SIGMAP`). SExtractor's window has `sigma = 2 FLUX_RADIUS / 2.35`, so extended sources get wide windows that pick up epoch-dependent PSF asymmetry and a spurious proper motion (CrA galaxies: +0.6 mas/yr); with the cap each window is `min(own, local stellar sigma)`, which removes the galaxy PM while stars move by ≤ 0.6 mas. Products: `WINVAR` (stellar window sigma², arcsec², 0 = unknown) in the detector HDUs of the per-pawprint statistics weights (written at tile level from the SCAMP catalogue and `.ahead`; mosaics read it through their statistics symlinks), `<tile>.winsig.fits` (sigma map, arcsec) and `<tile>.winsig.map.fits` (the SExtractor map, pixels) next to the coadd, and `WINPSMAP` in the tile catalogue header; the tile's class-star run uses the same map, so its WIN positions match the full catalogue. Enabling it on an existing reduction: reset the `photometry_tile` status and remove the tile `full` catalogue and everything derived from it (a catalogue made with the other setting raises); tiles need `WINVAR` before their mosaics |
 | `classification_n_seeing` | `32` | Number of SEEING_FWHM grid points for classification |
@@ -233,6 +251,13 @@ All parameters below are set in the YAML setup file. Default values are used whe
 | `mask_bright_galaxies` | `true` | Mask bright galaxies from de Vaucouleurs (1991) |
 | `pushover_user_key` | `null` | Pushover user key for pipeline completion/failure notifications |
 | `pushover_api_token` | `null` | Pushover API token for pipeline completion/failure notifications |
+
+### Gaia DR4 reference stars
+`MASTER-ASTROMETRY.fits.tab` is built from the GaiaSource rows within the field radius. The reference stars are the rows with `astrometry_origin = all_source_astrometry`, `astrometric_params = 95` (5-parameter solution), `unreliable_astrometry` false (null counts as unreliable), finite astrometry, errors and position-proper-motion correlations, a valid G flux, `ruwe < gaia_ruwe_max` and `ipd_frac_multi_peak < 5`. Rows whose final solution is a non-single-star (NSS) model often have no proper motion; they fail the `astrometry_origin` cut and are dropped (about 0.1-0.5% of the references). The cuts were tested on five VIRCAM tiles (epochs 2011-2021, 0.1-1.3 million references) with SCAMP residuals of hold-out stars, which were left out of the reference catalog. Replacing the NSS rows by their single-star solution from AllSourceAstrometry gave the same residuals as dropping them, so they are dropped. Without the `ipd` cut the residuals were larger in all four tiles tested; `ipd < 2` was not better than `ipd < 5`. `ruwe` limits from 1.2 to no cut gave no consistent improvement on the hold-out stars, so the default stays at 1.4. On the hold-out stars DR4 was not worse than DR3, and its residuals against the reference stars were smaller.
+
+The epoch is the Gaia `ref_epoch` (2017.5, a Julian year), taken from the data; the selected stars must share one epoch. With `warp_gaia` the positions are moved to the mean epoch of the exposures, and the position errors include the proper-motion errors and their correlation: `var = s_pos^2 + 2 rho s_pos s_pm dt + (s_pm dt)^2` per axis. The master's `EPOCH` card is a decimal year (UTC), like the image headers; the `obsdate` column is the same instant as a Julian year, which is what SCAMP reads.
+
+Provenance: the master carries `GAIAREL` (`DR4`), `GAIAEP` (Gaia epoch), `GAIARUWE`, `GAIAIPD` and `GAIANSS` (the cut; `GAIANSS = F`: NSS rows dropped); every SCAMP `.ahead` header carries `GAIAREL`, `GAIARUWE`, `GAIAIPD` and `GAIANSS`; tile, stack, pawprint and source-list primaries carry `ASTREF = 'GAIA-DR4'`. A master astrometry or an `.ahead` file (cached, left in a resumed run folder, or given as `external_headers`) whose cards do not match the current release and cut, or an incomplete `.ahead` file, stops the run; delete it to rebuild. A science run checks the master and the `.ahead` files in the run folder (processed and illumination-corrected) before any step is skipped by its status flag, and stops if the status says the astrometry is done but an `.ahead` file of the processed images is missing (not in an archived run, whose clean-up deletes them). A threshold that is switched off (`null`) is written as `NONE`. v3.1.0 has no such guard, so do not share `path_master_object` or `scamp_cache_dir` between v3.1 and v3.2 runs.
 
 ---
 

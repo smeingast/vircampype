@@ -1,5 +1,5 @@
-"""Tests for the Vizier query guard (tools/viziertools.py): the
-empty/failed-response handling added with the Gaia DR3 switch (e20fcf1d),
+"""Tests for the Vizier query guard (tools/viziertools.py, 2MASS only since Gaia
+DR4 is read from local files): the empty/failed-response handling (e20fcf1d),
 exercised with an injected fake querier - no network involved."""
 
 import unittest
@@ -33,10 +33,10 @@ class TestQueryVizierFirstTable(unittest.TestCase):
         table = Table({"ra": [1.0]})
         fake = FakeVizier(result=[table])
         out = _query_vizier_first_table(
-            fake, _COORD, radius=0.5, catalog="I/355/gaiadr3", name="Gaia DR3"
+            fake, _COORD, radius=0.5, catalog="II/246/out", name="2MASS"
         )
         self.assertIs(out, table)
-        self.assertEqual(fake.calls[0]["catalog"], "I/355/gaiadr3")
+        self.assertEqual(fake.calls[0]["catalog"], "II/246/out")
         self.assertIs(fake.calls[0]["cache"], False)
 
     def test_empty_result_raises_pipeline_error(self):
@@ -44,7 +44,7 @@ class TestQueryVizierFirstTable(unittest.TestCase):
             fake = FakeVizier(result=result)
             with self.assertRaises(PipelineValueError) as ctx:
                 _query_vizier_first_table(
-                    fake, _COORD, radius=0.5, catalog="cat", name="Gaia DR3"
+                    fake, _COORD, radius=0.5, catalog="cat", name="2MASS"
                 )
             self.assertIn("returned no table", str(ctx.exception))
 
@@ -52,7 +52,7 @@ class TestQueryVizierFirstTable(unittest.TestCase):
         fake = FakeVizier(exc=TimeoutError("CDS down"))
         with self.assertRaises(PipelineValueError) as ctx:
             _query_vizier_first_table(
-                fake, _COORD, radius=0.5, catalog="cat", name="Gaia DR3"
+                fake, _COORD, radius=0.5, catalog="cat", name="2MASS"
             )
         self.assertIn("query failed", str(ctx.exception))
 

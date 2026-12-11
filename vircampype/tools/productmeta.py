@@ -24,6 +24,7 @@ from astropy.io import fits
 import vircampype
 from vircampype.pipeline.errors import PipelineError, PipelineValueError
 from vircampype.tools import sdpcheck
+from vircampype.tools.gaiatools import GAIA_RELEASE
 
 log = logging.getLogger(__name__)
 
@@ -146,13 +147,14 @@ def obs_cards(headers: list[fits.Header], setup) -> list[Card]:
 
 
 def provenance_cards(setup) -> list[Card]:
-    """Software provenance: vircampype commit and Astromatic versions."""
+    """Provenance: vircampype commit, Astromatic versions, astrometric reference."""
     return [
         ("PROCCOMM", vircampype_commit(), "vircampype git commit"),
         ("SEXVERS", tool_version(setup.bin_sex), "SExtractor version"),
         ("SCAMPVER", tool_version(setup.bin_scamp), "SCAMP version"),
         ("SWARPVER", tool_version(setup.bin_swarp), "SWarp version"),
         ("PSFEXVER", tool_version(setup.bin_psfex), "PSFEx version"),
+        ("ASTREF", f"GAIA-{GAIA_RELEASE}", "Astrometric reference catalog"),
     ]
 
 

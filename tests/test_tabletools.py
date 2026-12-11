@@ -781,6 +781,7 @@ class TestSourceList(unittest.TestCase):
                     self.assertIn(key, primary)
                 for key in ("EQUINOX", "RADESYS", "PROV1", "PHOTIERR"):
                     self.assertIn(key, primary)
+                self.assertEqual(primary["ASTREF"], "GAIA-DR4")
                 self.assertNotIn("HIERARCH ESO INS FILT1 NAME", primary)
                 self.assertEqual(primary["PROV1"], "tiny.fits")
                 for header in (primary, table):

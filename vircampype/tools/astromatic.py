@@ -6,12 +6,15 @@ import numpy as np
 from astropy.io import fits
 from astropy.table import Table
 
+from vircampype.pipeline.errors import PipelineValueError
+from vircampype.tools.gaiatools import check_gaia_cards
 from vircampype.tools.systemtools import *
 
 __all__ = [
     "sextractor2imagehdr",
     "read_aheaders",
     "write_aheaders",
+    "check_ahead_gaia",
     "verify_sextractor_multi_seeing",
     "verify_sextractor_winpos_cap",
     "SextractorSetup",
@@ -55,7 +58,7 @@ def sextractor2imagehdr(path):
     return headers
 
 
-def read_aheaders(path: str):
+def read_aheaders(path: str, strict: bool = False):
     """
     Reads aheader files created by scamp into FITS header instances.
 
@@ -63,6 +66,9 @@ def read_aheaders(path: str):
     ----------
     path : str
         Path to aheader file
+    strict : bool, optional
+        Raise PipelineValueError if the file holds no header or its last header
+        has no closing END card (an incomplete file).
 
     Returns
     -------
@@ -95,6 +101,12 @@ def read_aheaders(path: str):
             cards.append(card)
 
     # Trailing cards without a closing END (defensive; scamp always writes it)
+    if strict and (cards or not headers):
+        raise PipelineValueError(
+            f"SCAMP header '{path}' is incomplete "
+            f"({'no closing END card' if cards else 'no headers'}). "
+            f"Delete it to re-solve."
+        )
     if cards:
         headers.append(fits.Header(cards))
 
@@ -121,9 +133,33 @@ def write_aheaders(headers: Iterable, path: str):
     # Join all extensions together
     ss = "\n".join(headers_str)
 
-    # Write to disk
-    with open(path, "w") as file:
+    # Write to a temporary file next to the target and move it into place, so that
+    # an interrupted write never leaves a truncated header file
+    path_part = f"{path}.part"
+    with open(path_part, "w") as file:
         file.write(ss)
+    os.replace(path_part, path)
+
+
+def check_ahead_gaia(
+    path: str, ruwe_max: float | None, n_headers: int | None = None
+) -> None:
+    """Raise PipelineValueError unless the .ahead file is a complete SCAMP solution
+    against this run's Gaia reference.
+
+    Every header must carry :func:`~vircampype.tools.gaiatools.gaia_cards` (release
+    and cut), the file must end with an END card and, if given, hold ``n_headers``
+    headers. Keeps solutions against another Gaia release or cut (cached, left in a
+    resumed run folder, or supplied as external headers) out of a run.
+    """
+    headers = read_aheaders(path, strict=True)
+    if n_headers not in (None, len(headers)):
+        raise PipelineValueError(
+            f"SCAMP header '{path}' is incomplete ({len(headers)} headers of "
+            f"{n_headers}). Delete it to re-solve."
+        )
+    for header in headers:
+        check_gaia_cards(header, ruwe_max, f"SCAMP header '{path}'")
 
 
 def verify_sextractor_winpos_cap(setup):

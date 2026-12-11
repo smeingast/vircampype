@@ -65,11 +65,13 @@ class TestHeaderCache(CollectionTestCase):
         self.assertEqual(first.headers_primary[0][MJD], 57000.0)
 
         # Poison the cached header while keeping the signature: a fresh
-        # instance must serve the (poisoned) cache, proving the hit.
+        # instance must serve the (poisoned) cache, proving the hit. Keys are full
+        # paths (same basenames in different folders must not share an entry).
+        key = first.paths_full[0]
         with shelve.open(first._path_header_db) as db:
-            entry = db["a.fits"]
+            entry = db[key]
             entry["headers"][0][MJD] = 12345.0
-            db["a.fits"] = entry
+            db[key] = entry
         fresh = FitsFiles(setup=self.setup, file_paths=[path])
         self.assertEqual(fresh.headers_primary[0][MJD], 12345.0)
 
@@ -93,13 +95,14 @@ class TestHeaderCache(CollectionTestCase):
         # they must fail the format check, be re-read, and be upgraded.
         path = write_fits(self.path("old.fits"), **{MJD: 57009.0})
         instance = FitsFiles(setup=self.setup, file_paths=[path])
+        key = instance.paths_full[0]
         with shelve.open(instance._path_header_db) as db:
-            db["old.fits"] = [fits.Header({MJD: 1.0})]
+            db[key] = [fits.Header({MJD: 1.0})]
 
         fresh = FitsFiles(setup=self.setup, file_paths=[path])
         self.assertEqual(fresh.headers_primary[0][MJD], 57009.0)
         with shelve.open(fresh._path_header_db) as db:
-            entry = db["old.fits"]
+            entry = db[key]
         self.assertIsInstance(entry, dict)
         self.assertIsNotNone(entry.get("sig"))
 

@@ -90,6 +90,7 @@ class TestObsCards(unittest.TestCase):
             "REFERENC": "2023A&A...673A..59M",
         }
         provenance = ["PROCCOMM", "SEXVERS", "SCAMPVER", "SWARPVER", "PSFEXVER"]
+        provenance += ["ASTREF"]
         self.assertEqual([key for key, _, _ in cards], list(expected) + provenance)
         values = as_dict(cards)
         for key, value in expected.items():
@@ -117,6 +118,7 @@ class TestObsCards(unittest.TestCase):
             cards = as_dict(provenance_cards(setup))
         vircampype_commit.cache_clear()
         self.assertEqual(cards["PROCCOMM"], "a" * 12)
+        self.assertEqual(cards["ASTREF"], "GAIA-DR4")
         self.assertEqual(tool_version("no_such_binary_xyz"), "unknown")
 
     def test_setup_record_written_without_tile(self):

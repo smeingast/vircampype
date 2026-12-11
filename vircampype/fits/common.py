@@ -11,8 +11,10 @@ import numpy as np
 from astropy.time import Time
 from joblib import Parallel, delayed
 
+from vircampype.pipeline.errors import PipelineFileNotFoundError, PipelineValueError
 from vircampype.pipeline.setup import Setup
 from vircampype.tools.fitstools import read_fits_headers
+from vircampype.tools.gaiatools import check_gaia_cards
 
 # Header shelve caches accumulate (one per tile, hash-keyed, never removed);
 # sweep anything untouched for two weeks. mtime updates on every write, so
@@ -208,9 +210,12 @@ class FitsFiles:
     def headers(self):
         """All FITS headers, lazily loaded and cached via shelve database.
 
-        Entries are keyed by basename but validated against the file's
-        ``(size, mtime)`` signature. A product regenerated under the same
-        basename (e.g. ``overwrite=True``, or a SCAMP re-solve that rewrites the
+        Entries are keyed by full path and validated against the file's
+        ``(size, mtime)`` signature. Full paths, because collections may hold files
+        with the same basename in different folders (e.g. a master in both master
+        directories), and basename keys would hand one file's headers to the other.
+        A product regenerated under the same path (e.g. ``overwrite=True``, or a
+        SCAMP re-solve that rewrites the
         merged ``.ahead``/header keywords such as GAIN/MJD/ASTRMSH/ASTCORR)
         therefore misses the cache and is re-read, instead of silently returning
         the stale header. Old bare-list entries fail the format check and are
@@ -226,7 +231,7 @@ class FitsFiles:
         # Split into reusable and missing/stale, preserving original order.
         missing_indices = []
         with shelve.open(self._path_header_db) as db:
-            for idx, key in enumerate(self.basenames):
+            for idx, key in enumerate(self.paths_full):
                 entry = db.get(key)
                 if not (
                     isinstance(entry, dict)
@@ -242,13 +247,13 @@ class FitsFiles:
                     delayed(read_fits_headers)(p) for p in missing_paths
                 )
                 for idx, fileheaders in zip(missing_indices, new_headers):
-                    db[self.basenames[idx]] = {
+                    db[self.paths_full[idx]] = {
                         "sig": signatures[idx],
                         "headers": fileheaders,
                     }
 
             # Assemble in original order
-            headers = [db[self.basenames[i]]["headers"] for i in range(self.n_files)]
+            headers = [db[path]["headers"] for path in self.paths_full]
 
         # Return all headers
         self._headers = headers
@@ -398,10 +403,10 @@ class FitsFiles:
 
         with shelve.open(self._path_header_db) as db:
             if idx_file is None:
-                for key in self.basenames:
+                for key in self.paths_full:
                     db.pop(key, None)
             else:
-                db.pop(self.basenames[idx_file], None)
+                db.pop(self.paths_full[idx_file], None)
 
     # =========================================================================== #
     # Some properties
@@ -742,7 +747,7 @@ class FitsFiles:
 
         Raises
         ------
-        ValueError
+        PipelineFileNotFoundError
             If no files are found.
 
         """
@@ -771,7 +776,7 @@ class FitsFiles:
 
         Raises
         ------
-        ValueError
+        PipelineFileNotFoundError
             If no files are found.
 
         """
@@ -784,7 +789,7 @@ class FitsFiles:
 
         # If there is nothing, issue error
         if len(paths) < 1:
-            raise ValueError("No master calibration tables found!")
+            raise PipelineFileNotFoundError("No master calibration tables found!")
 
         return MasterTables(setup=self.setup, file_paths=paths)
 
@@ -810,5 +815,27 @@ class FitsFiles:
         MasterAstrometry
             MasterAstrometry instance.
 
+        Raises
+        ------
+        PipelineValueError
+            If a master astrometry catalog was not made with the Gaia release and
+            reference cut of this run (``gaiatools.gaia_cards``), e.g. a DR3 master
+            of a v3.1 run folder, or if the master directories hold more than one
+            (SCAMP would use one of them unchecked).
+
         """
-        return self.get_master_tables().astrometry
+        master = self.get_master_tables().astrometry
+        unique = sorted({os.path.realpath(p) for p in master.paths_full})
+        if len(unique) > 1:
+            raise PipelineValueError(
+                f"More than one master astrometry: {', '.join(unique)}. Keep only "
+                f"the one in '{self.setup.folders['master_object']}'."
+            )
+        if len(unique) < len(master):
+            # The same file twice (both master directories are one folder)
+            master = master.__class__(setup=self.setup, file_paths=unique)
+        for path, header in zip(master.paths_full, master.headers_primary):
+            check_gaia_cards(
+                header, self.setup.gaia_ruwe_max, f"Master astrometry '{path}'"
+            )
+        return master

@@ -8,12 +8,14 @@ import resource
 import sys
 import time
 
+from vircampype.fits.common import FitsFiles
 from vircampype.fits.images.common import FitsImages
-from vircampype.pipeline.errors import PipelineValueError
+from vircampype.pipeline.errors import PipelineFileNotFoundError, PipelineValueError
 from vircampype.pipeline.logsetup import configure_logging, get_logger
 from vircampype.pipeline.setup import Setup
 from vircampype.pipeline.status import PipelineStatus
 from vircampype.tools.astromatic import (
+    check_ahead_gaia,
     verify_sextractor_multi_seeing,
     verify_sextractor_winpos_cap,
 )
@@ -23,6 +25,7 @@ from vircampype.tools.fitstools import (
     combine_mjd_images,
     compress_images,
 )
+from vircampype.tools.gaiatools import check_gaia_cards
 from vircampype.tools.messaging import print_end, print_stage_skip, print_start
 from vircampype.tools.systemtools import *
 
@@ -169,9 +172,12 @@ class Pipeline:
         self.status.save(path=self.path_status)
 
     def reset_status(self):
-        """Reset all pipeline status flags to False and persist."""
+        """Reset all pipeline status flags to False and persist (and drop the marker
+        of an archive, which would exempt the run from the resume checks)."""
         self.status.reset()
         self.status.save(path=self.path_status)
+        if os.path.isfile(self._path_archive_marker):
+            os.remove(self._path_archive_marker)
 
     # =========================================================================== #
     # Raw files
@@ -728,7 +734,7 @@ class Pipeline:
 
     @pipeline_step("master_astrometry", message="MASTER-ASTROMETRY")
     def build_master_astrometry(self):
-        """Download and store Gaia astrometric reference catalog."""
+        """Build and store Gaia astrometric reference catalog."""
         self.processed_basic_science.build_master_astrometry()
 
     @pipeline_step("master_weight_image", message="MASTER WEIGHT IMAGE")
@@ -748,6 +754,115 @@ class Pipeline:
         """Apply sky subtraction and final corrections to science images."""
         self.processed_basic_science.process_raw_final()
 
+    def check_gaia_reference(self):
+        """Raise unless the existing master astrometry and SCAMP headers of this run
+        were made with this run's Gaia reference (release and cut).
+
+        The status flags skip the master and SCAMP steps on a resumed run, so their
+        own checks would never see a master or ``.ahead`` from an older reduction
+        (e.g. Gaia DR3, v3.1). Products then get ``ASTREF`` of this release.
+
+        Until the pawprints are resampled, a run whose status says SCAMP (or the
+        illumination correction) is done must still hold all its ``.ahead`` (or
+        ``.ic.ahead``) files: the status skips the step that would notice, and
+        SWarp silently falls back to the image WCS without them. After resampling
+        the solutions live on in the resampled pawprints, whose detector headers
+        carry the Gaia cards (SWarp ``COPY_KEYWORDS``); a mosaic links only these.
+        All resampled pawprints present are checked, and after the resampling step
+        all must be present, with their weights and one detector per detector of
+        their exposure. Archiving deletes the ``.ahead`` files and pawprints; its
+        marker (written before the cleanup) exempts the run from their
+        completeness, so an interrupted archive can resume, but pawprints present
+        (e.g. restored for a rebuild) are always checked.
+        """
+        master = FitsFiles(setup=self.setup)
+        try:
+            n_master = len(master.get_master_astrometry())
+        except PipelineFileNotFoundError:
+            n_master = 0
+        if self.status.master_astrometry and n_master == 0:
+            raise PipelineValueError(
+                "Status says the master astrometry was built, but there is none; "
+                "reset the status from 'master_astrometry'",
+                logger=self.log,
+            )
+        # SCAMP solutions and their copies next to the illumination-corrected images
+        # (read by SWarp); each needs one header per data HDU of its image, if present
+        paths = sorted(
+            glob.glob(f"{self.setup.folders['processed_final']}*.ahead")
+            + glob.glob(f"{self.setup.folders['illumcorr']}*.ahead")
+        )
+        images = [path.removesuffix(".ahead") + ".fits" for path in paths]
+        present = [image for image in images if os.path.isfile(image)]
+        n_data_hdu = {}
+        if present:
+            files = FitsFiles(setup=self.setup, file_paths=present)
+            n_data_hdu = dict(zip(present, files.n_data_hdu))
+        for path, image in zip(paths, images):
+            check_ahead_gaia(
+                path, self.setup.gaia_ruwe_max, n_headers=n_data_hdu.get(image)
+            )
+        if self.status.archive:
+            return
+        # Every resampled pawprint present (tile run, mosaic links, or restored after
+        # an archive): Gaia cards in every detector header, its weight, and one
+        # detector per detector of its exposure. Kept pawprints of an unfinished
+        # step are checked again by the resampling.
+        paths = sorted(glob.glob(f"{self.setup.folders['resampled']}*.resamp.fits"))
+        if self.status.resampled:
+            hint = "Reprocess the run from scratch with this release (a mosaic: its tiles)."
+        else:
+            hint = "Delete it and its weight to rebuild them."
+        if paths:
+            files = FitsFiles(setup=self.setup, file_paths=paths)
+            n_exposure = {
+                os.path.abspath(path): n
+                for path, n in zip(self._paths_resampled, self.raw_science.n_data_hdu)
+            }
+            for path, headers in zip(files.paths_full, files.headers_data):
+                name = f"Resampled pawprint '{path}'"
+                for header in headers:
+                    check_gaia_cards(header, self.setup.gaia_ruwe_max, name, hint=hint)
+                if not os.path.isfile(path.removesuffix(".fits") + ".weight.fits"):
+                    raise PipelineValueError(
+                        f"{name} has no weight. {hint}", logger=self.log
+                    )
+                n = n_exposure.get(path)
+                if n is not None and len(headers) != n:
+                    raise PipelineValueError(
+                        f"{name} has {len(headers)} detectors, its exposure {n}. {hint}",
+                        logger=self.log,
+                    )
+        # Archiving deletes the .ahead files and pawprints; its marker (an
+        # interrupted or undone archive) exempts the run from their completeness
+        if os.path.isfile(self._path_archive_marker):
+            return
+        # Steps marked done must have left the files the next steps read: the .ahead
+        # files until resampling, then the resampled pawprints
+        required = []
+        if self.status.resampled:
+            required.append(("resampled", "resampled pawprints", self._paths_resampled))
+        else:
+            if self.status.astrometry:
+                required.append(
+                    ("astrometry", "SCAMP headers", self._paths_scamp_headers)
+                )
+            if self.status.illumcorr:
+                paths_ic = [
+                    path.removesuffix(".fits") + ".ahead"
+                    for path in self._paths_illumination_corrected
+                ]
+                required.append(("illumcorr", "SCAMP headers", paths_ic))
+        for step, kind, expected in required:
+            missing = [path for path in expected if not os.path.isfile(path)]
+            if missing:
+                raise PipelineValueError(
+                    f"Status says '{step}' is complete, but {len(missing)} of "
+                    f"{len(expected)} {kind} are missing (e.g. '{missing[0]}'); "
+                    f"reset the status from '{step}'",
+                    logger=self.log,
+                )
+
     @pipeline_step("astrometry", message="ASTROMETRY")
     def calibrate_astrometry(self):
         """Run SExtractor and SCAMP for astrometric calibration."""
@@ -762,6 +877,12 @@ class Pipeline:
                     f"Not enough external headers present ({nehdr}/{nfproc})",
                     logger=self.log,
                 )
+            # External headers must be complete solutions (one header per detector)
+            # against this run's Gaia reference
+            for path, n in zip(
+                self._paths_scamp_headers, self.processed_science_final.n_data_hdu
+            ):
+                check_ahead_gaia(path, self.setup.gaia_ruwe_max, n_headers=n)
         else:
             self.sources_processed_final_scamp.scamp()
 
@@ -1341,6 +1462,9 @@ class Pipeline:
             (self.setup.folders["processed_final"], "*.fits"),
             (self.setup.folders["processed_final"], "*.fits.tab"),
             (self.setup.folders["processed_final"], "*.ahead"),
+            # Science pawprints before their weights: an interrupted cleanup
+            # leaves no pawprint without its weight (check_gaia_reference)
+            (self.setup.folders["resampled"], "*.resamp.fits"),
             (self.setup.folders["resampled"], "*"),
             (self.setup.folders["statistics"], "*"),
         ]
@@ -1359,14 +1483,24 @@ class Pipeline:
         )
         clean_directory(self.setup.folders["temp"])
 
+    @property
+    def _path_archive_marker(self) -> str:
+        """Exists while archiving runs (and after an interrupted archive)."""
+        return f"{self.setup.folders['temp']}archive_in_progress"
+
     @pipeline_step("archive", message="ARCHIVING")
     def archive(self):
         """Run a shallow clean and compress all remaining FITS images.
 
         Delivered products (primary header with PRODCATG) are never compressed.
+        A marker file is written before the cleanup and stays: the cleanup deletes
+        files that ``check_gaia_reference`` would otherwise require when an
+        interrupted archive resumes (or the run is unarchived). ``reset_status``
+        removes it.
         """
         from astropy.io import fits
 
+        open(self._path_archive_marker, "w").close()
         self.shallow_clean()
 
         # Find all remaining FITS files (recursive), except the products
@@ -1443,6 +1577,10 @@ class Pipeline:
     @_notify_on_completion
     def process_science(self):
         """Sequentially process science data."""
+
+        # Before any status flag can skip a step: refuse to resume a reduction whose
+        # astrometry was made with another Gaia release or cut
+        self.check_gaia_reference()
 
         # Basic processing
         self.process_raw_basic()

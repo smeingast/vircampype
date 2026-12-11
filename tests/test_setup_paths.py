@@ -46,6 +46,38 @@ class TestLocalCacheRouting(unittest.TestCase):
             self.assertTrue(setup.folders[key].startswith(setup.path_pype), msg=key)
 
 
+class TestGaiaPaths(unittest.TestCase):
+    """local_gaia_catalog is the Gaia DR4 full_tables directory; the SCAMP header
+    cache is namespaced by Gaia release."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+
+    def test_full_tables_directory_accepted(self):
+        root = os.path.join(self._tmp.name, "full_tables")
+        os.makedirs(os.path.join(root, "GaiaSource", "data"))
+        setup = make_test_setup(self._tmp.name, local_gaia_catalog=root)
+        self.assertEqual(setup.local_gaia_catalog, root)
+
+    def test_dr3_fits_catalog_raises(self):
+        path = os.path.join(self._tmp.name, "gaia_dr3.fits")
+        open(path, "w").close()
+        with self.assertRaisesRegex(PipelineValueError, "full_tables"):
+            make_test_setup(self._tmp.name, local_gaia_catalog=path)
+
+    def test_directory_without_gaiasource_raises(self):
+        with self.assertRaisesRegex(PipelineValueError, "GaiaSource/data"):
+            make_test_setup(self._tmp.name, local_gaia_catalog=self._tmp.name)
+
+    def test_scamp_cache_namespace(self):
+        cache = os.path.join(self._tmp.name, "scamp")
+        setup = make_test_setup(self._tmp.name, scamp_cache_dir=cache)
+        expected = os.path.join(cache, "gaia_dr4", "TestSetup", "")
+        self.assertEqual(setup.scamp_cache_dir, expected)
+        self.assertTrue(os.path.isdir(expected))
+
+
 class TestSetupToDictPaths(unittest.TestCase):
     """to_dict must drop machine-local location paths but keep input-data
     provenance paths as basenames, so no local directory leaks into headers."""
@@ -61,7 +93,7 @@ class TestSetupToDictPaths(unittest.TestCase):
         s.path_master_common = "/nas/master/"
         s.path_master_object = "/nas/obj/"
         s.scamp_cache_dir = "/local/scamp/"
-        s.local_gaia_catalog = "/data/refcats/gaia_dr3.fits"
+        s.local_gaia_catalog = "/data/Gaia/DR4/full_tables/"
         s.local_2mass_catalog = "/data/refcats/2mass.fits"
         s.sex_detection_image_path = "/data/det/detection.fits"
         d = s.to_dict
@@ -77,7 +109,7 @@ class TestSetupToDictPaths(unittest.TestCase):
         ):
             self.assertNotIn(key, d, msg=key)
         # Input-data provenance paths survive as basenames
-        self.assertEqual(d["local_gaia_catalog"], "gaia_dr3.fits")
+        self.assertEqual(d["local_gaia_catalog"], "full_tables")
         self.assertEqual(d["local_2mass_catalog"], "2mass.fits")
         self.assertEqual(d["sex_detection_image_path"], "detection.fits")
         # No absolute path remains anywhere in the dumped setup

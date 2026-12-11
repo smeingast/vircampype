@@ -25,6 +25,7 @@ from vircampype.fits.tables.sources import SourceCatalogs
 from vircampype.pipeline.errors import PipelineFileNotFoundError, PipelineValueError
 from vircampype.tools.astromatic import *
 from vircampype.tools.fitstools import *
+from vircampype.tools.gaiatools import gaia_cards
 from vircampype.tools.imagetools import *
 from vircampype.tools.mathtools import *
 from vircampype.tools.messaging import *
@@ -70,6 +71,8 @@ def _strip_flxscale_from_ahead(path_ahead: str) -> None:
     """Remove SCAMP's FLXSCALE=0 cards (SOLVE_PHOTOM N): SWarp's default
     FSCALE_KEYWORD is FLXSCALE and would multiply images by zero."""
     headers = read_aheaders(path_ahead)
+    if not any("FLXSCALE" in hdr for hdr in headers):
+        return
     for hdr in headers:
         hdr.remove("FLXSCALE", ignore_missing=True, remove_all=True)
     write_aheaders(headers, path_ahead)
@@ -207,24 +210,33 @@ class SextractorCatalogs(SourceCatalogs):
         # Construct XML path
         path_xml = f"{self.setup.folders['qc_astrometry']}scamp.xml"
 
-        # Restore cached .ahead files if available
+        # Restore cached .ahead files if available; every .ahead must be a complete
+        # solution (one header per detector) against this run's Gaia reference
         ahead_paths = self._scamp_header_paths(joined=False)
+        n_headers = [len(hdus) for hdus in self.iter_data_hdu]
+        ruwe_max = self.setup.gaia_ruwe_max
+        # (all are checked before any is restored)
         if self.setup.scamp_cache_dir is not None:
-            n_restored = 0
-            for ap in ahead_paths:
+            restore = []
+            for ap, n in zip(ahead_paths, n_headers):
                 cached = os.path.join(self.setup.scamp_cache_dir, os.path.basename(ap))
                 if os.path.isfile(cached) and not os.path.isfile(ap):
-                    rsync_file(cached, ap)
-                    log.info(f"Restored cached ahead file: {os.path.basename(ap)}")
-                    n_restored += 1
-            if n_restored > 0:
+                    check_ahead_gaia(cached, ruwe_max, n_headers=n)
+                    restore.append((cached, ap))
+            for cached, ap in restore:
+                rsync_file(cached, ap)
+                log.info(f"Restored cached ahead file: {os.path.basename(ap)}")
+            if restore:
                 log.info(
-                    f"Restored {n_restored} cached scamp headers "
+                    f"Restored {len(restore)} cached scamp headers "
                     f"from {self.setup.scamp_cache_dir}"
                 )
 
         # Check for external headers
         ehdrs = [os.path.isfile(p) for p in ahead_paths]
+        for ap, n, present in zip(ahead_paths, n_headers, ehdrs):
+            if present:
+                check_ahead_gaia(ap, ruwe_max, n_headers=n)
 
         # If already available, skip
         if np.sum(ehdrs) == len(self):
@@ -345,10 +357,19 @@ class SextractorCatalogs(SourceCatalogs):
                 f"{astrrms_hsn[1] * 3_600_000:.1f} mas"
             )
 
-        for ap in ahead_paths:
-            if not os.path.isfile(ap):
-                continue
-            headers = read_aheaders(ap)
+        # SCAMP must have written a complete .ahead for every catalog
+        missing = [ap for ap in ahead_paths if not os.path.isfile(ap)]
+        if missing:
+            raise PipelineValueError(
+                f"SCAMP wrote no header for {len(missing)} of {len(ahead_paths)} "
+                f"catalogs (e.g. '{missing[0]}')"
+            )
+        for ap, n in zip(ahead_paths, n_headers):
+            headers = read_aheaders(ap, strict=True)
+            if len(headers) != n:
+                raise PipelineValueError(
+                    f"SCAMP header '{ap}' has {len(headers)} headers, expected {n}"
+                )
             for hdr in headers:
                 # SCAMP writes FLXSCALE=0 with SOLVE_PHOTOM N; drop the trap
                 hdr.remove("FLXSCALE", ignore_missing=True, remove_all=True)
@@ -357,6 +378,8 @@ class SextractorCatalogs(SourceCatalogs):
                     radec_correlation,
                     "RA/Dec astrometric correlation (group r_eff)",
                 )
+                for key, value, comment in gaia_cards(self.setup.gaia_ruwe_max):
+                    hdr.set(key, value, comment)
                 if astrrms_hsn is not None:
                     hdr.set(
                         "ASTRMSH1",
@@ -373,8 +396,7 @@ class SextractorCatalogs(SourceCatalogs):
         # Cache .ahead files for future reprocessing (now carrying ASTCORR)
         if self.setup.scamp_cache_dir is not None:
             for ap in ahead_paths:
-                if os.path.isfile(ap):
-                    rsync_file(ap, self.setup.scamp_cache_dir)
+                rsync_file(ap, self.setup.scamp_cache_dir)
             # Cache scamp.xml alongside the .ahead so the solution metadata (high-S/N
             # RMS floor, RA/Dec correlation) travels with the cached solution. The live
             # copy stays in qc/astrometry for diagnostics.
@@ -2018,6 +2040,14 @@ class PhotometricCalibratedSextractorCatalogs(AstrometricCalibratedSextractorCat
         log = logging.getLogger(__name__)
         log.info(f"Building statistics tables for {self.n_files} files")
         tstart = time.time()
+
+        # Gaia guard, outside the fallback try/except of the floor below: a master
+        # astrometry made with another Gaia release or cut stops the run; only
+        # without any master table does the floor fall back to flat SCAMP
+        try:
+            self.get_master_astrometry()
+        except PipelineFileNotFoundError:
+            log.warning("No master tables: the astrometric floor stays flat SCAMP")
 
         for idx_file in range(self.n_files):
             # Create output path

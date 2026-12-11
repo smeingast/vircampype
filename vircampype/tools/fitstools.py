@@ -5,6 +5,7 @@ import time
 import warnings
 from pathlib import Path
 
+import astropy.units as u
 import numpy as np
 from astropy.coordinates import SkyCoord
 from astropy.io import fits
@@ -12,7 +13,9 @@ from astropy.io.fits.verify import VerifyWarning
 from astropy.table import Table
 from astropy.time import Time
 
+from vircampype.pipeline.errors import PipelineValueError
 from vircampype.pipeline.misc import *
+from vircampype.tools.gaiatools import is_masked
 from vircampype.tools.messaging import print_header, print_message
 from vircampype.tools.miscellaneous import *
 from vircampype.tools.systemtools import (
@@ -825,8 +828,9 @@ def compress_images(
 def make_gaia_refcat(
     table_in: Table,
     path_ldac_out: str,
-    epoch_in: int | float = 2016.0,
-    epoch_out: int | float | None = None,
+    epoch_in: float,
+    epoch_out: float | None = None,
+    key_source_id: str = "source_id",
     key_ra: str = "ra",
     key_ra_error: str = "ra_error",
     key_dec: str = "dec",
@@ -835,61 +839,41 @@ def make_gaia_refcat(
     key_pmra_error: str = "pmra_error",
     key_pmdec: str = "pmdec",
     key_pmdec_error: str = "pmdec_error",
-    key_ruwe: str = "ruwe",
-    ruwe_max: float = 1.5,
-    key_gmag: str = "mag",
-    key_gflux: str = "flux",
-    key_gflux_error: str = "flux_error",
+    key_ra_pmra_corr: str = "ra_pmra_corr",
+    key_dec_pmdec_corr: str = "dec_pmdec_corr",
+    key_gmag: str = "phot_g_mean_mag",
+    key_gflux: str = "phot_g_mean_flux",
+    key_gflux_error: str = "phot_g_mean_flux_error",
     cache_dir: str | None = None,
 ) -> Table:
     """
     Build an astrometric reference catalogue in LDAC format from Gaia data.
 
-    Sources with non-finite positions, fluxes, or proper motions, or with
-    RUWE >= ``ruwe_max``, are removed. Coordinates are optionally propagated
-    to a target epoch via proper motion before writing.
+    The input must already be the selected reference stars
+    (:func:`vircampype.tools.gaiatools.select_gaia_references`); a masked or
+    non-finite value, a non-positive error or flux, or ``|corr| > 1`` raises.
+    Coordinates are optionally propagated to a target epoch via proper motion
+    before writing; ``obsdate`` is that epoch as a Julian year (SCAMP convention).
 
     Parameters
     ----------
     table_in : Table
-        Input Gaia catalogue table.
+        Input Gaia table (archive column names, values in deg, mas, mas/yr).
     path_ldac_out : str
         Output path for the LDAC FITS catalogue.
-    epoch_in : int or float, optional
-        Decimal year epoch of the input catalogue. Default is 2016.0.
-    epoch_out : int or float, optional
-        Target decimal year epoch. If given, coordinates are propagated
-        via proper motion. If ``None``, no propagation is applied.
-    key_ra : str, optional
-        Column name for right ascension. Default is ``"ra"``.
-    key_ra_error : str, optional
-        Column name for RA uncertainty. Default is ``"ra_error"``.
-    key_dec : str, optional
-        Column name for declination. Default is ``"dec"``.
-    key_dec_error : str, optional
-        Column name for Dec uncertainty. Default is ``"dec_error"``.
-    key_pmra : str, optional
-        Column name for proper motion in RA * cos(Dec). Default is ``"pmra"``.
-    key_pmra_error : str, optional
-        Column name for proper motion RA uncertainty. Default is
-        ``"pmra_error"``.
-    key_pmdec : str, optional
-        Column name for proper motion in Dec. Default is ``"pmdec"``.
-    key_pmdec_error : str, optional
-        Column name for proper motion Dec uncertainty. Default is
-        ``"pmdec_error"``.
-    key_ruwe : str, optional
-        Column name for RUWE. Default is ``"ruwe"``.
-    ruwe_max : float, optional
-        Maximum RUWE; sources with ``RUWE >= ruwe_max`` are removed.
-        Default is ``1.5``.
-    key_gmag : str, optional
-        Column name for G-band magnitude. Default is ``"mag"``.
-    key_gflux : str, optional
-        Column name for G-band flux. Default is ``"flux"``.
-    key_gflux_error : str, optional
-        Column name for G-band flux uncertainty. Default is
-        ``"flux_error"``.
+    epoch_in : float
+        Gaia reference epoch (``ref_epoch``) as a Julian year.
+    epoch_out : float, optional
+        Target epoch as a decimal year. If given, coordinates are propagated via
+        proper motion. If ``None``, no propagation is applied.
+    key_source_id, key_ra, key_ra_error, key_dec, key_dec_error : str, optional
+        Column names of the Gaia ID, the position and its errors.
+    key_pmra, key_pmra_error, key_pmdec, key_pmdec_error : str, optional
+        Column names of the proper motion (RA component times cos(Dec)) and errors.
+    key_ra_pmra_corr, key_dec_pmdec_corr : str, optional
+        Column names of the position-proper-motion correlations per axis.
+    key_gmag, key_gflux, key_gflux_error : str, optional
+        Column names of the G magnitude, flux and flux error.
     cache_dir : str, optional
         Directory for the temporary intermediate file. If ``None``,
         the system temp directory is used.
@@ -899,75 +883,96 @@ def make_gaia_refcat(
     Table
         Output catalogue table (also written to *path_ldac_out*).
     """
-    # Clean data. PM errors must be finite too: they propagate into the warped
-    # position errors below (a NaN pm error would turn ra/dec_error into NaN).
-    keep = (
-        np.isfinite(table_in[key_ra])
-        & np.isfinite(table_in[key_dec])
-        & np.isfinite(table_in[key_gflux])
-        & np.isfinite(table_in[key_gflux_error])
-        & np.isfinite(table_in[key_pmra])
-        & np.isfinite(table_in[key_pmra_error])
-        & np.isfinite(table_in[key_pmdec])
-        & np.isfinite(table_in[key_pmdec_error])
-        & (table_in[key_ruwe] < ruwe_max)
+
+    def column(key: str) -> np.ndarray:
+        return np.asarray(table_in[key], dtype=float)
+
+    # Selection happens upstream; anything non-finite here is a bug, not a cut
+    keys = (
+        key_ra,
+        key_ra_error,
+        key_dec,
+        key_dec_error,
+        key_pmra,
+        key_pmra_error,
+        key_pmdec,
+        key_pmdec_error,
+        key_ra_pmra_corr,
+        key_dec_pmdec_corr,
+        key_gmag,
+        key_gflux,
+        key_gflux_error,
     )
-    table_in = table_in[keep]
+    positive = (
+        key_ra_error,
+        key_dec_error,
+        key_pmra_error,
+        key_pmdec_error,
+        key_gflux,
+        key_gflux_error,
+    )
+    for key in (key_source_id,) + keys:
+        if is_masked(table_in[key]):
+            raise PipelineValueError(f"Masked '{key}' in the Gaia table")
+    for key in keys:
+        values = column(key)
+        bad = ~np.isfinite(values)
+        if key in positive:
+            bad |= values <= 0
+        if key in (key_ra_pmra_corr, key_dec_pmdec_corr):
+            bad |= np.abs(values) > 1
+        if bad.any():
+            raise PipelineValueError(f"{np.sum(bad)} invalid '{key}' in the Gaia table")
+
+    # Gaia ref_epoch is a Julian year; pipeline epochs are decimal years
+    time_in = Time(epoch_in, format="jyear")
+    time_out = time_in if epoch_out is None else Time(epoch_out, format="decimalyear")
+
+    # Warp baseline in Julian years (Gaia epoch -> output epoch); 0 when no warp.
+    dt = (time_out - time_in).to_value(u.yr)
 
     # Build sky coordinates (always needed for output table)
     sc = SkyCoord(
-        ra=table_in[key_ra],
-        dec=table_in[key_dec],
-        pm_ra_cosdec=table_in[key_pmra],
-        pm_dec=table_in[key_pmdec],
-        obstime=Time(epoch_in, format="decimalyear"),
+        ra=column(key_ra) * u.deg,
+        dec=column(key_dec) * u.deg,
+        pm_ra_cosdec=column(key_pmra) * u.mas / u.yr,
+        pm_dec=column(key_pmdec) * u.mas / u.yr,
+        obstime=time_in,
     )
-
-    # Default to the input epoch (no proper-motion warp) when none is requested.
-    if epoch_out is None:
-        epoch_out = epoch_in
-
-    # Warp baseline in years (Gaia epoch -> output epoch); 0 when no warp.
-    dt = epoch_out - epoch_in
 
     # Apply space motion when warping to a different epoch.
     if dt != 0:
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore")
-            sc = sc.apply_space_motion(
-                new_obstime=Time(epoch_out, format="decimalyear")
-            )
+            sc = sc.apply_space_motion(new_obstime=time_out)
+
+    # Propagate the position and proper-motion errors over the warp baseline,
+    # with the same-axis correlation: var = s_p^2 + 2 rho s_p s_mu dt + (s_mu dt)^2.
+    # Gaia ra_error and pmra share the alpha* = alpha*cos(dec) basis (and
+    # apply_space_motion uses pm_ra_cosdec=pmra). |rho| <= 1 keeps var >= 0; the
+    # clip only removes round-off. dt=0 (no warp) leaves the errors unchanged.
+    def warped_error(key_pos: str, key_pm: str, key_corr: str) -> np.ndarray:
+        s_p, s_mu, rho = column(key_pos), column(key_pm) * dt, column(key_corr)
+        var = s_p**2 + 2 * rho * s_p * s_mu + s_mu**2
+        return np.sqrt(np.clip(var, 0, None)) / 3_600_000
 
     # Create output table
     table_out = Table()
-
-    # Propagate the proper-motion uncertainty over the warp baseline into the
-    # position errors: warping shifts each position by mu*dt, which carries an
-    # uncertainty sigma_mu*dt that adds in quadrature to the catalog-epoch
-    # position error. Gaia ra_error and pmra share the alpha* = alpha*cos(dec)
-    # basis (and apply_space_motion uses pm_ra_cosdec=pmra), so the per-axis
-    # quadrature add is convention-consistent; dt=0 (no warp) leaves the errors
-    # unchanged. The same-axis position<->PM covariance (ra_pmra_corr /
-    # dec_pmdec_corr) is not in DR3's default Vizier view and is neglected.
+    table_out["source_id"] = np.asarray(table_in[key_source_id], dtype=np.int64)
     table_out["ra"] = sc.ra.degree
-    table_out["ra_error"] = (
-        np.hypot(table_in[key_ra_error].value, dt * table_in[key_pmra_error].value)
-        / 3_600_000
-    )
+    table_out["ra_error"] = warped_error(key_ra_error, key_pmra_error, key_ra_pmra_corr)
     table_out["dec"] = sc.dec.degree
-    table_out["dec_error"] = (
-        np.hypot(table_in[key_dec_error].value, dt * table_in[key_pmdec_error].value)
-        / 3_600_000
+    table_out["dec_error"] = warped_error(
+        key_dec_error, key_pmdec_error, key_dec_pmdec_corr
     )
-    table_out["pmra"] = table_in[key_pmra].value
-    table_out["pmra_error"] = table_in[key_pmra_error].value
-    table_out["pmdec"] = table_in[key_pmdec].value
-    table_out["pmdec_error"] = table_in[key_pmdec_error].value
-    table_out["mag"] = table_in[key_gmag].value
-    table_out["mag_error"] = (
-        1.0857 * table_in[key_gflux_error].value / table_in[key_gflux].value
-    )
-    table_out["obsdate"] = epoch_out
+    table_out["pmra"] = column(key_pmra)
+    table_out["pmra_error"] = column(key_pmra_error)
+    table_out["pmdec"] = column(key_pmdec)
+    table_out["pmdec_error"] = column(key_pmdec_error)
+    table_out["mag"] = column(key_gmag)
+    table_out["mag_error"] = 1.0857 * column(key_gflux_error) / column(key_gflux)
+    # SCAMP reads obsdate as a Julian year (its field epochs come from MJD-OBS)
+    table_out["obsdate"] = time_out.jyear
 
     # Sort by DEC
     sortindex = np.argsort(table_out["dec"])

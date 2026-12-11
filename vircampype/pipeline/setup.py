@@ -12,6 +12,7 @@ from regions import Regions
 from vircampype.miscellaneous.projection import Projection
 from vircampype.miscellaneous.sourcemasks import *
 from vircampype.pipeline.errors import PipelineValueError
+from vircampype.tools.gaiatools import GAIA_RELEASE
 from vircampype.tools.systemtools import *
 
 log = logging.getLogger(__name__)
@@ -109,11 +110,14 @@ class Setup:
     scamp_mode: Literal["fix_focalplane", "loose"] = (
         "loose"  # SCAMP astrometric calibration mode
     )
-    gaia_ruwe_max: float = 1.5  # Max Gaia RUWE for astrometric reference stars
+    gaia_ruwe_max: float | None = 1.4  # Max Gaia RUWE of reference stars; None: no cut
     local_gaia_catalog: str | None = (
-        None  # Path to local Gaia FITS catalog (skip download)
+        None  # Gaia DR4 full_tables directory (only GaiaSource/ is read)
+        # of the ESA bulk download; required for science runs
     )
-    scamp_cache_dir: str | None = None  # Directory for caching SCAMP .ahead files
+    scamp_cache_dir: str | None = (
+        None  # Cache for SCAMP .ahead files (gaia_dr4/<name>/)
+    )
     local_cache_dir: str | None = (
         None  # Base for disposable temp + caches; None -> system temp dir.
         # Safe to delete between runs (re-derived); not guarded on resume.
@@ -459,9 +463,12 @@ class Setup:
 
         # Validate local catalog paths
         if self.local_gaia_catalog is not None:
-            if not os.path.isfile(self.local_gaia_catalog):
+            if not os.path.isdir(
+                os.path.join(self.local_gaia_catalog, "GaiaSource", "data")
+            ):
                 raise PipelineValueError(
-                    f"Local Gaia catalog not found: '{self.local_gaia_catalog}'"
+                    f"local_gaia_catalog must be the Gaia {GAIA_RELEASE} full_tables "
+                    f"directory with GaiaSource/data: '{self.local_gaia_catalog}'"
                 )
         if self.local_2mass_catalog is not None:
             if not os.path.isfile(self.local_2mass_catalog):
@@ -469,9 +476,11 @@ class Setup:
                     f"Local 2MASS catalog not found: '{self.local_2mass_catalog}'"
                 )
 
-        # Set up SCAMP cache directory
+        # Set up SCAMP cache directory, one namespace per Gaia release
         if self.scamp_cache_dir is not None:
-            self.scamp_cache_dir = os.path.join(self.scamp_cache_dir, self.name, "")
+            self.scamp_cache_dir = os.path.join(
+                self.scamp_cache_dir, f"gaia_{GAIA_RELEASE.lower()}", self.name, ""
+            )
             os.makedirs(self.scamp_cache_dir, exist_ok=True)
 
         # Set up local cache directory for intermediate/temporary files

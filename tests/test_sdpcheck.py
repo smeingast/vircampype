@@ -206,6 +206,7 @@ def _observation(fluxcal: bool) -> fits.Header:
             "NCOMBINE": 2,
             "OBSTECH": "IMAGE,JITTER",
             "PROCSOFT": "vircampype v3.0.0",
+            "ASTREF": "GAIA-DR4",
             "REFERENC": "",
         }
     )

@@ -174,6 +174,7 @@ SOURCES_PRIMARY_KEYS = (
     "SCAMPVER",
     "SWARPVER",
     "PSFEXVER",
+    "ASTREF",
     "REFERENC",
     "SKYSQDEG",
 )

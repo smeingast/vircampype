@@ -5,9 +5,12 @@ import unittest
 import numpy as np
 from astropy import units as u
 from astropy.io import fits
-from astropy.table import Table
+from astropy.table import QTable, Table
+from astropy.time import Time
+from astropy.utils.masked import Masked
 
 from tests.test_sdpcheck import RAW_FILES, WCS, _observation, _prov
+from vircampype.pipeline.errors import PipelineValueError
 from vircampype.tools.fitstools import (
     add_float_to_header,
     add_int_to_header,
@@ -664,13 +667,17 @@ class TestTileFits(unittest.TestCase):
 
 
 class TestMakeGaiaRefcat(unittest.TestCase):
-    """Regression tests for the Gaia reference catalog construction
-    (commits 89febff5 ruwe_max, 8b7106bc PM-error propagation)."""
+    """Gaia reference catalog construction: epoch handling (ref_epoch as Julian
+    year), correlated position/PM error propagation, fail-loud input checks and
+    the source_id column."""
+
+    EPOCH_IN = 2018.25  # neither DR3 (2016.0) nor DR4 (2017.5): read, not assumed
 
     @staticmethod
     def make_gaia_table(n=5):
         return Table(
             {
+                "source_id": 2**62 + np.arange(n, dtype=np.int64),  # > 2**53
                 "ra": np.linspace(10.0, 10.4, n) * u.deg,
                 "dec": np.linspace(-5.0, -4.6, n) * u.deg,  # monotonic: output
                 "ra_error": np.full(n, 0.3) * u.mas,  # order == input order
@@ -679,10 +686,11 @@ class TestMakeGaiaRefcat(unittest.TestCase):
                 "pmdec": np.linspace(5.0, -5.0, n) * u.mas / u.yr,
                 "pmra_error": np.linspace(0.1, 0.5, n) * u.mas / u.yr,
                 "pmdec_error": np.linspace(0.2, 0.6, n) * u.mas / u.yr,
-                "ruwe": np.ones(n),
-                "mag": np.linspace(10.0, 14.0, n),
-                "flux": np.full(n, 1000.0),
-                "flux_error": np.full(n, 1.0),
+                "ra_pmra_corr": np.zeros(n),
+                "dec_pmdec_corr": np.zeros(n),
+                "phot_g_mean_mag": np.linspace(10.0, 14.0, n),
+                "phot_g_mean_flux": np.full(n, 1000.0),
+                "phot_g_mean_flux_error": np.full(n, 1.0),
             }
         )
 
@@ -691,9 +699,24 @@ class TestMakeGaiaRefcat(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.path_out = os.path.join(self._tmp.name, "refcat.fits.tab")
 
+    def refcat(self, table, epoch_out):
+        return make_gaia_refcat(
+            table, self.path_out, epoch_in=self.EPOCH_IN, epoch_out=epoch_out
+        )
+
+    def dt(self, epoch_out):
+        dt = (
+            Time(epoch_out, format="decimalyear") - Time(self.EPOCH_IN, format="jyear")
+        ).to_value(u.yr)
+        self.assertAlmostEqual(dt, epoch_out - self.EPOCH_IN, delta=0.002)
+        return dt
+
+    def test_epoch_in_required(self):
+        with self.assertRaises(TypeError):
+            make_gaia_refcat(self.make_gaia_table(), self.path_out)
+
     def test_dt_zero_is_exact_noop_for_errors(self):
-        table = self.make_gaia_table()
-        out = make_gaia_refcat(table, self.path_out, epoch_in=2016.0, epoch_out=None)
+        out = self.refcat(self.make_gaia_table(), epoch_out=None)
         self.assertEqual(len(out), 5)
         # Errors are exact passthrough (mas -> deg); positions only suffer
         # sub-nano-arcsec SkyCoord round-trip wobble.
@@ -702,41 +725,127 @@ class TestMakeGaiaRefcat(unittest.TestCase):
         np.testing.assert_allclose(
             np.asarray(out["ra"]), np.linspace(10.0, 10.4, 5), atol=1e-12
         )
+        # obsdate is a Julian year (SCAMP), here the Gaia epoch itself
+        np.testing.assert_allclose(np.asarray(out["obsdate"]), self.EPOCH_IN, atol=1e-9)
 
-    def test_epoch_warp_propagates_pm_uncertainty(self):
-        table = self.make_gaia_table()
-        out = make_gaia_refcat(table, self.path_out, epoch_in=2016.0, epoch_out=2021.0)
-        dt = 5.0
+    def test_epoch_warp_forward_and_backward(self):
         pmra_error = np.linspace(0.1, 0.5, 5)
         pmdec_error = np.linspace(0.2, 0.6, 5)
-        np.testing.assert_allclose(
-            np.asarray(out["ra_error"]), np.hypot(0.3, dt * pmra_error) / 3.6e6
-        )
-        np.testing.assert_allclose(
-            np.asarray(out["dec_error"]), np.hypot(0.4, dt * pmdec_error) / 3.6e6
-        )
-        # Positions move by ~pm*dt (linear approximation; rigorous propagation
-        # agrees to well below the assertion tolerance at these separations)
         pmdec = np.linspace(5.0, -5.0, 5)
-        np.testing.assert_allclose(
-            np.asarray(out["dec"]),
-            np.linspace(-5.0, -4.6, 5) + dt * pmdec / 3.6e6,
-            atol=1e-8,
+        for epoch_out in (2023.25, 2010.25):
+            with self.subTest(epoch_out=epoch_out):
+                dt = self.dt(epoch_out)
+                out = self.refcat(self.make_gaia_table(), epoch_out=epoch_out)
+                # corr = 0 reproduces the uncorrelated quadrature sum
+                np.testing.assert_allclose(
+                    np.asarray(out["ra_error"]), np.hypot(0.3, dt * pmra_error) / 3.6e6
+                )
+                np.testing.assert_allclose(
+                    np.asarray(out["dec_error"]),
+                    np.hypot(0.4, dt * pmdec_error) / 3.6e6,
+                )
+                # Positions move by ~pm*dt (linear approximation; rigorous
+                # propagation agrees well below the tolerance here)
+                np.testing.assert_allclose(
+                    np.asarray(out["dec"]),
+                    np.linspace(-5.0, -4.6, 5) + dt * pmdec / 3.6e6,
+                    atol=1e-8,
+                )
+                # Same instant as the decimal-year epoch_out, as a Julian year
+                jyear = Time(epoch_out, format="decimalyear").jyear
+                np.testing.assert_allclose(np.asarray(out["obsdate"]), jyear, atol=1e-9)
+                self.assertAlmostEqual(jyear, epoch_out, delta=0.002)
+
+    def test_correlation_limits(self):
+        epoch_out = 2023.25
+        dt = self.dt(epoch_out)
+        pmra_error = np.linspace(0.1, 0.5, 5)
+        for rho in (1.0, -1.0, 0.5):
+            with self.subTest(rho=rho):
+                table = self.make_gaia_table()
+                table["ra_pmra_corr"] = rho
+                out = self.refcat(table, epoch_out=epoch_out)
+                s_mu = dt * pmra_error
+                expected = np.sqrt(0.3**2 + 2 * rho * 0.3 * s_mu + s_mu**2)
+                if abs(rho) == 1:  # perfectly (anti-)correlated: |s_p +- s_mu dt|
+                    np.testing.assert_allclose(expected, np.abs(0.3 + rho * s_mu))
+                np.testing.assert_allclose(
+                    np.asarray(out["ra_error"]), expected / 3.6e6, rtol=1e-6
+                )
+
+    def test_correlation_sign_of_dt(self):
+        # Position error equal to the propagated PM error: a correlation of +1 adds
+        # them forward in time and cancels them backward; -1 the other way round
+        # on each axis, with no effect on the other axis
+        for axis, other in (("ra", "dec"), ("dec", "ra")):
+            for epoch_out in (2023.25, 2013.25):
+                dt = self.dt(epoch_out)
+                reference = self.refcat(self.make_gaia_table(), epoch_out=epoch_out)
+                for rho in (1.0, -1.0):
+                    with self.subTest(axis=axis, epoch_out=epoch_out, rho=rho):
+                        table = self.make_gaia_table()
+                        table[f"{axis}_pm{axis}_corr"] = rho
+                        error = float(table[f"{axis}_error"][0])  # mas
+                        table[f"pm{axis}_error"] = error / abs(dt)
+                        out = self.refcat(table, epoch_out=epoch_out)
+                        expected = 2 * error if rho * dt > 0 else 0.0
+                        np.testing.assert_allclose(
+                            np.asarray(out[f"{axis}_error"]) * 3.6e6,
+                            expected,
+                            atol=1e-6,
+                        )
+                        np.testing.assert_allclose(
+                            out[f"{other}_error"], reference[f"{other}_error"]
+                        )
+
+    def test_invalid_input_raises(self):
+        cases = [
+            ("pmra_error", np.nan),
+            ("dec_pmdec_corr", np.nan),
+            ("phot_g_mean_flux", np.nan),
+            ("ra", np.nan),
+            ("ra_error", -0.1),
+            ("pmdec_error", 0.0),
+            ("phot_g_mean_flux_error", -1.0),
+            ("ra_pmra_corr", 1.5),
+        ]
+        for key, value in cases:
+            with self.subTest(key=key, value=value):
+                table = self.make_gaia_table()
+                table[key][2] = value
+                with self.assertRaisesRegex(PipelineValueError, key):
+                    self.refcat(table, epoch_out=2021.0)
+
+    def test_masked_input_raises(self):
+        for key in ("pmra", "source_id"):
+            with self.subTest(key=key):
+                table = Table(self.make_gaia_table(), masked=True)
+                table[key].mask[2] = True
+                with self.assertRaisesRegex(PipelineValueError, f"Masked '{key}'"):
+                    self.refcat(table, epoch_out=2021.0)
+        # astropy Masked quantities (QTable) are masked too
+        table = QTable(self.make_gaia_table())
+        table["pmdec"] = Masked(
+            np.ones(len(table)) * u.mas / u.yr, mask=np.arange(len(table)) == 1
         )
+        with self.assertRaisesRegex(PipelineValueError, "Masked 'pmdec'"):
+            self.refcat(table, epoch_out=2021.0)
 
-    def test_ruwe_max_strict_less_than(self):
+    def test_invalid_value_counted_once(self):
         table = self.make_gaia_table()
-        table["ruwe"] = np.array([1.0, 1.5, 1.6, 2.0, 3.0])
-        out = make_gaia_refcat(table, self.path_out)
-        self.assertEqual(len(out), 1)  # ruwe == 1.5 is dropped (strict <)
-        out = make_gaia_refcat(table, self.path_out, ruwe_max=2.5)
-        self.assertEqual(len(out), 4)
+        table["ra_error"][1] = -np.inf  # not finite and not positive
+        with self.assertRaisesRegex(PipelineValueError, "^1 invalid 'ra_error'"):
+            self.refcat(table, epoch_out=2021.0)
 
-    def test_nonfinite_pm_error_rows_dropped(self):
+    def test_source_id_ldac_round_trip(self):
         table = self.make_gaia_table()
-        table["pmra_error"][2] = np.nan
-        out = make_gaia_refcat(table, self.path_out, epoch_out=2021.0)
-        self.assertEqual(len(out), 4)
+        self.refcat(table, epoch_out=2021.0)
+        with fits.open(self.path_out) as hdul:
+            self.assertEqual(hdul[2].name, "LDAC_OBJECTS")
+            source_id = hdul[2].data["source_id"]
+        self.assertEqual(source_id.dtype.kind, "i")
+        self.assertEqual(source_id.dtype.itemsize, 8)
+        np.testing.assert_array_equal(source_id, table["source_id"])
 
 
 class TestCombineMJDImages(unittest.TestCase):

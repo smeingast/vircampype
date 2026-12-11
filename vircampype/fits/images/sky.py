@@ -11,6 +11,7 @@ import numpy as np
 from astropy.coordinates import SkyCoord
 from astropy.io import fits
 from astropy.table import Table
+from astropy.time import Time
 from astropy.wcs import WCS, FITSFixedWarning
 from joblib import Parallel, delayed
 from scipy.ndimage.morphology import binary_closing
@@ -22,7 +23,8 @@ from vircampype.external.mmm import mmm
 from vircampype.fits.images.common import FitsImages, MasterImages
 from vircampype.miscellaneous.sourcemasks import SourceMasks
 from vircampype.pipeline.errors import *
-from vircampype.tools.astromatic import SextractorSetup, SwarpSetup
+from vircampype.tools import gaiatools
+from vircampype.tools.astromatic import SextractorSetup, SwarpSetup, check_ahead_gaia
 from vircampype.tools.fitstools import *
 from vircampype.tools.imagetools import always_masked_fraction
 from vircampype.tools.mathtools import *
@@ -167,6 +169,8 @@ def _apply_illumcorr_one_file(idx_file, files, illumcor, sourcemasks):
         check_file_exists(file_path=outpath, silent=setup.silent)
         and not setup.overwrite
     ):
+        # The SCAMP solution may be newer than the corrected image
+        copy_file(path_ahead, path_ahead_sf)
         return
 
     # Read data
@@ -1461,7 +1465,7 @@ class SkyImagesProcessed(SkyImages):
         )
 
     def build_master_astrometry(self):
-        """Download and store Gaia astrometric reference catalog."""
+        """Build the Gaia DR4 astrometric reference catalog from the local bulk tables."""
         # Processing info
         print_header(header="MASTER-ASTROMETRY", right=None, silent=self.setup.silent)
 
@@ -1476,6 +1480,15 @@ class SkyImagesProcessed(SkyImages):
 
         # Check if the file is already there and skip if it is
         if not check_file_exists(file_path=outpath, silent=self.setup.silent):
+            # Gaia DR4 is only read from the local ESA bulk tables
+            root = self.setup.local_gaia_catalog
+            if root is None:
+                raise PipelineValueError(
+                    "local_gaia_catalog is not set; it must point to the Gaia DR4 "
+                    "full_tables directory (with GaiaSource/)",
+                    logger=log,
+                )
+
             # Print processing info
             message_calibration(
                 n_current=1,
@@ -1486,88 +1499,69 @@ class SkyImagesProcessed(SkyImages):
                 silent=self.setup.silent,
             )
 
-            # Determine radius for download query
+            # Determine radius of the cone
             radius = self.setup.catalog_download_radius_factor * np.max(
                 self.footprints_flat.separation(self.centroid_all).degree
             )
-            log.info(f"Download query radius: {radius:.3f} deg")
+            log.info(f"Gaia cone radius: {radius:.3f} deg")
 
-            # Get catalog (local cutout or download)
-            with warnings.catch_warnings():
-                warnings.filterwarnings("ignore")
-                if self.setup.local_gaia_catalog is not None:
-                    log.info(
-                        f"Cutting out Gaia sources from local catalog: "
-                        f"{self.setup.local_gaia_catalog}"
-                    )
-                    table = cutout_gaia(
-                        path=self.setup.local_gaia_catalog,
-                        skycoord=self.centroid_all,
-                        radius=radius,
-                    )
-                    log.info(f"Extracted {len(table)} Gaia sources from local catalog")
-                else:
-                    log.info("Downloading Gaia catalog")
-                    table = download_gaia(skycoord=self.centroid_all, radius=radius)
-                    log.info(f"Downloaded {len(table)} Gaia sources")
-
-                # Keep only sources with valid ra/dec/pm entries
-                keep = (
-                    np.isfinite(table["ra"])
-                    & np.isfinite(table["dec"])
-                    & np.isfinite(table["pmra"])
-                    & np.isfinite(table["pmdec"])
-                    & np.isfinite(table["mag"])
-                    & np.isfinite(table["mag_error"])
-                    & (table["ruwe"] < self.setup.gaia_ruwe_max)
-                )
-
-                log.info(
-                    f"Keeping {int(np.sum(keep))}/{len(table)} Gaia sources "
-                    f"after quality cuts (finite pm, ruwe<{self.setup.gaia_ruwe_max})"
-                )
-
-                # Apply cut
-                table = table[keep]
-
-                # Grab output epoch
-                epoch_out = self.epoch_mean if self.setup.warp_gaia else 2016.0
-                log.info(f"Output epoch: {epoch_out:.1f}")
-
-                # Write to disk
-                make_gaia_refcat(
-                    table_in=table,
-                    path_ldac_out=outpath,
-                    epoch_in=2016.0,
-                    epoch_out=epoch_out,
-                    key_ra="ra",
-                    key_ra_error="ra_error",
-                    key_dec="dec",
-                    key_dec_error="dec_error",
-                    key_pmra="pmra",
-                    key_pmra_error="pmra_error",
-                    key_pmdec="pmdec",
-                    key_pmdec_error="pmdec_error",
-                    key_ruwe="ruwe",
-                    ruwe_max=self.setup.gaia_ruwe_max,
-                    key_gmag="mag",
-                    key_gflux="flux",
-                    key_gflux_error="flux_error",
-                    cache_dir=self.setup.local_cache_dir,
-                )
-                log.info(f"Gaia reference catalog saved to {outpath}")
-
-            # Add epoch to header
-            add_key_primary_hdu(
-                path=outpath, key="EPOCH", value=epoch_out, comment="Catalog epoch"
+            # Read the cone and select reference stars (NSS rows are dropped)
+            table = gaiatools.load_gaia_cone(
+                root=root, skycoord=self.centroid_all, radius=radius
+            )
+            table, _ = gaiatools.select_gaia_references(
+                table, ruwe_max=self.setup.gaia_ruwe_max, ipd_max=gaiatools.IPD_MAX
             )
 
-            # Add object info to primary header
-            add_key_primary_hdu(
-                path=outpath, key=self.setup.keywords.object, value="MASTER-ASTROMETRY"
-            )
+            # Epochs: Gaia ref_epoch (Julian year, unique after the cut); the output
+            # epoch is a decimal year, the pipeline convention of EPOCH
+            epoch_in = float(table["ref_epoch"][0])
+            if self.setup.warp_gaia:
+                epoch_out = self.epoch_mean
+            else:
+                epoch_out = Time(epoch_in, format="jyear").utc.decimalyear
+            log.info(f"Gaia epoch: J{epoch_in}, output epoch: {epoch_out:.4f}")
+
+            # Write to a temporary file with all cards, then move it into place, so
+            # that an interrupted run never leaves an incomplete master
+            path_part = f"{outpath}.part"
+            cards = [
+                ("EPOCH", epoch_out, "Catalog epoch (decimal year)"),
+                ("GAIAEP", epoch_in, "Gaia reference epoch (Julian year)"),
+                *gaiatools.gaia_cards(self.setup.gaia_ruwe_max),
+                (self.setup.keywords.object, "MASTER-ASTROMETRY", None),
+            ]
+            try:
+                with warnings.catch_warnings():
+                    warnings.filterwarnings("ignore")
+                    make_gaia_refcat(
+                        table_in=table,
+                        path_ldac_out=path_part,
+                        epoch_in=epoch_in,
+                        epoch_out=epoch_out if self.setup.warp_gaia else None,
+                        cache_dir=self.setup.local_cache_dir,
+                    )
+                with fits.open(path_part, mode="update") as hdul:
+                    for key, value, comment in cards:
+                        hdul[0].header[key] = (value, comment)
+                os.replace(path_part, outpath)
+            finally:
+                if os.path.exists(path_part):
+                    os.remove(path_part)
+            log.info(f"Gaia reference catalog saved to {outpath}")
 
         else:
+            # Reuse only a complete master made with this run's Gaia reference
+            header = fits.getheader(outpath, 0)
+            if header.get(self.setup.keywords.object) != "MASTER-ASTROMETRY":
+                raise PipelineValueError(
+                    f"'{outpath}' is not a complete master astrometry (no OBJECT = "
+                    f"'MASTER-ASTROMETRY'). Delete it to rebuild it.",
+                    logger=log,
+                )
+            gaiatools.check_gaia_cards(
+                header, self.setup.gaia_ruwe_max, f"Master astrometry '{outpath}'"
+            )
             log.info("File already exists, skipping")
 
         # Print time
@@ -2272,6 +2266,16 @@ class SkyImagesProcessedScience(SkyImagesProcessed):
         log.info(f"Resampling {self.n_files} files")
         tstart = time.time()
 
+        # Without its SCAMP solution SWarp would fall back to the image WCS
+        for path_image, n_headers in zip(self.paths_full, self.n_data_hdu):
+            path_ahead = path_image.removesuffix(".fits") + ".ahead"
+            if not os.path.isfile(path_ahead):
+                raise PipelineFileNotFoundError(
+                    f"SCAMP header '{path_ahead}' not found; reset the status from "
+                    f"'illumcorr'"
+                )
+            check_ahead_gaia(path_ahead, self.setup.gaia_ruwe_max, n_headers=n_headers)
+
         # Load Swarp setup
         sws = SwarpSetup(setup=self.setup)
 
@@ -2320,6 +2324,18 @@ class SkyImagesProcessedScience(SkyImagesProcessed):
                 check_file_exists(file_path=outpath, silent=self.setup.silent)
                 and not self.setup.overwrite
             ):
+                # Keep it only if complete and made with this Gaia reference (not,
+                # e.g., a pawprint of a v3.1 run resampled without the cards)
+                if not os.path.isfile(outpath_weight):
+                    raise PipelineFileNotFoundError(
+                        f"Resampled weight '{outpath_weight}' not found. Delete "
+                        f"'{outpath}' to rebuild both."
+                    )
+                gaiatools.check_resampled_gaia(
+                    outpath,
+                    self.setup.gaia_ruwe_max,
+                    n_headers=self.n_data_hdu[idx_file],
+                )
                 continue
 
             # Print processing info
@@ -2345,6 +2361,11 @@ class SkyImagesProcessedScience(SkyImagesProcessed):
             if len(paths_images) == 0:
                 raise ValueError(
                     f"No resampled images found for file {self.names[idx_file]}"
+                )
+            if len(paths_images) != self.n_data_hdu[idx_file]:
+                raise PipelineValueError(
+                    f"SWarp wrote {len(paths_images)} detectors for "
+                    f"{self.names[idx_file]}, expected {self.n_data_hdu[idx_file]}"
                 )
 
             # Construct MEF from resampled detectors
