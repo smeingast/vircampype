@@ -188,8 +188,21 @@ def _place(inputs):
     """
     first = inputs[0].wcs
     for r in inputs:  # SWarp copies the first input's WCS: all must share the frame
-        for key in ("CTYPE1", "CTYPE2", "CRVAL1", "CRVAL2"):
+        for key in ("CTYPE1", "CTYPE2", "CUNIT1", "CUNIT2", "RADESYS"):
             if r.wcs[key] != first[key]:
+                raise StatisticsCoaddUnsupported(f"{key} differs between inputs")
+        for key in (
+            "CRVAL1",
+            "CRVAL2",
+            "EQUINOX",
+            "CD1_1",
+            "CD1_2",
+            "CD2_1",
+            "CD2_2",
+        ):
+            if not math.isclose(
+                float(r.wcs[key]), float(first[key]), rel_tol=1e-9, abs_tol=1e-12
+            ):
                 raise StatisticsCoaddUnsupported(f"{key} differs between inputs")
     crpix, naxis = {}, {}
     for axis in (1, 2):

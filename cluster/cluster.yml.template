@@ -9,13 +9,13 @@ image: smeingast/vircampype:2.7.0
 
 # NAS root as mounted on THIS machine. The containers see the NAS at the same path,
 # so the pipeline configs use ordinary paths below it. Several shares: give a list.
-nas: /Volumes/visions
+nas: /Volumes/data/NIR/VISIONS
 
 # Every *.yml below this folder is one job (names starting with _ or . are ignored).
-configs: /Volumes/visions/configs/CrA
+configs: /Volumes/data/NIR/VISIONS/configs/CrA
 
 # Queue folder (created automatically); use a separate one per batch run.
-queue: /Volumes/visions/queue/CrA
+queue: /Volumes/data/NIR/VISIONS/queue/CrA
 
 # Worker nodes: "local" is this machine, every other name is an SSH target.
 # Optional per node: nas (where the NAS is mounted there, if different),

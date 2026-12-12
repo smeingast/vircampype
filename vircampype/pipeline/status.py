@@ -1,5 +1,6 @@
 import dataclasses
 import logging
+import os
 import pickle
 
 log = logging.getLogger(__name__)
@@ -242,7 +243,7 @@ class PipelineStatus:
                 break
         else:
             raise ValueError(f"Unknown pipeline step '{step}'")
-        names = group[group.index(step) :] + _TAIL
+        names = group[group.index(step) :] + (() if group is _TAIL else _TAIL)
         if group is _SCIENCE_PREFIX:
             names += _PAWPRINT_STEPS + _STACK_STEPS + _TILE_STEPS
         for name in names:
@@ -258,8 +259,16 @@ class PipelineStatus:
             The path of the file to save to.
 
         """
-        with open(path, "wb") as f:
-            pickle.dump(dataclasses.asdict(self), f)
+        part = f"{path}.{os.getpid()}.part"
+        try:
+            with open(part, "wb") as f:
+                pickle.dump(dataclasses.asdict(self), f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(part, path)
+        finally:
+            if os.path.exists(part):
+                os.remove(part)
 
     def load(self, path: str):
         """

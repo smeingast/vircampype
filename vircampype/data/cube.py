@@ -519,17 +519,21 @@ class ImageCube(object):
 
             # Columns that are NaN in every plane break nanarg*; set them to a
             # finite value temporarily and restore the NaNs afterwards.
-            with warnings.catch_warnings():
-                warnings.filterwarnings("ignore", message="All-NaN slice encountered")
-                bad = ~np.isfinite(np.nanmax(band, axis=0))
+            bad = np.isnan(band).all(axis=0)
             if bad.any():
                 band[:, bad] = 1
             else:
                 bad = None
 
-            # Find extremum position and replace with NaN
-            pos = np.expand_dims(find_position(band, axis=0), axis=0)
-            band[plane_index == pos] = np.nan
+            # Find extremum position and replace with NaN (guard NumPy's
+            # nanargmin/nanargmax tie between NaN and +-inf)
+            pos = find_position(band, axis=0)
+            picked = np.take_along_axis(band, pos[None, :, :], axis=0)[0]
+            nan_tie = np.isnan(picked) & (~bad if bad is not None else True)
+            if nan_tie.any():
+                first_valid = np.argmax(~np.isnan(band), axis=0)
+                pos = np.where(nan_tie, first_valid, pos)
+            band[plane_index == np.expand_dims(pos, axis=0)] = np.nan
 
             # In case we replaced bad columns, put back the NaNs
             if bad is not None:
@@ -714,6 +718,7 @@ class ImageCube(object):
                 sigma_level=sigma_level,
                 sigma_iter=sigma_iter,
                 center_metric=np.nanmedian,
+                axis=None,
             )
 
     def discard_nan_planes(self, threshold: float = 0.9) -> ArrayLike:
@@ -1045,7 +1050,8 @@ class ImageCube(object):
             )
 
         # Count bad pixels in each plane
-        nbad = np.sum(masks, axis=2)
+        masks_raw = masks.cube if isinstance(masks, ImageCube) else masks
+        nbad = np.sum(np.asarray(masks_raw) > 0, axis=2)
 
         # Identify rows with more than 50% masked pixels
         bad_rows = nbad > (self.shape[2] * self.setup.destripe_bad_row_fraction)
@@ -1058,8 +1064,13 @@ class ImageCube(object):
             self.shape[1] * self.setup.destripe_bad_plane_fraction
         )
 
-        cube_destripe_avg = self.copy()
-        if combine_bad_planes:
+        cube_destripe_avg = None
+        if combine_bad_planes or force_combine_planes:
+            if len(mp) != 16:
+                raise ValueError(
+                    f"Combining destripe planes requires 16 detectors, got {len(mp)}"
+                )
+            cube_destripe_avg = self.copy()
             # Combine stripes for each detector row
             destripe_01_04 = np.nanmedian(np.stack(mp[0:4]), axis=0)
             destripe_05_08 = np.nanmedian(np.stack(mp[4:8]), axis=0)
@@ -1269,22 +1280,11 @@ class ImageCube(object):
         if axis is None:
             return np.nanmedian(np.abs(self.cube - np.nanmedian(self.cube)))
 
-        # Otherwise we need to expand the dimensions
-        else:
-            med = np.nanmedian(self.cube, axis)
+        if not isinstance(axis, (int, tuple)):
+            raise ValueError("Supplied axis format incorrect")
 
-            if isinstance(axis, tuple):
-                for a in axis:
-                    med = np.expand_dims(med, axis=a)
-
-            elif isinstance(axis, int):
-                med = np.expand_dims(med, axis=axis)
-
-            else:
-                raise ValueError("Supplied axis format incorrect")
-
-            # Return
-            return np.nanmedian(np.abs(self.cube - med), axis)
+        med = np.nanmedian(self.cube, axis=axis, keepdims=True)
+        return np.nanmedian(np.abs(self.cube - med), axis=axis)
 
     def background_planes(self):
         """
@@ -1298,7 +1298,9 @@ class ImageCube(object):
 
         # Calculate the sky values for each plane in the cube
         if self.setup.n_jobs == 1:
-            back, back_sig = list(zip(*[mmm(sky_vector=c) for c in self.cube]))[:2]
+            back, back_sig = list(
+                zip(*[mmm(sky_vector=c, mxiter=500) for c in self.cube])
+            )[:2]
         else:
             # threads: pure numpy vectorized operations, releases GIL
             with Parallel(n_jobs=self.setup.n_jobs, prefer="threads") as parallel:

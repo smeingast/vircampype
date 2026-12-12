@@ -51,8 +51,14 @@ def _as_list(nas) -> list[str]:
 
 def _root(path: str, roots: list[str]) -> int | None:
     """Index of the (longest) NAS root that contains ``path``, None if none does."""
-    hits = [i for i, r in enumerate(roots) if path == r or path.startswith(r + "/")]
-    return max(hits, key=lambda i: len(roots[i]), default=None)
+    norm_path = os.path.normpath(path)
+    norm_roots = [os.path.normpath(r) for r in roots]
+    hits = [
+        i
+        for i, r in enumerate(norm_roots)
+        if norm_path == r or norm_path.startswith(r.rstrip("/") + "/")
+    ]
+    return max(hits, key=lambda i: len(norm_roots[i]), default=None)
 
 
 @dataclass
@@ -143,13 +149,17 @@ class ClusterConfig:
     @property
     def queue_id(self) -> str:
         """Short ID of this queue, identical on every node (queue path below the NAS root)."""
-        rel = self.queue[len(self.nas[_root(self.queue, self.nas)]) :]
+        q_norm = os.path.normpath(self.queue)
+        r_norm = os.path.normpath(self.nas[_root(q_norm, self.nas)])
+        rel = q_norm[len(r_norm) :]
         return hashlib.sha1(rel.encode()).hexdigest()[:12]
 
     def on_node(self, node: Node, path: str) -> str:
         """Path on ``node`` of a path given on the control machine."""
-        i = _root(path, self.nas)
-        return node.nas[i] + path[len(self.nas[i]) :]
+        p_norm = os.path.normpath(path)
+        i = _root(p_norm, self.nas)
+        r_norm = os.path.normpath(self.nas[i])
+        return os.path.normpath(node.nas[i]) + p_norm[len(r_norm) :]
 
     def find_configs(self) -> dict[str, Path]:
         """All pipeline configs (``*.yml``; names starting with _ or . are ignored)."""
@@ -181,8 +191,16 @@ def _jobs(queue: Path, state: str) -> list[Path]:
 
 
 def _move(src: Path, dst_dir: Path) -> None:
-    # copy + unlink instead of rename: rename is unreliable on SMB
-    shutil.copy2(src, dst_dir / src.name)
+    # Stage to a hidden sibling temp file then rename + unlink source: avoids
+    # unreliable cross-directory SMB renames and never exposes a partial .job file.
+    tmp = dst_dir / f".{src.name}.{os.getpid()}.tmp"
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst_dir / src.name)
+    except Exception:
+        if tmp.exists():
+            tmp.unlink()
+        raise
     src.unlink()
 
 
@@ -274,7 +292,7 @@ def reset(config: ClusterConfig, force: bool = False) -> None:
     for state in _STATES:
         if (queue / state).is_dir():
             shutil.rmtree(queue / state)
-        (queue / state).mkdir()
+        (queue / state).mkdir(parents=True, exist_ok=True)
     print(f"Queue {queue} reset (logs kept)")
 
 
@@ -330,7 +348,7 @@ NODE={node}
 LABEL=vircampype.queue={qid}
 Q={queue}
 PENDING="$Q/pending"; RUNNING="$Q/running/$NODE"; DONE="$Q/done"; FAILED="$Q/failed"
-LOG="$Q/logs/$NODE.log"; STOP="$Q/logs/$NODE.stop"; JOBLOGS="$Q/logs/jobs"
+LOG="$Q/logs/$NODE.log"; STOP="$Q/logs/$NODE.stop"; KILL="$Q/logs/$NODE.kill"; JOBLOGS="$Q/logs/jobs"
 PIDFILE=/tmp/vircampype-worker-{qid}.pid
 DOCKER_ARGS=({docker_args})
 SETUP_ARGS=({setup_args})
@@ -351,23 +369,56 @@ docker image inspect "$IMAGE" >/dev/null 2>&1 || docker pull -q "$IMAGE" >/dev/n
 mkdir -p "$RUNNING" "$DONE" "$FAILED" "$JOBLOGS"
 
 say() {{ echo "[$NODE] $(date '+%Y-%m-%d %H:%M:%S') $*"; }}
-move() {{ cp "$1" "$2/" 2>/dev/null && rm -f "$1" || {{ say "WARNING: could not move $1 to $2"; false; }}; }}
+move() {{
+    local base tmp
+    base=$(basename "$1")
+    tmp="$2/.$base.$$.tmp"
+    if cp "$1" "$tmp" 2>/dev/null && mv -f "$tmp" "$2/$base" 2>/dev/null; then
+        rm -f "$1" && return 0
+    fi
+    rm -f "$tmp" 2>/dev/null
+    say "WARNING: could not move $1 to $2"
+    return 1
+}}
 
 (
     trap '' HUP
     sh -c 'echo $PPID' > "$PIDFILE"  # this subshell's PID (bash 3.2 has no BASHPID)
     trap 'rm -f "$PIDFILE"' EXIT
-    rm -f "$STOP"
+    rm -f "$STOP" "$KILL"
     say "Worker started (image $(docker image inspect -f '{{{{.Id}}}}' "$IMAGE" | cut -c8-19))"
 
-    # A previous worker on this node is dead (checked above): requeue its jobs
+    # A previous worker on this node is dead (checked above): reap crash duplicates
+    # already published elsewhere, and requeue genuinely interrupted jobs under lock
     for f in "$RUNNING"/*.job; do
-        [[ -e "$f" ]] && move "$f" "$PENDING" && say "Requeued interrupted $(basename "$f" .job)"
+        [[ -e "$f" ]] || continue
+        base=$(basename "$f")
+        lock="$PENDING/$base.lock"
+        if ! mkdir "$lock" 2>/dev/null; then
+            if [[ -n "$(find "$lock" -prune -mmin +5 2>/dev/null)" ]]; then
+                rmdir "$lock" 2>/dev/null
+            fi
+            if ! mkdir "$lock" 2>/dev/null; then
+                say "Skipping recovery of locked $base"
+                continue
+            fi
+        fi
+        other_running=""
+        for other in "$Q/running"/*/"$base"; do
+            [[ -e "$other" && "$other" != "$f" ]] && {{ other_running="$other"; break; }}
+        done
+        if [[ -f "$DONE/$base" || -f "$FAILED/$base" || -f "$PENDING/$base" || -n "$other_running" ]]; then
+            rm -f "$f"
+            say "Removed duplicate running entry $(basename "$f" .job)"
+        else
+            move "$f" "$PENDING" && say "Requeued interrupted $(basename "$f" .job)"
+        fi
+        rmdir "$lock" 2>/dev/null
     done
 
     failures=0
     while true; do
-        [[ -f "$STOP" ]] && {{ rm -f "$STOP"; say "Stop requested. Exiting."; break; }}
+        [[ -f "$STOP" ]] && {{ rm -f "$STOP" "$KILL"; say "Stop requested. Exiting."; break; }}
         [[ -d "$PENDING" ]] || {{ say "Queue not reachable. Exiting."; break; }}
         touch "$PIDFILE"
 
@@ -402,9 +453,15 @@ move() {{ cp "$1" "$2/" 2>/dev/null && rm -f "$1" || {{ say "WARNING: could not 
         rc=$?
 
         if [[ $rc -eq 0 ]]; then
-            move "$JOB" "$DONE"; failures=0; say "Completed $NAME"
-        elif [[ -f "$STOP" ]]; then
-            move "$JOB" "$PENDING"; say "Interrupted $NAME (back to pending)"
+            if move "$JOB" "$DONE"; then
+                failures=0; say "Completed $NAME"
+            else
+                say "ERROR: could not move $NAME to done; stopping worker"
+                break
+            fi
+        elif [[ -f "$KILL" ]]; then
+            rm -f "$KILL"
+            move "$JOB" "$PENDING" && say "Interrupted $NAME (back to pending)"
         else
             move "$JOB" "$FAILED"; failures=$((failures + 1))
             say "FAILED $NAME (exit $rc, log: $JOBLOG)"
@@ -465,11 +522,17 @@ def kill(config: ClusterConfig) -> None:
     stop(
         config, quiet=True
     )  # stop files first, so the workers do not claim the next job
-    script = (
-        f"{_PATH}\nids=$(docker ps -q --filter label=vircampype.queue={config.queue_id})"
-        ' || exit 1\n[ -z "$ids" ] || docker kill $ids >/dev/null\n'
-    )
+    q = shlex.quote
     for node in config.nodes:
+        node_queue = config.on_node(node, config.queue)
+        kill_file = q(f"{node_queue}/logs/{node.name}.kill")
+        stop_file = q(f"{node_queue}/logs/{node.name}.stop")
+        script = (
+            f"{_PATH}\n"
+            f"touch {stop_file} {kill_file} 2>/dev/null || true\n"
+            f"ids=$(docker ps -q --filter label=vircampype.queue={config.queue_id})"
+            ' || exit 1\n[ -z "$ids" ] || docker kill $ids >/dev/null\n'
+        )
         res = _run_on(node, script, timeout=60)
         if res.returncode == 0:
             print(f"  {node.name:14s} killed")
@@ -508,6 +571,34 @@ def _paths_outside(value, nas: list[str]) -> list[str]:
     return []
 
 
+_DURABLE_PATH_KEYS = (
+    "path_data",
+    "path_pype",
+    "path_master_common",
+    "path_master_object",
+    "scamp_cache_dir",
+    "local_gaia_catalog",
+    "local_2mass_catalog",
+    "projection",
+    "sex_detection_image_path",
+    "additional_source_masks",
+)
+
+
+def _invalid_durable_paths(cfg, nas: list[str]) -> list[str]:
+    """Durable setup paths that are relative or outside ``nas``."""
+    if not isinstance(cfg, dict):
+        return []
+    bad = []
+    for key in _DURABLE_PATH_KEYS:
+        val = cfg.get(key)
+        if isinstance(val, str) and (
+            not val.startswith("/") or _root(val, nas) is None
+        ):
+            bad.append(f"{key}={val}")
+    return bad
+
+
 def check(config: ClusterConfig) -> bool:
     """Preflight: configs, queue and every node. Returns True if all is fine."""
     ok = True
@@ -521,13 +612,18 @@ def check(config: ClusterConfig) -> bool:
     first = None
     for name, path in configs.items():
         with open(path) as f:
-            outside = _paths_outside(yaml.safe_load(f), config.nas)
-        if not outside:
+            parsed = yaml.safe_load(f)
+        outside = _paths_outside(parsed, config.nas)
+        invalid_durable = _invalid_durable_paths(parsed, config.nas)
+        if not outside and not invalid_durable:
             first = first or str(path)
         else:
             ok = False
+            problems = outside + [
+                p for p in invalid_durable if p.split("=", 1)[1] not in outside
+            ]
             print(
-                f"  {name}: path(s) outside the NAS (not visible in the containers): {outside}"
+                f"  {name}: path(s) relative or outside the NAS (not visible in the containers): {problems}"
             )
     (Path(config.queue) / "logs").mkdir(parents=True, exist_ok=True)
 

@@ -20,13 +20,24 @@ class MasterLinearity(MasterTables):
 
     @property
     def is_per_channel(self):
-        """Whether this linearity file uses per-channel coefficients."""
+        """Whether this linearity collection uses per-channel coefficients.
+
+        Raises PipelineValueError if a collection mixes legacy per-detector and
+        per-channel linearity masters.
+        """
         if self._is_per_channel is None:
-            try:
-                mode = self.headers_data[0][0]["HIERARCH PYPE LINEARITY MODE"]
-                self._is_per_channel = mode == "channel"
-            except KeyError:
-                self._is_per_channel = False
+            from vircampype.pipeline.errors import PipelineValueError
+
+            modes = set()
+            for file_hdrs in self.headers_data:
+                for hdr in file_hdrs:
+                    modes.add(hdr.get("HIERARCH PYPE LINEARITY MODE") == "channel")
+            if len(modes) > 1:
+                raise PipelineValueError(
+                    "Mixed legacy per-detector and per-channel MasterLinearity files "
+                    "in one collection"
+                )
+            self._is_per_channel = bool(modes and next(iter(modes)))
         return self._is_per_channel
 
     _nl10000 = None

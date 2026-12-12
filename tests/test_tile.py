@@ -144,6 +144,14 @@ class TestSaturationMapPaths(unittest.TestCase):
             with patch(target, return_value=0) as build:
                 paw.build_saturation_maps()
             self.assertEqual(build.called, rebuilt)
+        # Rebuilt when weight is newer than map even if image is older
+        path_weight = path_paw.replace(".fits", ".weight.fits")
+        fits.PrimaryHDU().writeto(path_weight)
+        os.utime(path_map, (t_image + 100, t_image + 100))
+        os.utime(path_weight, (t_image + 200, t_image + 200))
+        with patch(target, return_value=0) as build:
+            paw.build_saturation_maps()
+        self.assertTrue(build.called)
         os.remove(path_map)
         with patch(target, return_value=0) as build:
             paw.build_saturation_maps()

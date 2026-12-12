@@ -12,10 +12,13 @@ import numpy as np
 from astropy.io import fits
 
 from tests.test_sdpcheck import make_products
-from vircampype.tools.completeness import (_fit_completeness,
-                                           _generate_star_list, _logistic,
-                                           build_completeness_image,
-                                           completeness_cards)
+from vircampype.tools.completeness import (
+    _fit_completeness,
+    _generate_star_list,
+    _logistic,
+    build_completeness_image,
+    completeness_cards,
+)
 from vircampype.tools.fitstools import _compute_tile_edges
 from vircampype.tools.productmeta import set_cards
 
@@ -82,8 +85,8 @@ class TestGenerateStarList(unittest.TestCase):
         )
         self.assertEqual(stars.shape, (50, 3))
         x, y, mag = stars[:, 0], stars[:, 1], stars[:, 2]
-        self.assertTrue(((x >= 99.5) & (x <= 119.5)).all())
-        self.assertTrue(((y >= 59.5) & (y <= 79.5)).all())
+        self.assertTrue(((x >= 100.5) & (x <= 120.5)).all())
+        self.assertTrue(((y >= 60.5) & (y <= 80.5)).all())
         self.assertTrue(((mag >= 17.0) & (mag <= 20.0)).all())
         with open(self.out_path) as f:
             self.assertEqual(len(f.readlines()), 50)
@@ -97,8 +100,8 @@ class TestGenerateStarList(unittest.TestCase):
             border=30,
         )
         x, y = stars[:, 0], stars[:, 1]
-        self.assertTrue(((x >= 30) & (x <= 120)).all())
-        self.assertTrue(((y >= 30) & (y <= 70)).all())
+        self.assertTrue(((x >= 30.5) & (x <= 120.5)).all())
+        self.assertTrue(((y >= 30.5) & (y <= 70.5)).all())
 
     def test_empty_mask_returns_empty(self):
         stars = _generate_star_list(

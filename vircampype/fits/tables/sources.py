@@ -220,18 +220,37 @@ class MasterPhotometry2Mass(MasterPhotometry):
             If the passband is not available.
 
         """
-        if None not in (self.setup.reference_mag_lo, self.setup.reference_mag_hi):
-            return self.setup.reference_mag_lo, self.setup.reference_mag_hi
-
-        # In case this is not given in the setup, default to standard values for bands
+        # Default per-band limits; allow independent one-sided overrides from setup
         if "j" in passband.lower():
-            return 12.0, 15.5
+            default_lo, default_hi = 12.0, 15.5
         elif "h" in passband.lower():
-            return 11.5, 15.0
+            default_lo, default_hi = 11.5, 15.0
         elif "k" in passband.lower():
-            return 11.0, 14.5
+            default_lo, default_hi = 11.0, 14.5
+        elif None not in (self.setup.reference_mag_lo, self.setup.reference_mag_hi):
+            default_lo, default_hi = (
+                self.setup.reference_mag_lo,
+                self.setup.reference_mag_hi,
+            )
         else:
             raise ValueError(f"Passband '{passband}' not available")
+
+        lo = (
+            default_lo
+            if self.setup.reference_mag_lo is None
+            else self.setup.reference_mag_lo
+        )
+        hi = (
+            default_hi
+            if self.setup.reference_mag_hi is None
+            else self.setup.reference_mag_hi
+        )
+        if lo >= hi:
+            raise ValueError(
+                f"Invalid reference magnitude limits for '{passband}': "
+                f"lo ({lo}) must be less than hi ({hi})"
+            )
+        return lo, hi
 
     @property
     def path_mag_lo_auto(self) -> str:

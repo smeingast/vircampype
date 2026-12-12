@@ -452,12 +452,17 @@ def aperture_error_inflation(
 
 def _bright_point_sources(table, snr_min: float = 50.0) -> np.ndarray:
     """Boolean mask of clean, well-measured point sources in a SExtractor table."""
-    return (
+    mask = (
         (table["CLASS_STAR"] > 0.8)
         & (table["FLAGS"] == 0)
         & (table["SNR_WIN"] > snr_min)
         & np.isfinite(table["FWHM_IMAGE"])
     )
+    try:
+        mask &= table["IMAFLAGS_ISO"] == 0
+    except KeyError:
+        pass
+    return mask
 
 
 def limiting_magnitude(table, catalog_header, backsig, setup, nsigma: float = 5.0):

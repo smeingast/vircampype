@@ -56,20 +56,22 @@ class FitsImages(FitsFiles):
         if self._ndit is not None:
             return self._ndit
 
-        # If available, read it, else set 1 for all files
-        try:
-            self._ndit = self.read_from_prime_headers(
-                keywords=[self.setup.keywords.ndit]
-            )[0]
-        except KeyError:
-            # NDIT scales dark/flat/read-noise calibration, so a silently
-            # wrong assumption must at least be on record.
+        # Read NDIT independently per file; default to 1 only for files missing it
+        key = self.setup.keywords.ndit
+        ndits = []
+        missing = []
+        for idx, hdr in enumerate(self.headers_primary):
+            if key in hdr:
+                ndits.append(hdr[key])
+            else:
+                ndits.append(1)
+                missing.append(self.basenames[idx])
+        if missing:
             logging.getLogger(__name__).warning(
-                f"NDIT keyword '{self.setup.keywords.ndit}' not found; "
-                f"assuming NDIT=1 for {self.n_files} file(s)"
+                f"NDIT keyword '{key}' not found in {len(missing)}/{self.n_files} "
+                f"file(s) (e.g. '{missing[0]}'); assuming NDIT=1 for those file(s)"
             )
-            self._ndit = [1] * self.n_files
-
+        self._ndit = ndits
         return self._ndit
 
     _texptime = None
@@ -615,8 +617,10 @@ class FitsImages(FitsFiles):
             # Get the closest in time
             matched.extend(a.match_mjd(match_to=b, max_lag=max_lag).paths_full)
 
-        # Return
-        return match_to.__class__(setup=self.setup, file_paths=matched)
+        # Return in exact 1-to-1 order of self.paths_full
+        return match_to.__class__._from_ordered_paths(
+            setup=self.setup, file_paths=matched
+        )
 
     def match_passband(self, match_to, max_lag=None):
         """
@@ -667,8 +671,10 @@ class FitsImages(FitsFiles):
                 # Get the closest in time
                 matched.extend(a.match_mjd(match_to=b, max_lag=max_lag).paths_full)
 
-        # Return
-        return match_to.__class__(setup=match_to.setup, file_paths=matched)
+        # Return in exact 1-to-1 order of self.paths_full
+        return match_to.__class__._from_ordered_paths(
+            setup=match_to.setup, file_paths=matched
+        )
 
     # =========================================================================== #
     # Master images
@@ -751,9 +757,51 @@ class FitsImages(FitsFiles):
             MasterSourceMask instance holding all matches for the current instance.
 
         """
-        return self.match_mjd(
-            match_to=self.get_master_images().source_mask, max_lag=1 / 86400
-        )
+        import re
+
+        masks = self.get_master_images().source_mask
+        if len(masks) == 0 or len(self) == 0:
+            return masks.__class__(setup=self.setup, file_paths=[])
+
+        # Deduplicate per (MJD, filename filter tag) when both legacy 4-decimal
+        # and canonical 6-decimal filenames exist, explicitly preferring 6-decimal.
+        best_by_key: dict[tuple[float, str], tuple[bool, str]] = {}
+        for path, mjd in zip(masks.paths_full, masks.mjd):
+            base = os.path.basename(path)
+            is_six_dec = bool(re.search(r"\.\d+\.\d{6}\.", base))
+            m_fil = re.search(r"\.FIL_([^.]+)\.fits$", base)
+            fil_tag = m_fil.group(1) if m_fil else ""
+            key = (float(mjd), fil_tag)
+            prev = best_by_key.get(key)
+            if prev is None or (is_six_dec and not prev[0]):
+                best_by_key[key] = (is_six_dec, path)
+
+        deduped = [(p, mjd, fil_tag) for (mjd, fil_tag), (_, p) in best_by_key.items()]
+        try:
+            self_pbs = self.passband
+        except KeyError:
+            self_pbs = [None] * len(self)
+
+        max_lag = 1 / 86400
+        matched: list[str] = []
+        for exp_mjd, pb in zip(self.mjd, self_pbs):
+            candidates = [
+                (p, m) for p, m, ft in deduped if pb is None or ft in ("", pb)
+            ]
+            if not candidates:
+                raise ValueError(
+                    f"No matching source mask found for passband '{pb}' at MJD {exp_mjd}"
+                )
+            diffs = [abs(float(exp_mjd) - m) for _, m in candidates]
+            min_diff = min(diffs)
+            if min_diff > max_lag:
+                raise ValueError(
+                    f"No match within allowed time frame "
+                    f"({max_lag} < {np.round(min_diff, decimals=4)})"
+                )
+            matched.append(candidates[diffs.index(min_diff)][0])
+
+        return masks.__class__._from_ordered_paths(setup=self.setup, file_paths=matched)
 
     def get_master_sky(self):
         """
@@ -799,7 +847,9 @@ class FitsImages(FitsFiles):
             x.replace(".fits", ".weight.fits") for x in self.paths_full
         ]
         if sum([os.path.isfile(x) for x in master_weight_paths]) == len(self):
-            return MasterWeight(file_paths=master_weight_paths, setup=self.setup)
+            return MasterWeight._from_ordered_paths(
+                file_paths=master_weight_paths, setup=self.setup
+            )
 
         # If no local paths are found, fetch image weights
         master_weight_paths = self.match_passband(
@@ -807,23 +857,59 @@ class FitsImages(FitsFiles):
             max_lag=self.setup.master_max_lag_weight,
         ).paths_full
         if sum([os.path.isfile(x) for x in master_weight_paths]) == len(self):
-            return MasterWeight(file_paths=master_weight_paths, setup=self.setup)
+            return MasterWeight._from_ordered_paths(
+                file_paths=master_weight_paths, setup=self.setup
+            )
 
         # If not all images have associated weights now, then something went wrong
         raise ValueError("Not all images have weights")
 
     def get_master_weight_image(self):
-        """Return matched per-image master weight maps."""
-        # Import
+        """Return matched per-image master weight maps (1-to-1, 1 s lag)."""
         from vircampype.fits.images.flat import MasterWeight
+        from vircampype.pipeline.errors import PipelineFileNotFoundError
 
-        # If no local paths are founds, try to get a weight for each image
-        master_weight_paths = self.match_mjd(
-            match_to=self.get_master_images().weight_image,
-            max_lag=self.setup.master_max_lag_weight,
-        ).paths_full
-        if sum([os.path.isfile(x) for x in master_weight_paths]) == len(self):
-            return MasterWeight(file_paths=master_weight_paths, setup=self.setup)
+        try:
+            weights = self.get_master_images().weight_image
+        except ValueError as exc:
+            raise PipelineFileNotFoundError(
+                "No per-image master weight maps found!"
+            ) from exc
+        if len(weights) == 0:
+            raise PipelineFileNotFoundError("No per-image master weight maps found!")
+        import re
+
+        best_by_mjd: dict[float, tuple[bool, str]] = {}
+        for path, mjd in zip(weights.paths_full, weights.mjd):
+            is_six_dec = bool(re.search(r"MJD_\d+\.\d{6}\.", os.path.basename(path)))
+            key = float(mjd)
+            prev = best_by_mjd.get(key)
+            if prev is None or (is_six_dec and not prev[0]):
+                best_by_mjd[key] = (is_six_dec, path)
+        if len(best_by_mjd) < len(weights):
+            weights = weights.__class__(
+                setup=self.setup, file_paths=[p for _, p in best_by_mjd.values()]
+            )
+        try:
+            matched = self.match_mjd(match_to=weights, max_lag=1 / 86400)
+        except ValueError as exc:
+            raise PipelineFileNotFoundError(
+                f"Missing per-image master weight map: {exc}"
+            ) from exc
+        if len(matched) != len(self) or not all(
+            os.path.isfile(x) for x in matched.paths_full
+        ):
+            raise PipelineFileNotFoundError(
+                "Not all images have per-image master weight maps!"
+            )
+        if len(set(matched.paths_full)) < len(set(self.paths_full)):
+            raise PipelineFileNotFoundError(
+                "Ambiguous per-image master weight matching: multiple exposures "
+                "matched the same weight map"
+            )
+        return MasterWeight._from_ordered_paths(
+            file_paths=matched.paths_full, setup=self.setup
+        )
 
     def get_master_illumination_correction(self):
         """

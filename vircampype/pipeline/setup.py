@@ -192,7 +192,7 @@ class Setup:
     photometric_error_background_beta: float = (
         0.0084  # Coherent-background variance per px^2 (units of pixel variance)
     )
-    photometric_error_background_dmax: float = (
+    photometric_error_background_dmax: float | None = (
         8.0  # Aperture diameter (px) beyond which the beta term is held constant
     )
     native_pixel_scale: float = (
@@ -412,8 +412,17 @@ class Setup:
 
     def __post_init__(self):
         # Simple setup check
-        if self.name is None:
-            raise PipelineValueError("Pipeline setup needs a name")
+        if (
+            not isinstance(self.name, str)
+            or not self.name
+            or self.name != self.name.strip()
+            or "/" in self.name
+            or "\\" in self.name
+            or self.name in (".", "..")
+        ):
+            raise PipelineValueError(
+                f"Pipeline setup needs a valid single-component name (got {self.name!r})"
+            )
         if self.path_data is None or not os.path.exists(self.path_data):
             raise PipelineValueError("Please provide valid path to data")
         if self.path_pype is None:
@@ -438,16 +447,16 @@ class Setup:
             self.n_jobs = max(1, physical_cores + self.n_jobs)
         elif self.n_jobs > physical_cores:
             self.n_jobs = physical_cores
-        self.n_jobs_basic = min(self.n_jobs_basic, self.n_jobs)
-        self.n_jobs_sex = min(self.n_jobs_sex, self.n_jobs)
-        if self.n_jobs_scamp is None:
-            self.n_jobs_scamp = self.n_jobs
-        else:
-            self.n_jobs_scamp = min(self.n_jobs_scamp, self.n_jobs)
-        if self.n_jobs_swarp is None:
-            self.n_jobs_swarp = self.n_jobs
-        else:
-            self.n_jobs_swarp = min(self.n_jobs_swarp, self.n_jobs)
+        for attr in ("n_jobs_basic", "n_jobs_sex", "n_jobs_scamp", "n_jobs_swarp"):
+            val = getattr(self, attr)
+            if val is None:
+                setattr(self, attr, self.n_jobs)
+            else:
+                if not isinstance(val, int) or isinstance(val, bool) or val < 1:
+                    raise PipelineValueError(
+                        f"{attr} must be a positive integer (got {val!r})"
+                    )
+                setattr(self, attr, min(val, self.n_jobs))
 
         # Validate saturation overrides (detector number 1-16 -> positive ADU)
         if self.saturation_override is not None:
@@ -613,8 +622,12 @@ class Setup:
         ]
 
     def __check_flat_type(self):
-        if self.flat_type.lower() not in ["sky", "twilight"]:
+        if not isinstance(self.flat_type, str):
             raise PipelineValueError("Flat type must be either 'sky' or 'twilight'")
+        normalized = self.flat_type.strip().lower()
+        if normalized not in ("sky", "twilight"):
+            raise PipelineValueError("Flat type must be either 'sky' or 'twilight'")
+        self.flat_type = normalized
 
     def __set_projection(self):
         # If the attribute is already a Projection instance, do nothing
@@ -723,7 +736,7 @@ class Setup:
             return setup
 
         elif isinstance(setup, dict):
-            params = dict(setup)
+            params = {**setup, **kwargs}
             cls._reject_obsolete_keys(params)
             cls._drop_deprecated_keys(params)
             return cls(**params)

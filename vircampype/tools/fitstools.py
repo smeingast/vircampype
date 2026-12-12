@@ -1,6 +1,8 @@
 import logging
 import os.path
 import re
+import shlex
+import shutil
 import time
 import warnings
 from pathlib import Path
@@ -304,7 +306,7 @@ def make_mef_image(
     if len(paths_input) == 0:
         raise ValueError("No images to combine")
 
-    if not hasattr(add_constant, "__len__"):
+    if isinstance(add_constant, str) or not hasattr(add_constant, "__len__"):
         add_constant = [add_constant] * len(paths_input)
 
     hdulist = fits.HDUList()
@@ -816,13 +818,17 @@ def compress_images(
         If True, pass ``-D -Y`` to ``fpack`` to delete originals after
         compression. Default is False.
     """
-    fpack = which(exe)
+    fpack = shutil.which(exe)
+    if fpack is None:
+        raise FileNotFoundError(f"Executable not found: {exe}")
     paths_out = [x.replace(".fits", ".fits.fz") for x in images]
     done = [os.path.isfile(x) for x in paths_out]
     flags = "-D -Y " if delete_originals else ""
-    cmds = [f"{fpack} {flags}-q {q} {x}" for x in images]
+    cmds = [f"{shlex.quote(fpack)} {flags}-q {q} {shlex.quote(x)}" for x in images]
     cmds = [c for c, d in zip(cmds, done) if not d]
-    run_commands_shell_parallel(cmds=cmds, n_jobs=n_jobs, label="Compressing")
+    run_commands_shell_parallel(
+        cmds=cmds, n_jobs=n_jobs, label="Compressing", raise_on_error=True
+    )
 
 
 def make_gaia_refcat(
@@ -1014,7 +1020,11 @@ def fits2ldac(path_in: str, path_out: str, extension: int = 1) -> None:
     cols = fits.ColDefs([col1])
     ext2 = fits.BinTableHDU.from_columns(cols)
     ext2.header["EXTNAME"] = "LDAC_IMHEAD"
-    ext2.header["TDIM1"] = f"(80, {len(ext2_str) / 80})"
+    if len(ext2_str) % 80 != 0:
+        raise PipelineValueError(
+            f"FITS header string length ({len(ext2_str)}) is not a multiple of 80"
+        )
+    ext2.header["TDIM1"] = f"(80, {len(ext2_str) // 80})"
     ext3 = fits.BinTableHDU(data)
     ext3.header["EXTNAME"] = "LDAC_OBJECTS"
     prihdu = fits.PrimaryHDU(header=fits.Header())
@@ -1297,7 +1307,11 @@ def tile_fits(
                     tile_name = f"{prefix}_x{i:03d}_y{j:03d}.fits"
                     tile_path = str(out_dir / tile_name)
 
-                    write_tile = overwrite or not os.path.isfile(tile_path)
+                    write_tile = (
+                        overwrite
+                        or not os.path.isfile(tile_path)
+                        or os.path.getmtime(tile_path) < os.path.getmtime(image_path)
+                    )
                     # Defined here: the weight check below needs it too.
                     expected_shape = (y1 - y0, x1 - x0)
 
@@ -1324,7 +1338,7 @@ def tile_fits(
                             tile_path,
                             tile_data,
                             header=tile_header,
-                            overwrite=overwrite,
+                            overwrite=True,
                             output_verify="fix",
                         )
                         n_written += 1
@@ -1341,7 +1355,12 @@ def tile_fits(
                         weight_name = f"{prefix}_x{i:03d}_y{j:03d}.weight.fits"
                         weight_tile_path = str(out_dir / weight_name)
 
-                        write_weight = overwrite or not os.path.isfile(weight_tile_path)
+                        write_weight = (
+                            overwrite
+                            or not os.path.isfile(weight_tile_path)
+                            or os.path.getmtime(weight_tile_path)
+                            < os.path.getmtime(weight_path)
+                        )
 
                         if not write_weight:
                             with fits.open(weight_tile_path) as existing:
@@ -1363,7 +1382,7 @@ def tile_fits(
                                 weight_tile_path,
                                 weight_tile,
                                 header=tile_header,
-                                overwrite=overwrite,
+                                overwrite=True,
                                 output_verify="fix",
                             )
                         tile_info["weight"] = weight_tile_path
