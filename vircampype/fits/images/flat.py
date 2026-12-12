@@ -259,9 +259,7 @@ class FlatTwilight(FlatImages):
                     sat_lim = raw_saturation_limit(sat, dit, cff)
                     sat_mask = cube.cube[i] > sat_lim
                     valid = bpm.cube[i] == 0
-                    sat_frac = (
-                        float(sat_mask[valid].mean()) if np.any(valid) else 1.0
-                    )
+                    sat_frac = float(sat_mask[valid].mean()) if np.any(valid) else 1.0
                     if sat_frac > 0.5:
                         cube.cube[i] = np.nan
                         log.warning(
@@ -860,12 +858,19 @@ class FlatLampLin(FlatImages):
                     )
 
                 # Detector-level NL10000 as mean across channels (for QC)
-                nl10000 = float(np.nanmean(channel_nl10000))
-                log.info(
-                    f"Detector {idx_hdu}: mean NL at {ref_adu} ADU = {nl10000:.3f}% "
-                    f"(range {np.nanmin(channel_nl10000):.3f}% to "
-                    f"{np.nanmax(channel_nl10000):.3f}%)"
-                )
+                if np.any(np.isfinite(channel_nl10000)):
+                    nl10000 = float(np.nanmean(channel_nl10000))
+                    log.info(
+                        f"Detector {idx_hdu}: mean NL at {ref_adu} ADU = {nl10000:.3f}% "
+                        f"(range {np.nanmin(channel_nl10000):.3f}% to "
+                        f"{np.nanmax(channel_nl10000):.3f}%)"
+                    )
+                else:
+                    nl10000 = np.nan
+                    log.warning(
+                        f"Detector {idx_hdu}: linearity ramp did not reach reference "
+                        f"ADU ({ref_adu}); QC NL10000 left undefined"
+                    )
 
                 # Linearize detector-level flux for QC table columns using
                 # mean coefficients across all channels
@@ -914,13 +919,22 @@ class FlatLampLin(FlatImages):
                     decimals=1,
                     comment="Saturation limit (ADU)",
                 )
-                add_float_to_header(
-                    header=hdr,
-                    key="HIERARCH PYPE QC NL10000",
-                    value=nl10000,
-                    decimals=3,
-                    comment="Mean non-linearity at ref ADU (%)",
-                )
+                if np.isfinite(nl10000):
+                    add_float_to_header(
+                        header=hdr,
+                        key="HIERARCH PYPE QC NL10000",
+                        value=nl10000,
+                        decimals=3,
+                        comment="Mean non-linearity at ref ADU (%)",
+                    )
+                else:
+                    hdr.append(
+                        fits.Card(
+                            keyword="HIERARCH PYPE QC NL10000",
+                            value=None,
+                            comment="Mean non-linearity at ref ADU (%)",
+                        )
+                    )
 
                 # Add data to HDU
                 cdit = fits.Column(name="texp", format="D", array=texptime)
@@ -943,7 +957,7 @@ class FlatLampLin(FlatImages):
                 ],
                 values=[
                     sflats.mjd_mean,
-                    sflats.time_obs_mean,
+                    sflats.time_obs_mean.fits,
                     "MASTER-LINEARITY",
                     len(sflats),
                 ],
@@ -1337,7 +1351,7 @@ class FlatLampGain(FlatImages):
                     flats.dit[0],
                     flats.ndit[0],
                     flats.mjd_mean,
-                    flats.time_obs_mean,
+                    flats.time_obs_mean.fits,
                     "MASTER-GAIN",
                     len(flats),
                 ],

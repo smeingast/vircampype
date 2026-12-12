@@ -7,6 +7,7 @@ import numpy as np
 from vircampype.fits.tables.common import MasterTables
 from vircampype.tools.mathtools import *
 from vircampype.tools.plottools import *
+from vircampype.tools.systemtools import remove_file
 
 
 class MasterLinearity(MasterTables):
@@ -58,10 +59,15 @@ class MasterLinearity(MasterTables):
         if self._nl10000 is not None:
             return self._nl10000
 
-        # Retrieve values and return
-        self._nl10000 = self.read_from_data_headers(
-            keywords=["HIERARCH PYPE QC NL10000"]
-        )[0]
+        # Retrieve values and convert undefined FITS cards to NaN
+        raw = self.read_from_data_headers(keywords=["HIERARCH PYPE QC NL10000"])[0]
+        self._nl10000 = [
+            [
+                float(v) if isinstance(v, (int, float, np.number)) else np.nan
+                for v in row
+            ]
+            for row in raw
+        ]
         return self._nl10000
 
     _coeff = None
@@ -281,10 +287,17 @@ class MasterLinearity(MasterTables):
 
         # Loop over files and create plots
         for path, nl in zip(paths, self.nl10000):
+            finite = np.asarray(nl, dtype=float)
+            finite = finite[np.isfinite(finite)]
+            if finite.size == 0:
+                remove_file(path)
+                continue
+            pad = float(np.std(finite)) or 0.5
             plot_value_detector(
                 values=nl,
                 path=path,
                 ylabel="Non-linearity @10000ADU (%)",
+                yrange=[float(finite.min()) - pad, float(finite.max()) + pad],
                 axis_size=axis_size,
                 hlines=[0],
                 dpi=self.setup.qc_plot_dpi,
@@ -412,8 +425,12 @@ class MasterLinearity(MasterTables):
                 )
 
                 # Annotate non-linearity and detector ID
+                nl_val = nl10000[idx]
+                nl_str = (
+                    f"{np.round(nl_val, decimals=2)}%" if np.isfinite(nl_val) else "N/A"
+                )
                 ax.annotate(
-                    f"NL$_{{10000}}$ = {np.round(nl10000[idx], decimals=2)}%",
+                    f"NL$_{{10000}}$ = {nl_str}",
                     xy=(0.03, 0.96),
                     xycoords="axes fraction",
                     ha="left",

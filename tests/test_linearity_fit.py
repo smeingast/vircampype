@@ -266,6 +266,129 @@ class TestRawSaturationAndMissingLinearity(unittest.TestCase):
                 with self.assertRaises(PipelineValueError):
                     ft.build_master_twilight_flat()
 
+    def test_master_linearity_fits_date_obs_and_undefined_nl10000(self):
+        import os
+        import tempfile
+
+        from astropy.io import fits
+        from astropy.time import Time
+
+        from tests.test_cube import make_test_setup
+        from vircampype.data.cube import ImageCube
+        from vircampype.fits.images.flat import FlatLampLin
+        from vircampype.fits.tables.linearity import MasterLinearity
+
+        with tempfile.TemporaryDirectory() as d:
+            setup = make_test_setup(d)
+            setup.qc_plots = True
+            setup.linearity_reference_adu = 10000.0
+
+            # 6-DIT underilluminated ramp reaching only ~5000 ADU (< ref_adu=10000)
+            dits = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+            ny, nx = 16, 256  # 16 channels x 16 px
+            coeff = [0.0, 1.0, -5e-6, -1e-11]
+            flat_cube = np.empty((len(dits), ny, nx), dtype=np.float32)
+            for i, t in enumerate(dits):
+                kk = 1.0011 / t
+                f = (1 + kk) ** np.arange(4) - kk ** np.arange(4)
+                x = 800.0 * t
+                flat_cube[i] = sum(
+                    c * fj * x**j for j, (c, fj) in enumerate(zip(coeff, f))
+                )
+            dark_cube = np.zeros_like(flat_cube)
+
+            class _FakeBPM:
+                basenames2log = "fake"
+
+                def hdu2cube(self, hdu_index, dtype=None):
+                    return ImageCube(
+                        setup=setup, cube=np.zeros((len(dits), ny, nx), dtype=np.uint8)
+                    )
+
+            class _FakeDarks:
+                dit = dits
+                ndit = [1] * len(dits)
+                mjd_mean = 60000.5
+
+                def __len__(self):
+                    return len(dits)
+
+                def split_lag(self, max_lag):
+                    return [self]
+
+                def hdu2cube(self, hdu_index):
+                    return ImageCube(setup=setup, cube=dark_cube.copy())
+
+            class _FakeLinFlats(FlatLampLin):
+                def __init__(self):
+                    self.setup = setup
+                    self.paths_full = [f"{d}/lin{i}.fits" for i in range(len(dits))]
+
+                @property
+                def n_files(self):
+                    return len(dits)
+
+                @property
+                def basenames2log(self):
+                    return "fake"
+
+                def __len__(self):
+                    return len(dits)
+
+                def split_lag(self, max_lag):
+                    return [self]
+
+                def check_compatibility(self, **kw):
+                    pass
+
+                @property
+                def dit(self):
+                    return dits
+
+                @property
+                def texptime(self):
+                    return dits
+
+                @property
+                def ndit(self):
+                    return [1] * len(dits)
+
+                @property
+                def mjd_mean(self):
+                    return 60000.5
+
+                @property
+                def time_obs_mean(self):
+                    return Time(60000.5, format="mjd")
+
+                @property
+                def iter_data_hdu(self):
+                    return [[1]] * len(dits)
+
+                def get_master_bpm(self):
+                    return _FakeBPM()
+
+                def hdu2cube(self, hdu_index):
+                    return ImageCube(setup=setup, cube=flat_cube.copy())
+
+            os.makedirs(setup.folders["master_common"], exist_ok=True)
+            os.makedirs(setup.folders["qc_linearity"], exist_ok=True)
+            fl = _FakeLinFlats()
+            fl.build_master_linearity(darks=_FakeDarks())
+
+            outpath = (
+                f"{setup.folders['master_common']}"
+                f"MASTER-LINEARITY.MJD_{fl.mjd_mean:0.4f}.fits.tab"
+            )
+            self.assertTrue(os.path.isfile(outpath))
+            with fits.open(outpath) as hdul:
+                date_obs = hdul[0].header[setup.keywords.date_ut]
+                self.assertEqual(date_obs, Time(60000.5, format="mjd").fits)
+                self.assertIn("T", date_obs)
+                self.assertIsNone(hdul[1].header["HIERARCH PYPE QC NL10000"])
+            ml = MasterLinearity(setup=setup, file_paths=outpath)
+            self.assertTrue(np.isnan(ml.nl10000[0][0]))
+
 
 if __name__ == "__main__":
     unittest.main()

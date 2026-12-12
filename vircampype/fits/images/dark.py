@@ -176,7 +176,7 @@ class DarkImages(FitsImages):
                     files.dit[0],
                     files.ndit[0],
                     files.mjd_mean,
-                    files.time_obs_mean,
+                    files.time_obs_mean.fits,
                     "MASTER-DARK",
                     len(files),
                 ],

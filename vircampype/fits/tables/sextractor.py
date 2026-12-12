@@ -859,7 +859,7 @@ class AstrometricCalibratedSextractorCatalogs(SextractorCatalogs):
                     "MASTER-ILLUMINATION-CORRECTION",
                     files.mjd_mean,
                     files.passband[0],
-                    files.time_obs_mean,
+                    files.time_obs_mean.fits,
                     len(files),
                 ],
             )

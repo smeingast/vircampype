@@ -430,14 +430,13 @@ def linearize_data(data, coeff, texptime, reset_read_overhead):
 
     def _real_quadratic(a_val, b_val, c_val):
         if c_val == 0:
-            return (
-                (np.full(data.size, np.nan),)
-                if b_val == 0
-                else (-a_val / b_val,)
-            )
+            return (np.full(data.size, np.nan),) if b_val == 0 else (-a_val / b_val,)
         disc = b_val**2 - 4.0 * c_val * a_val
         sqrt_disc = np.where(disc >= 0, np.sqrt(np.maximum(disc, 0.0)), np.nan)
-        return ((-b_val + sqrt_disc) / (2.0 * c_val), (-b_val - sqrt_disc) / (2.0 * c_val))
+        return (
+            (-b_val + sqrt_disc) / (2.0 * c_val),
+            (-b_val - sqrt_disc) / (2.0 * c_val),
+        )
 
     # Get the roots of all data points
     if order == 2:
