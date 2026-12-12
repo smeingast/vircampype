@@ -971,3 +971,53 @@ class TestBestApertureSelection(unittest.TestCase):
         np.testing.assert_array_equal(best_aperture_magnitude(t1d, [6.0]), [14.0, 15.0])
         with self.assertRaises(PipelineValueError):
             best_aperture_magnitude(t1d, [3.0, 6.0])
+
+
+class TestCleanSourceTableSaturationFlag(unittest.TestCase):
+    """Map-aware FLAGS bit-4 opt-in in clean_source_table."""
+
+    def test_allow_saturation_flag_requires_imaflags_and_rejects_other_bits(self):
+        from vircampype.tools.tabletools import clean_source_table
+
+        t = Table()
+        # 0, 2 (clean); 4, 6 (scalar bit 4 only); 4 with IMAFLAGS=1 (truly sat);
+        # 1, 5, 8, 12 (other SExtractor flags); masked flag
+        t["FLAGS"] = MaskedColumn(
+            [0, 2, 4, 6, 4, 1, 5, 8, 12, 0],
+            mask=[False] * 9 + [True],
+        )
+        t["IMAFLAGS_ISO"] = MaskedColumn(
+            [0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
+            mask=[False] * 10,
+        )
+
+        # Default strictly rejects FLAGS=4 and FLAGS=6
+        _, mask_default = clean_source_table(t, return_filter=True)
+        np.testing.assert_array_equal(
+            mask_default,
+            [True, True, False, False, False, False, False, False, False, False],
+        )
+
+        # Opt-in accepts FLAGS in {0,2,4,6} only when IMAFLAGS_ISO == 0
+        _, mask_allow = clean_source_table(
+            t, allow_saturation_flag=True, return_filter=True
+        )
+        np.testing.assert_array_equal(
+            mask_allow,
+            [True, True, True, True, False, False, False, False, False, False],
+        )
+
+        # Masked IMAFLAGS_ISO is rejected even with allow_saturation_flag=True
+        t_masked_ima = t.copy()
+        t_masked_ima["IMAFLAGS_ISO"].mask[2] = True
+        _, mask_m = clean_source_table(
+            t_masked_ima, allow_saturation_flag=True, return_filter=True
+        )
+        self.assertFalse(mask_m[2])
+
+        # Without IMAFLAGS_ISO (legacy table), allow_saturation_flag stays strict
+        t_legacy = Table({"FLAGS": [0, 2, 4, 6]})
+        _, mask_leg = clean_source_table(
+            t_legacy, allow_saturation_flag=True, return_filter=True
+        )
+        np.testing.assert_array_equal(mask_leg, [True, True, False, False])
