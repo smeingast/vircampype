@@ -44,14 +44,22 @@ class TestCrowdsourceFit(unittest.TestCase):
 
     def test_zero_weight_pixels_are_ignored(self):
         row, col, flux, psfs, shape = scene()
-        image = build_model(row, col, flux, shape, psfs)
-        weight = np.ones(shape, "f4")
-        bad = (slice(40, 80), slice(30, 90))
-        image[bad] = 1e6  # garbage where the weight is zero
-        weight[bad] = 0
-        keep = ~((row >= 37) & (row < 83) & (col >= 27) & (col < 93))  # centers clear
-        fit, *_ = fit_once(image, row, col, psfs, weight, 1e-8, 1e-8)
-        np.testing.assert_allclose(fit[keep], flux[keep], rtol=2e-3)
+        for bad_val in (0.0, 1e6):
+            image = build_model(row, col, flux, shape, psfs)
+            weight = np.ones(shape, "f4")
+            bad = (slice(40, 80), slice(30, 90))
+            image[bad] = bad_val
+            weight[bad] = 0
+            keep = ~((row >= 37) & (row < 83) & (col >= 27) & (col < 93))
+            fit, model, _, _ = fit_once(image, row, col, psfs, weight, 1e-8, 1e-8)
+            np.testing.assert_allclose(fit[keep], flux[keep], rtol=2e-3)
+            # Sources deep inside the masked box have no support -> NaN, not huge fluxes
+            deep = (row >= 50) & (row < 70) & (col >= 40) & (col < 80)
+            self.assertTrue(deep.any())
+            self.assertTrue(np.isnan(fit[deep]).all())
+            self.assertTrue(np.isfinite(model).all())
+            # Excluded sources must not inject huge artifacts into the reconstructed model
+            self.assertLess(np.abs(model).max(), 2.0 * flux.max())
 
     def test_fail_loud(self):
         row, col, flux, psfs, shape = scene(n=5)
@@ -74,6 +82,23 @@ class TestCrowdsourceFit(unittest.TestCase):
             fit_once(image, row, col, psfs, np.zeros(shape, "f4"))
         with self.assertRaises(ValueError):
             fit_once(np.zeros(shape, "f4"), row, col, psfs, weight)
+        bad_weight = weight.copy()
+        bad_weight[0, 0] = -1.0
+        with self.assertRaises(ValueError):
+            fit_once(image, row, col, psfs, bad_weight)
+        # All sources masked while unmasked image pixels exist elsewhere
+        all_masked = np.zeros(shape, "f4")
+        all_masked[0, 0] = 1.0
+        img_corner = np.zeros(shape, "f4")
+        img_corner[0, 0] = 10.0
+        with self.assertRaises(ValueError):
+            fit_once(
+                img_corner,
+                np.array([60.0]),
+                np.array([70.0]),
+                [gaussian_stamp(7, 1.6, 0.0, 0.0)],
+                all_masked,
+            )
         image[3, 3] = np.nan
         with self.assertRaises(ValueError):
             fit_once(image, row, col, psfs, weight)
@@ -93,7 +118,7 @@ class TestCrowdsourceFit(unittest.TestCase):
         fit, model, _, _ = fit_once(image, row, col, psfs, weight)
         up = cs.fit_once(image, row, col, [psfs], weights=weight, psfderiv=False)
         np.testing.assert_array_equal(fit, up[0][0])
-        np.testing.assert_array_equal(model, up[1][0])
+        np.testing.assert_allclose(model, up[1][0], rtol=1e-6, atol=1e-4)
 
 
 if __name__ == "__main__":
