@@ -2,9 +2,9 @@
 # (https://github.com/schlafly/crowdsource, commit e648ee9, crowdsource_base.py:
 # build_model, pad_image_and_weight, build_sparse_matrix, solve_and_reconstruct,
 # fit_once, lsqr_cp), reduced to the path vircampype uses: one band, no PSF
-# derivatives, no sky parameters, no starting guess. The arithmetic of that path is
-# unchanged (float32 design matrix, column normalization, LSQR); tests compare it with
-# upstream on a synthetic scene.
+# derivatives, no sky parameters, no starting guess. Zero-weight pixels stay zero
+# (instead of 1e-20) and sources with no positive weighted PSF support are excluded
+# from the solve (returning NaN flux) so masked sources cannot produce huge fluxes.
 #
 # MIT License
 #
@@ -67,10 +67,9 @@ def build_model(
 
 
 def _pad_image_and_weight(im, weight, pad):
-    """Zero-pad image and weight; zero weights become 1e-20 (crowdsource)."""
+    """Zero-pad image and weight, preserving exact zeros on excluded pixels."""
     im_pad = np.pad(im, [pad, pad], constant_values=0.0)
     wt_pad = np.pad(weight, [pad, pad], constant_values=0.0)
-    wt_pad[wt_pad == 0] = 1e-20
     return im_pad, wt_pad
 
 
@@ -157,16 +156,23 @@ def fit_once(
     Returns
     -------
     tuple
-        flux (float32, one per source), model image (same shape as ``image``, the
-        fitted stamps without weights), LSQR stop reason ``istop`` and iterations.
+        flux (float32, one per source; NaN for sources with no positive weighted
+        PSF support), model image (same shape as ``image``, the fitted stamps
+        without weights, omitting excluded sources), LSQR stop reason ``istop``
+        and iterations.
 
     Raises
     ------
     ValueError
         If there is no source, a position lies outside the image or is not finite,
-        a stamp is not a finite odd-sized square, image or weight are not finite,
-        no pixel has positive weight, or the weighted image is zero everywhere.
+        a stamp is not a finite odd-sized square, image or weight are not finite
+        2D arrays of the same shape, weight has negative values, no pixel has
+        positive weight, the weighted image is zero everywhere, or no source has
+        positive weighted PSF support.
     """
+    image, weight = np.asarray(image), np.asarray(weight)
+    if image.ndim != 2 or weight.shape != image.shape:
+        raise ValueError("image and weight must be 2D arrays of the same shape")
     row, col = np.asarray(row), np.asarray(col)
     n = len(row)
     if n == 0:
@@ -177,8 +183,8 @@ def fit_once(
     inside = (rr >= 0) & (rr < image.shape[0]) & (cc >= 0) & (cc < image.shape[1])
     if not inside.all():  # also catches NaN positions
         raise ValueError("source position outside the image or not finite")
+    psfs = [np.asarray(p) for p in psfs]
     for p in psfs:
-        p = np.asarray(p)
         if p.ndim != 2 or p.shape[0] != p.shape[1] or p.shape[0] % 2 != 1:
             raise ValueError(f"PSF stamps must be odd-sized squares, got {p.shape}")
         if p.shape[0] < 3 or not np.isfinite(p).all():
@@ -188,6 +194,8 @@ def fit_once(
             "image and weight must be finite (replace non-finite pixels by 0 and "
             "set their weight to 0)"
         )
+    if (weight < 0).any():
+        raise ValueError("weight must be non-negative")
     if not (weight > 0).any():
         raise ValueError("no pixel with positive weight")
     if not (image * weight).any():
@@ -198,14 +206,27 @@ def fit_once(
     im_pad, wt_pad = _pad_image_and_weight(image, weight, pad)
     rp = rr.astype("i4") + pad
     cp = cc.astype("i4") + pad
-    mat, colnorm = _build_sparse_matrix(im_pad, wt_pad, psfs, rp, cp)
+
+    # Exclude sources whose weighted stamp has no normal float32 L2 support
+    tiny = float(np.finfo("f4").tiny)
+    active = []
+    for i, p in enumerate(psfs):
+        half = p.shape[0] // 2
+        wt = wt_pad[rp[i] - half : rp[i] + half + 1, cp[i] - half : cp[i] + half + 1]
+        wpsf = (p * wt).astype("f4")
+        if float(np.sum(wpsf * wpsf)) > tiny:
+            active.append(i)
+    if not active:
+        raise ValueError("no source has positive weighted PSF support")
+    idx = np.array(active, dtype=int)
+    active_psfs = [psfs[i] for i in idx]
+
+    mat, colnorm = _build_sparse_matrix(im_pad, wt_pad, active_psfs, rp[idx], cp[idx])
     rhs = (im_pad * wt_pad).ravel()
 
     par = _lsqr(mat, rhs, atol=atol, btol=btol)
-    flux_scaled = par[0].copy()
-    flux = par[0] / colnorm
+    flux = np.full(n, np.nan, dtype="f4")
+    flux[idx] = par[0] / colnorm
 
-    model = mat.dot(flux_scaled).reshape(im_pad.shape)[pad:-pad, pad:-pad]
-    wt = wt_pad[pad:-pad, pad:-pad]
-    model /= wt + (wt == 0)
+    model = build_model(row[idx], col[idx], flux[idx], image.shape, active_psfs)
     return flux, model, int(par[1]), int(par[2])
