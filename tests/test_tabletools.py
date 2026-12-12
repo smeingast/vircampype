@@ -910,3 +910,32 @@ class TestSurveyNameReach(unittest.TestCase):
             survey = np.asarray(Table.read(path, hdu=1)["SURVEY"])
             self.assertTrue(np.all(np.char.strip(survey.astype(str)) == "VHS"))
             self.assertEqual(check_product(path, "SCIENCE.SRCTBL", final=False), [])
+
+
+class TestBestApertureSelection(unittest.TestCase):
+    """Best-aperture selection shared by source list creation and photometry QC."""
+
+    def test_matches_equivalent_isophotal_diameter_and_handles_invalid(self):
+        from vircampype.tools.tabletools import (
+            best_aperture_index,
+            best_aperture_magnitude,
+        )
+
+        apertures = [3.0, 6.0, 12.0, 24.0]
+        # Equivalent circular diameters: 3.0, 6.0, 12.0, 24.0, NaN, 0.0
+        isoarea = np.array(
+            [np.pi * (d / 2) ** 2 for d in apertures] + [np.nan, 0.0], dtype=float
+        )
+        idx = best_aperture_index(isoarea, apertures)
+        np.testing.assert_array_equal(idx, [0, 1, 2, 3, 0, 0])
+
+        t = Table()
+        t["ISOAREA_IMAGE"] = isoarea
+        t["MAG_APER_MATCHED_CAL"] = np.arange(len(isoarea) * 4, dtype=float).reshape(
+            len(isoarea), 4
+        )
+        mags = best_aperture_magnitude(t, apertures)
+        np.testing.assert_array_equal(mags, [0.0, 5.0, 10.0, 15.0, 16.0, 20.0])
+
+        with self.assertRaises(PipelineValueError):
+            best_aperture_magnitude(t, apertures[:2])
