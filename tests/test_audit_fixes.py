@@ -3,6 +3,7 @@
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -643,9 +644,15 @@ class TestImageCubeCompletenessAndPhase3Fixes(unittest.TestCase):
 
         tile_img = os.path.join(self._tmp.name, "sub.fits")
         fits.PrimaryHDU(data=np.zeros((4, 4), dtype=np.float32)).writeto(tile_img)
-        with patch(
-            "vircampype.tools.completeness.run_commands_shell_parallel",
-            side_effect=_capture_run,
+        with (
+            patch(
+                "vircampype.tools.astromatic.which",
+                return_value=sys.executable,
+            ),
+            patch(
+                "vircampype.tools.completeness.run_commands_shell_parallel",
+                side_effect=_capture_run,
+            ),
         ):
             build_psf_models(
                 [{"image": tile_img, "weight": None}],
