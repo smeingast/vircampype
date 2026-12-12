@@ -464,3 +464,28 @@ class TestResamplingNoiseCorrelation(unittest.TestCase):
         # below the cap the term is unchanged
         k_nocap = aperture_error_inflation(d, "lanczos3", 0.99, background_beta=0.01)
         np.testing.assert_allclose(k[d <= 8.0], k_nocap[d <= 8.0])
+
+
+class TestMatchedApertureZp(unittest.TestCase):
+    def test_matches_photometric_cards_formula_and_missing_key_raises(self):
+        from types import SimpleNamespace
+
+        from vircampype.tools.photometry import matched_aperture_zp
+
+        setup = SimpleNamespace(
+            apertures=[3.0, 6.0, 12.0], photometric_error_floor=0.01
+        )
+        hdr = fits.Header()
+        zps = [24.98, 25.00, 25.02]
+        errs = [0.004, 0.005, 0.006]
+        for i, (z, e) in enumerate(zip(zps, errs)):
+            hdr[f"HIERARCH PYPE ZP MAG_APER_MATCHED {i}"] = z
+            hdr[f"HIERARCH PYPE ZP ERR MAG_APER_MATCHED {i}"] = e
+
+        zp, zperr = matched_aperture_zp(hdr, setup)
+        self.assertAlmostEqual(zp, 25.0)
+        self.assertAlmostEqual(zperr, np.sqrt(0.005**2 + np.std(zps) ** 2 + 0.01**2))
+
+        del hdr["HIERARCH PYPE ZP MAG_APER_MATCHED 2"]
+        with self.assertRaises(PipelineValueError):
+            matched_aperture_zp(hdr, setup)

@@ -23,6 +23,7 @@ __all__ = [
     "saturation_magnitude",
     "psf_summary",
     "saturation_magnitude_peak",
+    "matched_aperture_zp",
     "photometric_cards",
     "reference_bright_limit",
 ]
@@ -611,6 +612,24 @@ def saturation_magnitude_peak(saturate: float, fwhm_pix: float, zp: float) -> fl
     return float(zp - 2.5 * math.log10(saturate / f))
 
 
+def matched_aperture_zp(catalog_header, setup) -> tuple[float, float]:
+    """Mean matched-aperture zero point (PHOTZP) and combined uncertainty (PHOTZPER)."""
+    zps, zperrs = [], []
+    for i in range(len(setup.apertures)):
+        for key, values in (
+            (f"HIERARCH PYPE ZP MAG_APER_MATCHED {i}", zps),
+            (f"HIERARCH PYPE ZP ERR MAG_APER_MATCHED {i}", zperrs),
+        ):
+            if key not in catalog_header:
+                raise PipelineValueError(f"Catalog header lacks '{key}'")
+            values.append(float(catalog_header[key]))
+    photzp = float(np.mean(zps))
+    photzper = math.sqrt(
+        np.median(zperrs) ** 2 + np.std(zps) ** 2 + setup.photometric_error_floor**2
+    )
+    return photzp, photzper
+
+
 def photometric_cards(
     table, catalog_header, image_header, setup, passband
 ) -> list[tuple[str, object, str]]:
@@ -650,19 +669,7 @@ def photometric_cards(
         If a zero-point keyword is missing or a card cannot be determined.
 
     """
-    zps, zperrs = [], []
-    for i in range(len(setup.apertures)):
-        for key, values in (
-            (f"HIERARCH PYPE ZP MAG_APER_MATCHED {i}", zps),
-            (f"HIERARCH PYPE ZP ERR MAG_APER_MATCHED {i}", zperrs),
-        ):
-            if key not in catalog_header:
-                raise PipelineValueError(f"Catalog header lacks '{key}'")
-            values.append(float(catalog_header[key]))
-    photzp = float(np.mean(zps))
-    photzper = math.sqrt(
-        np.median(zperrs) ** 2 + np.std(zps) ** 2 + setup.photometric_error_floor**2
-    )
+    photzp, photzper = matched_aperture_zp(catalog_header, setup)
     fwhm, ellip = psf_summary(table)
     maglim = limiting_magnitude(
         table, catalog_header, backsig=float(image_header["BACKSIG"]), setup=setup
