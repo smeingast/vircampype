@@ -1,7 +1,9 @@
 """Presets of the 4.0 PSF photometry: PSF star detection on stacks, stack PSF models."""
 
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from tests.test_cube import make_test_setup
 from vircampype.tools.astromatic import PSFExSetup, SextractorSetup
@@ -12,6 +14,9 @@ class TestPsfPresets(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
+        patcher = patch("vircampype.tools.astromatic.which", return_value=sys.executable)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.setup = make_test_setup(self._tmp.name)
 
     def test_psf_stars(self):
@@ -37,7 +42,7 @@ class TestPsfPresets(unittest.TestCase):
         self.assertEqual(cfg["PSF_SAMPLING"], 0.5)
         self.assertEqual(cfg["PSF_SIZE"], "49,49")
         self.assertEqual(cfg["SAMPLE_AUTOSELECT"], "N")
-        self.assertEqual(cfg["SAMPLE_FWHMRANGE"], "1.5,6.0")
+        self.assertEqual(cfg["SAMPLE_FWHMRANGE"], "1.2,8.0")
         self.assertEqual(cfg["BADPIXEL_FILTER"], "Y")
         for key in ("CHECKPLOT_TYPE", "CHECKIMAGE_TYPE"):
             self.assertEqual(cfg[key], "NONE")  # own QC plots (psfmodel.py)
