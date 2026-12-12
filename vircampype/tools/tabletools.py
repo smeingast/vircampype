@@ -1029,7 +1029,9 @@ def best_aperture_index(
 ) -> np.ndarray:
     """Return the aperture index whose diameter is closest to each source's
     equivalent circular isophotal diameter ``2 * sqrt(ISOAREA_IMAGE / pi)``."""
-    area = np.asarray(np.ma.filled(isoarea, np.nan), dtype=float)
+    area = np.asarray(
+        np.ma.filled(np.ma.array(isoarea, dtype=float), np.nan), dtype=float
+    )
     diam = 2.0 * np.sqrt(np.where(np.isfinite(area) & (area > 0), area, 0.0) / np.pi)
     ap = np.asarray(apertures, dtype=float)
     if ap.ndim != 1 or len(ap) == 0:
@@ -1046,10 +1048,22 @@ def best_aperture_magnitude(
     column: str = "MAG_APER_MATCHED_CAL",
 ) -> np.ndarray:
     """Return the aperture-matched magnitude matching each source's isophotal area."""
-    mag_aper = np.asarray(np.ma.filled(table[column], np.nan), dtype=float)
-    if mag_aper.ndim == 1:
-        return mag_aper
+    mag_aper = np.asarray(
+        np.ma.filled(np.ma.array(table[column], dtype=float), np.nan), dtype=float
+    )
     ap = np.asarray(apertures, dtype=float)
+    if ap.ndim != 1 or len(ap) == 0:
+        raise PipelineValueError(
+            "apertures must be a non-empty 1D sequence",
+            logger=logging.getLogger(__name__),
+        )
+    if mag_aper.ndim == 1:
+        if len(ap) != 1:
+            raise PipelineValueError(
+                f"{column} has 1 aperture but {len(ap)} were configured",
+                logger=logging.getLogger(__name__),
+            )
+        return mag_aper
     if mag_aper.shape[1] != len(ap):
         raise PipelineValueError(
             f"{column} has {mag_aper.shape[1]} apertures but {len(ap)} were configured",

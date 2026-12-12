@@ -939,3 +939,35 @@ class TestBestApertureSelection(unittest.TestCase):
 
         with self.assertRaises(PipelineValueError):
             best_aperture_magnitude(t, apertures[:2])
+
+    def test_integer_masked_column_and_1d_aperture_validation(self):
+        from astropy.table.column import MaskedColumn
+
+        from vircampype.tools.tabletools import (
+            best_aperture_index,
+            best_aperture_magnitude,
+        )
+
+        apertures = [3.0, 6.0, 12.0]
+        isoarea = MaskedColumn([7, 28, 113, 28], mask=[False, False, False, True])
+        idx = best_aperture_index(isoarea, apertures)
+        np.testing.assert_array_equal(idx, [0, 1, 2, 0])
+
+        t = Table()
+        t["ISOAREA_IMAGE"] = isoarea
+        t["MAG_APER_MATCHED_CAL"] = MaskedColumn(
+            np.arange(12, dtype=float).reshape(4, 3),
+            mask=[[False] * 3, [False, True, False], [False] * 3, [False] * 3],
+        )
+        mags = best_aperture_magnitude(t, apertures)
+        self.assertEqual(mags[0], 0.0)
+        self.assertTrue(np.isnan(mags[1]))
+        self.assertEqual(mags[2], 8.0)
+        self.assertEqual(mags[3], 9.0)
+
+        t1d = Table()
+        t1d["ISOAREA_IMAGE"] = [10, 20]
+        t1d["MAG_APER_MATCHED_CAL"] = [14.0, 15.0]
+        np.testing.assert_array_equal(best_aperture_magnitude(t1d, [6.0]), [14.0, 15.0])
+        with self.assertRaises(PipelineValueError):
+            best_aperture_magnitude(t1d, [3.0, 6.0])

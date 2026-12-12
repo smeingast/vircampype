@@ -406,7 +406,8 @@ class MasterPhotometry2Mass(MasterPhotometry):
                     self.qflags(passband=passband)[0][0],
                     self.cflags(passband=passband)[0][0],
                 )
-            ]
+            ],
+            dtype=bool,
         )
 
 

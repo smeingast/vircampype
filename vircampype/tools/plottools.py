@@ -63,13 +63,13 @@ def plot_value_detector(
 
     # Get y axis range
     if yrange is None:
-        yrange = [np.min(values) - np.std(values), np.max(values) + np.std(values)]
-
-    if errors is not None:
-        yrange = (
-            np.min(np.array(values) - np.array(errors)) - 0.1 * np.std(values),
-            np.max(np.array(values) + np.array(errors)) + 0.1 * np.std(values),
-        )
+        if errors is not None:
+            yrange = (
+                np.min(np.array(values) - np.array(errors)) - 0.1 * np.std(values),
+                np.max(np.array(values) + np.array(errors)) + 0.1 * np.std(values),
+            )
+        else:
+            yrange = [np.min(values) - np.std(values), np.max(values) + np.std(values)]
 
     # Create figure
     fig, ax = plt.subplots(

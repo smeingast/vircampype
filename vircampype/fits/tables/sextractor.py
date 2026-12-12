@@ -3154,28 +3154,30 @@ class PhotometricCalibratedSextractorCatalogs(AstrometricCalibratedSextractorCat
                     name=path_out,
                 )
 
-            zp_auto = self.read_from_data_headers(
-                keywords=["HIERARCH PYPE ZP MAG_AUTO"]
-            )[0][idx_file]
-            zperr_auto = self.read_from_data_headers(
-                keywords=["HIERARCH PYPE ZP ERR MAG_AUTO"]
-            )[0][idx_file]
+            zp_pairs = [
+                matched_aperture_zp(catalog_header=hdr, setup=self.setup)
+                for hdr in self.headers_data[idx_file]
+            ]
+            zp_matched = [pair[0] for pair in zp_pairs]
+            zperr_matched = [pair[1] for pair in zp_pairs]
 
-            # Machine-readable QC record: cross-detector ZP per file (file log).
+            # Machine-readable QC record: cross-detector PHOTZP per file (file log).
             log.info(
                 f"qc photometry file={self.names[idx_file]} "
-                f"zp_median_mag={float(np.nanmedian(zp_auto)):.4f} "
-                f"zp_scatter_mag={float(np.nanstd(zp_auto)):.4f}"
+                f"zp_median_mag={float(np.nanmedian(zp_matched)):.4f} "
+                f"zp_scatter_mag={float(np.nanstd(zp_matched)):.4f}"
             )
 
             # Create plot
+            zp_med = float(np.nanmedian(zp_matched))
+            yrange = (zp_med - 0.1, zp_med + 0.1) if np.isfinite(zp_med) else None
             plot_value_detector(
-                values=zp_auto,
-                errors=zperr_auto,
+                values=zp_matched,
+                errors=zperr_matched,
                 path=path_out,
-                ylabel="ZP AUTO (mag)",
+                ylabel="PHOTZP (mag)",
                 axis_size=axis_size,
-                yrange=(np.median(zp_auto) - 0.1, np.median(zp_auto) + 0.1),
+                yrange=yrange,
                 dpi=self.setup.qc_plot_dpi,
             )
             log.info(f"Written: {path_out}")
@@ -3262,7 +3264,7 @@ class PhotometricCalibratedSextractorCatalogs(AstrometricCalibratedSextractorCat
                     np.asarray(tab_hdu[self.key_ra], dtype=float)
                 ) & np.isfinite(np.asarray(tab_hdu[self.key_dec], dtype=float))
                 tab_hdu = tab_hdu[finite_rd]
-                if len(tab_hdu) == 0:
+                if len(tab_hdu) == 0 or len(mag_master) == 0:
                     continue
 
                 # Construct skycoordinates
@@ -3276,6 +3278,8 @@ class PhotometricCalibratedSextractorCatalogs(AstrometricCalibratedSextractorCat
                 # Get good indices in reference catalog and in current field
                 idx_master = zp_idx[zp_d2d < 1 * Unit("arcsec")]
                 idx_final = np.arange(len(zp_idx))[zp_d2d < 1 * Unit("arcsec")]
+                if len(idx_final) == 0:
+                    continue
 
                 # Apply indices filter (use delivered aperture-matched magnitude)
                 mag_hdu_match = best_aperture_magnitude(tab_hdu, self.setup.apertures)[
@@ -3316,7 +3320,10 @@ class PhotometricCalibratedSextractorCatalogs(AstrometricCalibratedSextractorCat
                 if (
                     idx_hdu % self.setup.fpa_layout[0] == self.setup.fpa_layout[0] - 1
                 ) | (len(ax_file) == 1):
-                    ax.set_ylabel(rf"$\Delta${self.passband[idx_file]} (mag)")
+                    ax.set_ylabel(
+                        rf"$\Delta${self.passband[idx_file]} "
+                        f"({self.setup.phot_reference_catalog.upper()} $-$ VISTA, mag)"
+                    )
                 else:
                     ax.axes.yaxis.set_ticklabels([])
 
@@ -3428,7 +3435,7 @@ class PhotometricCalibratedSextractorCatalogs(AstrometricCalibratedSextractorCat
                     np.asarray(tab_hdu[self.key_ra], dtype=float)
                 ) & np.isfinite(np.asarray(tab_hdu[self.key_dec], dtype=float))
                 tab_hdu = tab_hdu[finite_rd]
-                if len(tab_hdu) == 0:
+                if len(tab_hdu) == 0 or len(mag_master) == 0:
                     continue
 
                 # Construct skycoordinates
@@ -3442,6 +3449,8 @@ class PhotometricCalibratedSextractorCatalogs(AstrometricCalibratedSextractorCat
                 # Get good indices in reference catalog and in current field
                 idx_master = zp_idx[zp_d2d < 1 * Unit("arcsec")]
                 idx_final = np.arange(len(zp_idx))[zp_d2d < 1 * Unit("arcsec")]
+                if len(idx_final) == 0:
+                    continue
 
                 # Apply indices filter (use delivered aperture-matched magnitude)
                 mag_hdu_match = best_aperture_magnitude(tab_hdu, self.setup.apertures)[
@@ -3450,12 +3459,18 @@ class PhotometricCalibratedSextractorCatalogs(AstrometricCalibratedSextractorCat
                 mag_master_match = mag_master[idx_master]
 
                 # Compute difference between reference and self
-                mag_delta = mag_master_match - mag_hdu_match
+                mag_delta = np.asarray(mag_master_match - mag_hdu_match, dtype=float)
 
-                # Grab X/Y coordinates
-                x_hdu, y_hdu = (
-                    tab_hdu["XWIN_IMAGE"][idx_final],
-                    tab_hdu["YWIN_IMAGE"][idx_final],
+                # Grab X/Y coordinates and drop non-finite matches
+                x_hdu = np.asarray(tab_hdu["XWIN_IMAGE"][idx_final], dtype=float)
+                y_hdu = np.asarray(tab_hdu["YWIN_IMAGE"][idx_final], dtype=float)
+                valid = np.isfinite(mag_delta) & np.isfinite(x_hdu) & np.isfinite(y_hdu)
+                if not np.any(valid):
+                    continue
+                mag_delta, x_hdu, y_hdu = (
+                    mag_delta[valid],
+                    x_hdu[valid],
+                    y_hdu[valid],
                 )
 
                 # Grid data with nearest neighbors
@@ -3533,15 +3548,21 @@ class PhotometricCalibratedSextractorCatalogs(AstrometricCalibratedSextractorCat
                 ax.set_ylim(1, header["NAXIS2"])
 
             # Add colorbar
-            cbar = plt.colorbar(
-                im,
-                cax=cax,
-                orientation="horizontal",
-                label="Zero Point (mag)",
-                ticks=np.arange(-0.1, 0.11, 0.05),
-            )
-            cbar.ax.xaxis.set_ticks_position("top")
-            cbar.ax.xaxis.set_label_position("top")
+            if im is not None:
+                cbar = plt.colorbar(
+                    im,
+                    cax=cax,
+                    orientation="horizontal",
+                    label=(
+                        rf"$\Delta${self.passband[idx_file]} "
+                        f"({self.setup.phot_reference_catalog.upper()} $-$ VISTA, mag)"
+                    ),
+                    ticks=np.arange(-0.1, 0.11, 0.05),
+                )
+                cbar.ax.xaxis.set_ticks_position("top")
+                cbar.ax.xaxis.set_label_position("top")
+            else:
+                cax.set_visible(False)
 
             # # Save plot
             with warnings.catch_warnings():
