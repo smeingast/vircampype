@@ -9,7 +9,7 @@ import unittest
 import numpy as np
 from astropy.io import fits
 
-from vircampype.pipeline.errors import PipelineValueError
+from vircampype.pipeline.errors import PipelineFileNotFoundError, PipelineValueError
 from vircampype.tools import psfmodel as pm
 
 COLUMNS = (
@@ -108,7 +108,9 @@ class TestSelectPsfStars(unittest.TestCase):
         cat = np.concatenate([clean, sat])
         unusable = np.zeros((500, 500), bool)
         for row in sat:
-            unusable[int(round(row["YWIN_IMAGE"] - 1)), int(round(row["XWIN_IMAGE"] - 1))] = True
+            unusable[
+                int(round(row["YWIN_IMAGE"] - 1)), int(round(row["XWIN_IMAGE"] - 1))
+            ] = True
 
         good, info = pm.select_psf_stars(cat, saturate=1000.0, unusable=unusable)
         self.assertAlmostEqual(info["fwhm_ref"], 2.5, delta=0.05)
@@ -279,6 +281,197 @@ class TestSetupSwitch(unittest.TestCase):
                 make_test_setup(d, build_psf_photometry=True, build_stacks=False)
             setup = make_test_setup(d, build_psf_photometry=True, build_stacks=True)
             self.assertTrue(setup.folders["psf"].endswith("processing/psf/"))
+
+
+class TestEmpiricalResidualCorrection(unittest.TestCase):
+    def _synthetic_psf_and_stars(self, n_stars=400, sigma=0.78, seed=7):
+        from scipy.ndimage import map_coordinates
+
+        rng = np.random.default_rng(seed)
+        hdr = fits.Header(
+            {
+                "POLNAXIS": 2,
+                "POLNGRP": 1,
+                "POLNAME1": "XWIN_IMAGE",
+                "POLNAME2": "YWIN_IMAGE",
+                "POLDEG1": 2,
+                "POLZERO1": 500.0,
+                "POLSCAL1": 500.0,
+                "POLZERO2": 500.0,
+                "POLSCAL2": 500.0,
+                "PSF_SAMP": 0.5,
+            }
+        )
+        yy, xx = (np.mgrid[:49, :49] - 24) * 0.5
+        true_psf = np.exp(-(xx**2 + yy**2) / (2 * sigma**2))
+        true_psf /= true_psf.sum() * 0.25  # unit integral per image pixel
+
+        # Perturbed PSFEx model with an artificial negative ringing dip at dx = -2 px
+        model_psf = true_psf.copy()
+        model_psf[24, 20] = -0.006 * true_psf.max()
+        coeffs = np.zeros((6, 49, 49), dtype=float)
+        coeffs[0] = model_psf
+
+        dtype = [
+            ("XWIN_IMAGE", "f8"),
+            ("YWIN_IMAGE", "f8"),
+            ("SNR_WIN", "f8"),
+            ("VIGNET", "f4", (25, 25)),
+        ]
+        cat = np.zeros(n_stars, dtype=dtype)
+        cat["XWIN_IMAGE"] = rng.uniform(50, 950, n_stars)
+        cat["YWIN_IMAGE"] = rng.uniform(50, 950, n_stars)
+        cat["SNR_WIN"] = rng.uniform(80, 1000, n_stars)
+        grid = np.arange(-12, 13, dtype=float)
+        for i in range(n_stars):
+            x0 = cat["XWIN_IMAGE"][i] - 1.0
+            y0 = cat["YWIN_IMAGE"][i] - 1.0
+            dx, dy = x0 - np.round(x0), y0 - np.round(y0)
+            sy, sx = np.broadcast_arrays(
+                24 + (grid[:, None] - dy) / 0.5, 24 + (grid[None, :] - dx) / 0.5
+            )
+            flux = rng.uniform(5000, 30000)
+            cat["VIGNET"][i] = (
+                flux * map_coordinates(true_psf, [sy, sx], order=3, mode="constant")
+            ).astype("f4")
+        return hdr, coeffs, true_psf, cat
+
+    def test_recovers_ringing_and_preserves_four_subgrid_flux(self):
+        hdr, coeffs, true_psf, cat = self._synthetic_psf_and_stars(n_stars=400)
+        self.assertLess(coeffs[0, 24, 20], 0.0)
+        out, ok = pm.correct_psf_residuals(hdr, coeffs, cat)
+        self.assertTrue(ok)
+        # Negative dip at dx=-2 px is eliminated and moves close to true_psf
+        self.assertGreater(out[0, 24, 20], 0.0)
+        self.assertLess(
+            abs(out[0, 24, 20] - true_psf[24, 20]),
+            0.3 * abs(coeffs[0, 24, 20] - true_psf[24, 20]),
+        )
+        # Higher-order polynomial planes are untouched
+        np.testing.assert_array_equal(out[1:], coeffs[1:])
+        # Exact zero-sum conservation on every (even/odd, even/odd) parity subgrid
+        delta = out[0] - coeffs[0]
+        for iy in (0, 1):
+            for ix in (0, 1):
+                self.assertAlmostEqual(float(delta[iy::2, ix::2].sum()), 0.0, places=10)
+
+    def test_sparse_and_uneven_phase_skipped_cleanly(self):
+        hdr, coeffs, _, cat = self._synthetic_psf_and_stars(n_stars=150)
+        out, ok = pm.correct_psf_residuals(hdr, coeffs, cat)
+        self.assertFalse(ok)
+        np.testing.assert_array_equal(out, coeffs)
+
+        # Even with 300 stars, if all stars have integer pixel centers (empty odd bins),
+        # the all-or-nothing bin guard skips cleanly
+        hdr, coeffs, _, cat_int = self._synthetic_psf_and_stars(n_stars=300)
+        cat_int["XWIN_IMAGE"] = np.round(cat_int["XWIN_IMAGE"])
+        cat_int["YWIN_IMAGE"] = np.round(cat_int["YWIN_IMAGE"])
+        out2, ok2 = pm.correct_psf_residuals(hdr, coeffs, cat_int)
+        self.assertFalse(ok2)
+        np.testing.assert_array_equal(out2, coeffs)
+
+    def test_well_sampled_psf_untouched(self):
+        # 3.0 px FWHM (sigma = 1.27 px) is well above CORR_FWHM_MAX and must be skipped
+        hdr, coeffs, _, cat = self._synthetic_psf_and_stars(n_stars=400, sigma=1.27)
+        out, ok = pm.correct_psf_residuals(hdr, coeffs, cat)
+        self.assertFalse(ok)
+        np.testing.assert_array_equal(out, coeffs)
+
+    def test_correct_stack_models_updates_fits_in_place(self):
+        hdr, coeffs, true_psf, cat = self._synthetic_psf_and_stars(n_stars=400)
+        with tempfile.TemporaryDirectory() as d:
+            psf_path = os.path.join(d, "T_01.stack.psf")
+            cat_path = os.path.join(d, "T_01.stack.cat")
+            mask_col = fits.Column(
+                name="PSF_MASK",
+                format=f"{coeffs.size}E",
+                dim=f"({coeffs.shape[2]},{coeffs.shape[1]},{coeffs.shape[0]})",
+                array=coeffs[None, ...].astype("f4"),
+            )
+            psf_hdu = fits.BinTableHDU.from_columns([mask_col], header=hdr)
+            fits.HDUList([fits.PrimaryHDU(), psf_hdu]).writeto(psf_path)
+
+            cat_hdu = fits.BinTableHDU(cat)
+            fits.HDUList([fits.PrimaryHDU(), fits.BinTableHDU(), cat_hdu]).writeto(
+                cat_path
+            )
+
+            applied = pm._correct_stack_models({"model": psf_path, "stars": cat_path})
+            self.assertEqual(applied, [True])
+            with fits.open(psf_path) as hdul:
+                self.assertTrue(hdul[1].header["PSFCORR"])
+                updated = np.asarray(hdul[1].data["PSF_MASK"][0], dtype=float)
+                self.assertGreater(updated[0, 24, 20], 0.0)
+                self.assertLess(
+                    abs(updated[0, 24, 20] - true_psf[24, 20]),
+                    0.3 * abs(coeffs[0, 24, 20] - true_psf[24, 20]),
+                )
+                np.testing.assert_allclose(updated[1:], coeffs[1:], atol=1e-7)
+
+    def test_correct_stack_models_fails_cleanly_without_partial_write(self):
+        hdr, coeffs, _, cat = self._synthetic_psf_and_stars(n_stars=400)
+        with tempfile.TemporaryDirectory() as d:
+            psf_path = os.path.join(d, "T_01.stack.psf")
+            cat_path = os.path.join(d, "T_01.stack.cat")
+            mask_col = fits.Column(
+                name="PSF_MASK",
+                format=f"{coeffs.size}E",
+                dim=f"({coeffs.shape[2]},{coeffs.shape[1]},{coeffs.shape[0]})",
+                array=coeffs[None, ...].astype("f4"),
+            )
+            # Two PSF extensions vs one LDAC catalog pair -> layout mismatch
+            hdu1 = fits.BinTableHDU.from_columns([mask_col], header=hdr)
+            hdu2 = fits.BinTableHDU.from_columns([mask_col], header=hdr)
+            fits.HDUList([fits.PrimaryHDU(), hdu1, hdu2]).writeto(psf_path)
+
+            with self.assertRaises(PipelineFileNotFoundError):
+                pm._correct_stack_models({"model": psf_path, "stars": cat_path})
+
+            cat_hdu = fits.BinTableHDU(cat)
+            fits.HDUList([fits.PrimaryHDU(), fits.BinTableHDU(), cat_hdu]).writeto(
+                cat_path
+            )
+            with self.assertRaises(PipelineValueError):
+                pm._correct_stack_models({"model": psf_path, "stars": cat_path})
+            # Neither extension was partially modified
+            with fits.open(psf_path) as hdul:
+                self.assertNotIn("PSFCORR", hdul[1].header)
+                np.testing.assert_allclose(
+                    hdul[1].data["PSF_MASK"][0], coeffs.astype("f4")
+                )
+
+            # Matching layout, but detector 2 has NaN coefficients -> raises before write
+            bad = coeffs.copy()
+            bad[0, 24, 24] = np.nan
+            bad_col = fits.Column(
+                name="PSF_MASK",
+                format=f"{bad.size}E",
+                dim=f"({bad.shape[2]},{bad.shape[1]},{bad.shape[0]})",
+                array=bad[None, ...].astype("f4"),
+            )
+            fits.HDUList(
+                [
+                    fits.PrimaryHDU(),
+                    fits.BinTableHDU.from_columns([mask_col], header=hdr),
+                    fits.BinTableHDU.from_columns([bad_col], header=hdr),
+                ]
+            ).writeto(psf_path, overwrite=True)
+            fits.HDUList(
+                [
+                    fits.PrimaryHDU(),
+                    fits.BinTableHDU(),
+                    fits.BinTableHDU(cat),
+                    fits.BinTableHDU(),
+                    fits.BinTableHDU(cat),
+                ]
+            ).writeto(cat_path, overwrite=True)
+            with self.assertRaises(PipelineValueError):
+                pm._correct_stack_models({"model": psf_path, "stars": cat_path})
+            with fits.open(psf_path) as hdul:
+                self.assertNotIn("PSFCORR", hdul[1].header)
+                np.testing.assert_allclose(
+                    hdul[1].data["PSF_MASK"][0], coeffs.astype("f4")
+                )
 
 
 if __name__ == "__main__":
