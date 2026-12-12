@@ -19,6 +19,8 @@ from vircampype.tools.miscellaneous import *
 from vircampype.tools.systemtools import remove_file, run_command_shell, which
 
 __all__ = [
+    "best_aperture_index",
+    "best_aperture_magnitude",
     "clean_source_table",
     "table2bintablehdu",
     "interpolate_classification",
@@ -1022,6 +1024,41 @@ def estimate_astrms_floor(
     return floor_alpha, floor_delta, corr, n_used
 
 
+def best_aperture_index(
+    isoarea: np.ndarray, apertures: np.ndarray | list[float]
+) -> np.ndarray:
+    """Return the aperture index whose diameter is closest to each source's
+    equivalent circular isophotal diameter ``2 * sqrt(ISOAREA_IMAGE / pi)``."""
+    area = np.asarray(np.ma.filled(isoarea, np.nan), dtype=float)
+    diam = 2.0 * np.sqrt(np.where(np.isfinite(area) & (area > 0), area, 0.0) / np.pi)
+    ap = np.asarray(apertures, dtype=float)
+    if ap.ndim != 1 or len(ap) == 0:
+        raise PipelineValueError(
+            "apertures must be a non-empty 1D sequence",
+            logger=logging.getLogger(__name__),
+        )
+    return np.argmin(np.abs(diam[:, None] - ap[None, :]), axis=1)
+
+
+def best_aperture_magnitude(
+    table: Table,
+    apertures: np.ndarray | list[float],
+    column: str = "MAG_APER_MATCHED_CAL",
+) -> np.ndarray:
+    """Return the aperture-matched magnitude matching each source's isophotal area."""
+    mag_aper = np.asarray(np.ma.filled(table[column], np.nan), dtype=float)
+    if mag_aper.ndim == 1:
+        return mag_aper
+    ap = np.asarray(apertures, dtype=float)
+    if mag_aper.shape[1] != len(ap):
+        raise PipelineValueError(
+            f"{column} has {mag_aper.shape[1]} apertures but {len(ap)} were configured",
+            logger=logging.getLogger(__name__),
+        )
+    idx_best = best_aperture_index(table["ISOAREA_IMAGE"], ap)
+    return mag_aper[np.arange(len(table)), idx_best]
+
+
 def detections_to_sources(
     table: Table,
     photerr_internal: float,
@@ -1203,14 +1240,7 @@ def detections_to_sources(
         )
 
     # Compute best default magnitude (match aperture to source area)
-    rr = (2 * np.sqrt(data_isoarea_image / np.pi)).reshape(-1, 1)
-    aa = np.array(apertures).reshape(-1, 1)
-    _, idx_aper = (
-        NearestNeighbors(n_neighbors=mag_aper.shape[1], algorithm="auto")
-        .fit(aa)
-        .kneighbors(rr)
-    )
-    idx_best = idx_aper[:, 0]
+    idx_best = best_aperture_index(data_isoarea_image, apertures)
     mag_best = mag_aper.copy()[np.arange(len(table)), idx_best]
     magerr_best = magerr_aper.copy()[np.arange(len(table)), idx_best]
     aper_best = np.array(apertures)[idx_best]

@@ -3277,8 +3277,10 @@ class PhotometricCalibratedSextractorCatalogs(AstrometricCalibratedSextractorCat
                 idx_master = zp_idx[zp_d2d < 1 * Unit("arcsec")]
                 idx_final = np.arange(len(zp_idx))[zp_d2d < 1 * Unit("arcsec")]
 
-                # Apply indices filter
-                mag_hdu_match = tab_hdu["MAG_AUTO_CAL"][idx_final]
+                # Apply indices filter (use delivered aperture-matched magnitude)
+                mag_hdu_match = best_aperture_magnitude(tab_hdu, self.setup.apertures)[
+                    idx_final
+                ]
                 mag_master_match = mag_master[idx_master]
 
                 # Compute difference between reference and self
@@ -3441,8 +3443,10 @@ class PhotometricCalibratedSextractorCatalogs(AstrometricCalibratedSextractorCat
                 idx_master = zp_idx[zp_d2d < 1 * Unit("arcsec")]
                 idx_final = np.arange(len(zp_idx))[zp_d2d < 1 * Unit("arcsec")]
 
-                # Apply indices filter
-                mag_hdu_match = tab_hdu["MAG_AUTO_CAL"][idx_final]
+                # Apply indices filter (use delivered aperture-matched magnitude)
+                mag_hdu_match = best_aperture_magnitude(tab_hdu, self.setup.apertures)[
+                    idx_final
+                ]
                 mag_master_match = mag_master[idx_master]
 
                 # Compute difference between reference and self
