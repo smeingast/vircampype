@@ -942,9 +942,17 @@ class FitsImages(FitsFiles):
 
         """
 
+        from vircampype.pipeline.errors import PipelineFileNotFoundError
+
+        linearity = self.get_master_tables().linearity
+        if len(linearity) == 0:
+            raise PipelineFileNotFoundError(
+                "No MASTER-LINEARITY tables found in master directory"
+            )
+
         # Match and return
         return self.match_mjd(
-            match_to=self.get_master_tables().linearity,
+            match_to=linearity,
             max_lag=self.setup.master_max_lag_linearity,
         )
 

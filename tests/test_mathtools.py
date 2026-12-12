@@ -205,6 +205,48 @@ class TestLinearizeData(unittest.TestCase):
         lin = linearize_data(np.float64(10000.0), coeff, 10.0, 1.0011)
         self.assertTrue(np.isfinite(lin))
 
+    def test_zero_count_with_zero_quadratic_and_positive_cubic(self):
+        # Channel pinned at b2 == 0 with b3 > 0 gives q < 0, r == 0 at data == 0;
+        # cuberoot_idl must return 0.0 instead of 0/0 -> NaN -> 65535.0
+        coeff = np.array([0.0, 1.0, 0.0, 1e-11])
+        data = np.array([0.0, 10.0, 1000.0])
+        lin = linearize_data(data, coeff, 10.0, 1.0011)
+        self.assertAlmostEqual(lin[0], 0.0, places=6)
+        self.assertTrue(np.all(np.isfinite(lin)))
+        self.assertLess(lin[0], 1.0)
+
+    def test_r_zero_at_positive_adu_and_zero_cubic_coeff(self):
+        # c2 < 0, c3 > 0 with c2^2 < 3*c1*c3 crosses r == 0 at positive ADU
+        coeff = np.array([0.0, 1.0, -1e-6, 1e-11])
+        kk = 1.0011 / 10.0
+        f = (1 + kk) ** np.arange(4) - kk ** np.arange(4)
+        c1, c2, c3 = coeff[1:] * f[1:]
+        # Solve 2*(c2/c3)^3 - 9*(c2/c3)*(c1/c3) + 27*(-data/c3) == 0 for data
+        b, c = c1 / c3, c2 / c3
+        data_r0 = c3 * (2 * c**3 - 9 * c * b) / 27.0
+        lin = linearize_data(np.array([data_r0]), coeff, 10.0, 1.0011)
+        self.assertTrue(np.isfinite(lin[0]))
+        self.assertLess(lin[0], 65535.0)
+        np.testing.assert_allclose(
+            _nonlinear_response(lin, coeff, 10.0), [data_r0], rtol=1e-6
+        )
+
+        # Degenerate cubic with c3 == 0 must fall back cleanly instead of dividing by 0
+        # and clamp above its quadratic turnover instead of taking complex real parts
+        coeff_deg = np.array([0.0, 1.0, -1e-5, 0.0])
+        true = np.array([0.0, 5000.0, 10000.0])
+        data_deg = _nonlinear_response(true, coeff_deg, 2.0)
+        lin_deg = linearize_data(data_deg, coeff_deg, 2.0, 1.0011)
+        np.testing.assert_allclose(lin_deg, true, rtol=1e-7)
+        turn_deg = linearity_turnover(coeff_deg, 2.0, 1.0011)
+        lin_above = linearize_data(np.array([turn_deg + 500.0]), coeff_deg, 2.0, 1.0011)
+        self.assertEqual(lin_above[0], 65535.0)
+
+    def test_numpy_scalar_texptime(self):
+        coeff = np.array([0.0, 1.0, -1e-6, -1e-11])
+        lin = linearize_data(np.array([1000.0]), coeff, np.int64(10), 1.0011)
+        self.assertTrue(np.isfinite(lin[0]))
+
 
 class TestLinearityTurnover(unittest.TestCase):
     def test_turnover_is_model_maximum(self):

@@ -413,6 +413,9 @@ class FitsFiles:
 
         """
 
+        if self.n_files == 0:
+            return []
+
         idx, temp = start_index, []
         while True:
             try:

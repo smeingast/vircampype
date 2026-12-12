@@ -251,6 +251,26 @@ class FlatTwilight(FlatImages):
                 # per-DIT; match the NDIT=1 linearity calibration frames.
                 cube.normalize(files.ndit)
 
+                # Mask saturated pixels BEFORE linearization against the DIT-dependent
+                # raw CDS saturation + turnover ceiling (matching sky.py). Discard
+                # planes where >50% of valid (non-BPM) pixels are saturated, since CDS
+                # saturation can also depress remaining pixels below the ceiling.
+                for i, (dit, cff) in enumerate(zip(files.dit_norm, lcff)):
+                    sat_lim = raw_saturation_limit(sat, dit, cff)
+                    sat_mask = cube.cube[i] > sat_lim
+                    valid = bpm.cube[i] == 0
+                    sat_frac = (
+                        float(sat_mask[valid].mean()) if np.any(valid) else 1.0
+                    )
+                    if sat_frac > 0.5:
+                        cube.cube[i] = np.nan
+                        log.warning(
+                            f"Detector {d}: discarded saturated twilight plane {i + 1} "
+                            f"({100 * sat_frac:.1f}% valid pixels > {sat_lim:.0f} ADU)"
+                        )
+                    else:
+                        cube.cube[i][sat_mask] = np.nan
+
                 # Linearize with DIT, not DIT×NDIT: after NDIT normalisation the
                 # signal is one DIT integration; kk = 1.0011/DIT only holds per-DIT.
                 cube.linearize(coeff=lcff, texptime=files.dit_norm)
@@ -258,23 +278,33 @@ class FlatTwilight(FlatImages):
                 # Subtract master dark
                 cube -= dark
 
-                # Apply masks (only BPM and saturation before scaling)
-                cube.apply_masks(bpm=bpm, mask_above=sat)
+                # Apply BPM mask (saturation was already masked pre-linearization)
+                cube.apply_masks(bpm=bpm)
 
                 # Determine flux for each plane of the cube
                 flux_measured = cube.background_planes()[0]
                 flux.append(flux_measured.copy())
 
-                # Discard planes with flux below minimum threshold (NaN in the cube and
-                # in the flux used for the exposure scale and the global coefficients)
-                low_flux = flux_measured < self.setup.flat_min_flux
+                # Discard planes with non-finite or below-threshold flux (NaN in the
+                # cube and in the flux used for exposure scaling and global coeffs)
+                low_flux = ~np.isfinite(flux_measured) | (
+                    flux_measured < self.setup.flat_min_flux
+                )
                 if np.any(low_flux):
                     cube.cube[low_flux] = np.nan
                     flux[-1][low_flux] = np.nan
                     # Discarding input planes changes the master: surface it.
                     log.warning(
                         f"Detector {d}: discarded {int(low_flux.sum())} planes "
-                        f"with flux < {self.setup.flat_min_flux} ADU"
+                        f"with flux < {self.setup.flat_min_flux} ADU or saturated"
+                    )
+
+                n_usable = int(np.isfinite(flux[-1]).sum())
+                if n_usable < self.setup.flat_n_min:
+                    raise PipelineValueError(
+                        f"Detector {d}: only {n_usable} usable twilight planes "
+                        f"remain after saturation/flux rejection "
+                        f"(flat_n_min={self.setup.flat_n_min})"
                     )
 
                 # Scale the cube with the fluxes
@@ -301,10 +331,20 @@ class FlatTwilight(FlatImages):
 
                 # Flatten data
                 flat = cube.flatten(metric=metric, axis=0, weights=weights, dtype=None)
+                if not np.any(np.isfinite(flat)):
+                    raise PipelineValueError(
+                        f"Detector {d}: flattened twilight flat has no finite pixels "
+                        f"({n_usable} usable input planes)"
+                    )
 
                 # Create header with flux measurements
                 cards_flux = []
                 for cidx in range(len(flux[-1])):
+                    flux_card = (
+                        np.round(flux_measured[cidx], 3)
+                        if np.isfinite(flux_measured[cidx])
+                        else 0.0
+                    )
                     cards_flux.append(
                         make_cards(
                             keywords=[
@@ -312,7 +352,7 @@ class FlatTwilight(FlatImages):
                                 f"HIERARCH PYPE FLAT MJD {cidx}",
                             ],
                             values=[
-                                np.round(flux_measured[cidx], 3),
+                                flux_card,
                                 np.round(files.mjd[cidx], 5),
                             ],
                             comments=["Measured flux (ADU)", "MJD of measured flux"],
@@ -537,19 +577,23 @@ def linearity_fit_points(
     satlevel: float,
     fraction: float,
     min_distinct: int = 4,
+    reset_read_overhead: float = 1.0011,
 ) -> tuple[np.ndarray, bool]:
     """
     Boolean mask of ramp points used for the per-channel linearity fit: finite
-    flux strictly below ``fraction`` x ``satlevel``. If that leaves fewer than
-    ``min_distinct`` distinct exposure times, fall back to the plain saturation
-    cut (flux <= ``satlevel``). Returns the mask and a flag that is True on fallback.
+    flux strictly below ``fraction`` x CDS saturation level
+    ``satlevel * texptime / (texptime + reset_read_overhead)``. If that leaves
+    fewer than ``min_distinct`` distinct exposure times, fall back to the plain
+    CDS saturation cut (flux <= CDS saturation). Returns the mask and a flag
+    that is True on fallback.
     """
     texptime = np.asarray(texptime, dtype=np.float64)
     flux = np.asarray(flux, dtype=np.float64)
+    cds_sat = satlevel * texptime / (texptime + reset_read_overhead)
     finite = np.isfinite(flux)
-    mask = finite & (flux < fraction * satlevel)
+    mask = finite & (flux < fraction * cds_sat)
     if np.unique(texptime[mask]).size < min_distinct:
-        return finite & (flux <= satlevel), True
+        return finite & (flux <= cds_sat), True
     return mask, False
 
 
@@ -669,8 +713,9 @@ class FlatLampLin(FlatImages):
                 satlevel = self.setup.saturation_levels[idx_hdu - 1]
                 texptime = np.array(sflats.texptime)
 
-                # Find values above saturation limit (detector-level)
-                saturated = flux > satlevel
+                # Find values above CDS saturation limit (detector-level)
+                cds_sat = satlevel * texptime / (texptime + 1.0011)
+                saturated = flux > cds_sat
 
                 # Number of readout channels and channel width
                 n_channels = 16
@@ -706,6 +751,13 @@ class FlatLampLin(FlatImages):
                         )
                     ch_flux_clean = ch_flux[ch_use]
                     ch_texptime_clean = texptime[ch_use]
+                    n_distinct = int(np.unique(ch_texptime_clean).size)
+                    if n_distinct < 3:
+                        raise PipelineValueError(
+                            f"Detector {idx_hdu} channel {ch}: only {n_distinct} "
+                            f"distinct exposure times below CDS saturation "
+                            f"(at least 3 required for linearity fit)"
+                        )
                     ch_npts.append(int(ch_use.sum()))
 
                     # Fit per-channel linearity
@@ -724,7 +776,11 @@ class FlatLampLin(FlatImages):
                     )
                     mad = 1.4826 * np.median(np.abs(res - np.median(res)))
                     good = np.abs(res - np.median(res)) <= 5 * mad
-                    if mad > 0 and 4 <= good.sum() < len(good):
+                    if (
+                        mad > 0
+                        and 4 <= good.sum() < len(good)
+                        and np.unique(ch_texptime_clean[good]).size >= 3
+                    ):
                         ch_texptime_clean = ch_texptime_clean[good]
                         ch_flux_clean = ch_flux_clean[good]
                         ch_npts[-1] = int(good.sum())

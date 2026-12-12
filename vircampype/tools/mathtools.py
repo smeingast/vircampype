@@ -16,6 +16,7 @@ __all__ = [
     "linearize_data",
     "linearize_data_channels",
     "linearity_turnover",
+    "raw_saturation_limit",
     "apply_along_axes",
     "ceil_value",
     "floor_value",
@@ -207,7 +208,7 @@ def cuberoot_idl(
         qf = q[index1]
         cf = c[index1]
 
-        theta = np.arccos(rf / qf**1.5)
+        theta = np.arccos(np.clip(rf / qf**1.5, -1.0, 1.0))
         solution1[index1] = -2 * np.sqrt(qf) * np.cos(theta / 3) - cf / 3
         solution2[index1] = -2 * np.sqrt(qf) * np.cos((theta + 2 * np.pi) / 3) - cf / 3
         solution3[index1] = -2 * np.sqrt(qf) * np.cos((theta - 2 * np.pi) / 3) - cf / 3
@@ -218,8 +219,10 @@ def cuberoot_idl(
         qf = q[index2]
         cf = c[index2]
 
-        # Get the one real root
-        h = -rf / np.abs(rf) * (np.abs(rf) + np.sqrt(rf**2 - qf**3)) ** (1 / 3)
+        # Get the one real root (avoid 0/0 when rf == 0; sgn(0) = +1)
+        h = np.where(rf >= 0, -1.0, 1.0) * (
+            np.abs(rf) + np.sqrt(np.maximum(rf**2 - qf**3, 0.0))
+        ) ** (1 / 3)
         k = h.copy()
 
         zindex = np.isclose(h, 0, atol=1.0e-5)
@@ -407,8 +410,9 @@ def linearize_data(data, coeff, texptime, reset_read_overhead):
     """
 
     # Dummy check
-    if not isinstance(texptime, (int, float)):
+    if not isinstance(texptime, (int, float, np.integer, np.floating)):
         raise ValueError("texptime must be of type float or int.")
+    texptime = float(texptime)
 
     # Determine order of fit
     order = len(coeff) - 1
@@ -424,11 +428,25 @@ def linearize_data(data, coeff, texptime, reset_read_overhead):
     coeff_copy = list(coeff.copy() * f)
     coeff_copy[0] -= data.ravel()
 
+    def _real_quadratic(a_val, b_val, c_val):
+        if c_val == 0:
+            return (
+                (np.full(data.size, np.nan),)
+                if b_val == 0
+                else (-a_val / b_val,)
+            )
+        disc = b_val**2 - 4.0 * c_val * a_val
+        sqrt_disc = np.where(disc >= 0, np.sqrt(np.maximum(disc, 0.0)), np.nan)
+        return ((-b_val + sqrt_disc) / (2.0 * c_val), (-b_val - sqrt_disc) / (2.0 * c_val))
+
     # Get the roots of all data points
     if order == 2:
-        roots = squareroot(*coeff_copy, return_real=True)
+        roots = _real_quadratic(*coeff_copy)
     elif order == 3:
-        roots = cuberoot_idl(*coeff_copy)
+        if coeff_copy[3] == 0:
+            roots = _real_quadratic(*coeff_copy[:3])
+        else:
+            roots = cuberoot_idl(*coeff_copy)
     else:
         raise ValueError(f"Order '{order}' not supported")
 
@@ -490,6 +508,28 @@ def linearity_turnover(coeff, texptime, reset_read_overhead):
     # Keep maxima only (the model decreases just past them, not at an inflection)
     crit = crit[(crit > 0) & (poly(1.001 * crit) < poly(crit))]
     return float(poly(crit.min())) if len(crit) else np.inf
+
+
+def raw_saturation_limit(
+    satlevel: float,
+    texptime: float,
+    coeff=None,
+    reset_read_overhead: float = 1.0011,
+    margin: float = 0.97,
+) -> float:
+    """
+    Maximum usable per-DIT raw CDS count for one detector: ``margin`` times the
+    lower of the reset-read-scaled full well ``satlevel * DIT / (DIT + overhead)``
+    and the minimum cubic linearity turnover across channels.
+    """
+    dit = float(texptime)
+    sat_raw = float(satlevel) * dit / (dit + reset_read_overhead)
+    if coeff is None:
+        return margin * sat_raw
+    cff = coeff if isinstance(coeff[0], (list, tuple, np.ndarray)) else [coeff]
+    return margin * min(
+        sat_raw, *(linearity_turnover(c, dit, reset_read_overhead) for c in cff)
+    )
 
 
 def linearize_data_channels(data, channel_coeffs, texptime, reset_read_overhead):
