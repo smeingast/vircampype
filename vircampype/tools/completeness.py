@@ -15,6 +15,7 @@ from scipy.ndimage import map_coordinates
 from scipy.optimize import curve_fit
 from scipy.spatial import cKDTree
 
+from vircampype.pipeline.errors import PipelineError
 from vircampype.tools.astromatic import PSFExSetup, SextractorSetup, SkymakerSetup
 from vircampype.tools.messaging import message_calibration, print_message
 from vircampype.tools.productmeta import Card, set_cards
@@ -151,13 +152,13 @@ def _generate_star_list(
         valid_y, valid_x = np.where(bordered_mask)
         if len(valid_y) == 0:
             return np.empty((0, 3))
-        # Draw random valid pixel positions with sub-pixel offsets
+        # Draw random valid pixel positions with sub-pixel offsets (1-based FITS)
         indices = rng.integers(0, len(valid_y), size=n_stars)
-        x = valid_x[indices] + rng.uniform(-0.5, 0.5, size=n_stars)
-        y = valid_y[indices] + rng.uniform(-0.5, 0.5, size=n_stars)
+        x = valid_x[indices] + 1.0 + rng.uniform(-0.5, 0.5, size=n_stars)
+        y = valid_y[indices] + 1.0 + rng.uniform(-0.5, 0.5, size=n_stars)
     else:
-        x = rng.uniform(border, nx - border, size=n_stars)
-        y = rng.uniform(border, ny - border, size=n_stars)
+        x = rng.uniform(border + 0.5, nx - border + 0.5, size=n_stars)
+        y = rng.uniform(border + 0.5, ny - border + 0.5, size=n_stars)
 
     mag = rng.uniform(mag_range[0], mag_range[1], size=n_stars)
 
@@ -224,7 +225,13 @@ def build_psf_models(
     # --- Step 1: SExtractor --------------------------------------------------
     sex_config = yml2config(
         path_yml=sxs.path_yml(preset=sex_preset),
-        skip=["catalog_name", "weight_image", "detect_thresh", "analysis_thresh"],
+        skip=[
+            "catalog_name",
+            "weight_image",
+            "weight_type",
+            "detect_thresh",
+            "analysis_thresh",
+        ],
         filter_name=sxs.default_filter,
         parameters_name=sxs.path_param(preset=sex_preset),
         back_size=setup.sex_back_size,
@@ -240,13 +247,21 @@ def build_psf_models(
         cat_path = os.path.join(psf_dir, cat_name)
         tile["sex_catalog"] = cat_path
 
-        if os.path.isfile(cat_path) and not setup.overwrite:
+        newest_src_mtime = os.path.getmtime(image_path)
+        if tile.get("weight") is not None and os.path.isfile(tile["weight"]):
+            newest_src_mtime = max(newest_src_mtime, os.path.getmtime(tile["weight"]))
+        if (
+            os.path.isfile(cat_path)
+            and not setup.overwrite
+            and os.path.getmtime(cat_path) >= newest_src_mtime
+        ):
             continue
         remove_file(cat_path)  # a failed rebuild must not leave the old catalog
 
-        weight_arg = ""
         if tile.get("weight") is not None:
-            weight_arg = f"-WEIGHT_IMAGE {tile['weight']}"
+            weight_arg = f"-WEIGHT_TYPE MAP_WEIGHT -WEIGHT_IMAGE {tile['weight']}"
+        else:
+            weight_arg = "-WEIGHT_TYPE NONE"
 
         cmd = (
             f"{sxs.bin} -c {sxs.default_config} {image_path} "
@@ -290,7 +305,12 @@ def build_psf_models(
         psf_path = os.path.splitext(cat_path)[0] + ".psf"
         psf_paths.append(psf_path)
 
-        if os.path.isfile(psf_path) and not setup.overwrite:
+        if (
+            os.path.isfile(psf_path)
+            and os.path.isfile(cat_path)
+            and not setup.overwrite
+            and os.path.getmtime(psf_path) >= os.path.getmtime(cat_path)
+        ):
             continue
         remove_file(psf_path)  # a failed rebuild must not leave the old model
 
@@ -478,6 +498,7 @@ def measure_completeness(
         skip=[
             "catalog_name",
             "weight_image",
+            "weight_type",
             "gain_key",
             "satur_key",
             "starnnw_name",
@@ -530,7 +551,15 @@ def measure_completeness(
     # Catalog of real sources in the original (uninjected) image, used below to
     # reject false matches (detections that pre-existed near injected positions).
     orig_cat_path = base + ".orig.cat"
-    weight_arg_orig = f"-WEIGHT_IMAGE {weight_path}" if weight_path else ""
+    try:
+        os.remove(orig_cat_path)
+    except FileNotFoundError:
+        pass
+    weight_arg_orig = (
+        f"-WEIGHT_TYPE MAP_WEIGHT -WEIGHT_IMAGE {weight_path}"
+        if weight_path is not None
+        else "-WEIGHT_TYPE NONE"
+    )
     orig_cmd = (
         f"{sxs.bin} -c {sxs.default_config} {image_path} "
         f"-STARNNW_NAME {sxs.default_nnw} "
@@ -539,15 +568,19 @@ def measure_completeness(
         f"-SATUR_KEY {setup.keywords.saturate} "
         f"{weight_arg_orig} {sex_config}"
     )
-    run_command_shell(cmd=orig_cmd, silent=True)
+    run_command_shell(cmd=orig_cmd, silent=True, raise_on_error=True)
 
     try:
         with fits.open(orig_cat_path) as cat_hdul:
             orig_data = cat_hdul[2].data
         orig_coords = np.column_stack(
-            [orig_data["XWIN_IMAGE"], orig_data["YWIN_IMAGE"]]
+            [
+                np.asarray(orig_data["XWIN_IMAGE"], dtype=float),
+                np.asarray(orig_data["YWIN_IMAGE"], dtype=float),
+            ]
         )
-        orig_tree = cKDTree(orig_coords)
+        orig_coords = orig_coords[np.all(np.isfinite(orig_coords), axis=1)]
+        orig_tree = cKDTree(orig_coords) if len(orig_coords) > 0 else None
     except (OSError, IndexError, KeyError) as e:
         logging.getLogger(__name__).warning(
             f"Completeness: could not read original-image catalog ({e}); "
@@ -560,6 +593,13 @@ def measure_completeness(
 
     grid_i, grid_j = tile_info.get("grid_index", (0, 0))
     for iteration in range(iterations):
+        # Remove per-iteration temp outputs so a tool failure cannot reuse stale files
+        for tmp_path in (sky_image_path, combined_path, det_cat_path):
+            try:
+                os.remove(tmp_path)
+            except FileNotFoundError:
+                pass
+
         # 1. Generate random star list
         stars = _generate_star_list(
             out_path=starlist_path,
@@ -583,7 +623,7 @@ def measure_completeness(
             f"-MAG_LIMITS {mag_range[0]},{mag_range[1]} "
             f"{sky_config}"
         )
-        _, stderr = run_command_shell(cmd=sky_cmd, silent=True)
+        _, stderr = run_command_shell(cmd=sky_cmd, silent=True, raise_on_error=True)
 
         if not os.path.isfile(sky_image_path):
             raise RuntimeError(f"SkyMaker failed to create {sky_image_path}: {stderr}")
@@ -596,9 +636,11 @@ def measure_completeness(
         fits.writeto(combined_path, combined, header=header, overwrite=True)
 
         # 4. Run SExtractor on combined image
-        weight_arg = ""
-        if weight_path is not None:
-            weight_arg = f"-WEIGHT_IMAGE {weight_path}"
+        weight_arg = (
+            f"-WEIGHT_TYPE MAP_WEIGHT -WEIGHT_IMAGE {weight_path}"
+            if weight_path is not None
+            else "-WEIGHT_TYPE NONE"
+        )
 
         det_cmd = (
             f"{sxs.bin} -c {sxs.default_config} {combined_path} "
@@ -608,7 +650,7 @@ def measure_completeness(
             f"-SATUR_KEY {setup.keywords.saturate} "
             f"{weight_arg} {sex_config}"
         )
-        run_command_shell(cmd=det_cmd, silent=True)
+        run_command_shell(cmd=det_cmd, silent=True, raise_on_error=True)
 
         # 5. Match detections to input list
         try:
@@ -626,13 +668,20 @@ def measure_completeness(
                     all_completeness[si][sj].append(np.zeros(n_mag))
             continue
 
-        # Build KD-tree for fast spatial matching
-        det_coords = np.column_stack([det_x, det_y])
-        tree = cKDTree(det_coords)
-
-        input_coords = stars[:, :2]
-        distances, indices = tree.query(input_coords)
-        matched = distances < match_radius_pix
+        # Build KD-tree for fast spatial matching (filter non-finite coordinates)
+        det_coords = np.column_stack(
+            [np.asarray(det_x, dtype=float), np.asarray(det_y, dtype=float)]
+        )
+        det_coords = det_coords[np.all(np.isfinite(det_coords), axis=1)]
+        if len(det_coords) == 0:
+            matched = np.zeros(len(stars), dtype=bool)
+            indices = np.zeros(len(stars), dtype=int)
+            distances = np.full(len(stars), np.inf)
+        else:
+            tree = cKDTree(det_coords)
+            input_coords = stars[:, :2]
+            distances, indices = tree.query(input_coords)
+            matched = distances < match_radius_pix
 
         # Exclude false matches: if the matched detection is closer to an
         # original (pre-existing) source than to the injected position, it
@@ -1176,6 +1225,7 @@ def build_completeness_image(
     resize_factor: float = 0.25,
     weight_path: str | None = None,
     weight_hdu: int | str = 0,
+    grid_shape: tuple[int, int] | None = None,
 ) -> None:
     """
     Write a FITS completeness image at a reduced resolution.
@@ -1201,6 +1251,9 @@ def build_completeness_image(
         Path to the weight image.  Zero-weight pixels are masked as NaN.
     weight_hdu : int or str
         Index or EXTNAME of the weight HDU in *weight_path*.
+    grid_shape : tuple[int, int] or None
+        Full ``(nrows, ncols)`` fine sub-tile grid shape so missing edge
+        sub-tiles remain NaN instead of shrinking the mapped grid.
 
     """
     if not results:
@@ -1210,8 +1263,18 @@ def build_completeness_image(
     if not indices:
         return
 
-    ncols = max(i for i, _ in indices) + 1
-    nrows = max(j for _, j in indices) + 1
+    max_i = max(i for i, _ in indices)
+    max_j = max(j for _, j in indices)
+    if grid_shape is not None:
+        nrows, ncols = grid_shape
+        if nrows <= max_j or ncols <= max_i:
+            raise ValueError(
+                f"grid_shape {grid_shape} is smaller than result grid indices "
+                f"(max row={max_j}, max col={max_i})"
+            )
+    else:
+        ncols = max_i + 1
+        nrows = max_j + 1
 
     ny_parent, nx_parent = tile_shape
     ny_out = max(1, int(round(ny_parent * resize_factor)))
@@ -1239,23 +1302,50 @@ def build_completeness_image(
     # Build output image via indexing
     image = comp_grid[tile_j[:, np.newaxis], tile_i[np.newaxis, :]]
 
-    # Mask zero-weight pixels
+    # Mask zero-weight pixels using the exact WCS pixel footprint (scale = 1 / resize_factor)
     if weight_path is not None:
         with fits.open(weight_path, memmap=True) as whdul:
             weight_full = whdul[weight_hdu].data
-        # Downsample weight by block-averaging
-        from skimage.measure import block_reduce
-
-        block_y = max(1, ny_parent // ny_out)
-        block_x = max(1, nx_parent // nx_out)
-        weight_small = block_reduce(
-            weight_full[: block_y * ny_out, : block_x * nx_out],
-            (block_y, block_x),
-            func=np.mean,
-        )
-        # Trim to exact output shape (block_reduce may differ by 1 pixel)
-        weight_small = weight_small[:ny_out, :nx_out]
-        image[weight_small <= 0] = np.nan
+            ny_w, nx_w = weight_full.shape
+            has_weight = np.zeros((ny_out, nx_out), dtype=bool)
+            if ny_out <= ny_w and nx_out <= nx_w:
+                scale_y = scale * (ny_w / ny_parent)
+                scale_x = scale * (nx_w / nx_parent)
+                y_starts = np.clip(
+                    np.floor(np.arange(ny_out) * scale_y).astype(int), 0, ny_w - 1
+                )
+                y_ends = np.clip(
+                    np.ceil((np.arange(ny_out) + 1) * scale_y).astype(int),
+                    y_starts + 1,
+                    ny_w,
+                )
+                x_starts = np.clip(
+                    np.floor(np.arange(nx_out) * scale_x).astype(int), 0, nx_w - 1
+                )
+                x_ends = np.clip(
+                    np.ceil((np.arange(nx_out) + 1) * scale_x).astype(int),
+                    x_starts + 1,
+                    nx_w,
+                )
+                for oy0 in range(0, ny_out, 256):
+                    oy1 = min(ny_out, oy0 + 256)
+                    strip_y0 = int(y_starts[oy0])
+                    strip_y1 = int(y_ends[oy1 - 1])
+                    strip = weight_full[strip_y0:strip_y1, :] > 0
+                    for oy in range(oy0, oy1):
+                        row_any = np.any(
+                            strip[y_starts[oy] - strip_y0 : y_ends[oy] - strip_y0, :],
+                            axis=0,
+                        )
+                        cs = np.concatenate(([0], np.cumsum(row_any, dtype=np.int64)))
+                        has_weight[oy] = (cs[x_ends] - cs[x_starts]) > 0
+            else:
+                py = np.clip((parent_y * ny_w / ny_parent).astype(int), 0, ny_w - 1)
+                px = np.clip((parent_x * nx_w / nx_parent).astype(int), 0, nx_w - 1)
+                for oy0 in range(0, ny_out, 256):
+                    oy1 = min(ny_out, oy0 + 256)
+                    has_weight[oy0:oy1] = weight_full[py[oy0:oy1], :][:, px] > 0
+            image[~has_weight] = np.nan
 
     # Build WCS header scaled by resize_factor
     hdr = fits.Header()
@@ -1358,7 +1448,11 @@ def save_completeness_results(
         fits.Column(name="grid_i", format="J", array=grid_i),
         fits.Column(name="grid_j", format="J", array=grid_j),
         fits.Column(
-            name="mag_center", format=f"{n_bins}E", array=comp_arr * 0 + mag_center
+            name="mag_center",
+            format=f"{n_bins}E",
+            array=np.broadcast_to(
+                np.asarray(mag_center, dtype=np.float32), (n_sub, n_bins)
+            ).copy(),
         ),
         fits.Column(name="completeness", format=f"{n_bins}E", array=comp_arr),
         fits.Column(name="completeness_err", format=f"{n_bins}E", array=comp_err_arr),
@@ -1460,9 +1554,15 @@ def save_completeness_results(
     ]
     tile_hdu = fits.BinTableHDU.from_columns(tile_cols, name="TILE_SUMMARY")
 
-    # Write
+    # Write atomically so an interrupted run never leaves a corrupt results file
     hdul = fits.HDUList([fits.PrimaryHDU(), tile_hdu, subtile_hdu])
-    hdul.writeto(out_path, overwrite=True)
+    path_part = f"{out_path}.{os.getpid()}.part"
+    try:
+        hdul.writeto(path_part, overwrite=True)
+        os.replace(path_part, out_path)
+    finally:
+        if os.path.exists(path_part):
+            os.remove(path_part)
 
 
 def load_completeness_results(path: str) -> tuple[list[dict], dict]:
@@ -1584,10 +1684,27 @@ def qc_completeness_tile(image_path: str, setup) -> None:
 
     qc_dir = setup.folders["qc_completeness"]
     results_path = os.path.join(qc_dir, "completeness_results.fits")
+    weight_path = image_path.removesuffix(".fits") + ".weight.fits"
 
-    # Check if completeness results already exist
-    if os.path.isfile(results_path) and not setup.overwrite:
+    # Skip only if results exist AND are at least as new as the tile and its
+    # weight map (so a rebuilt tile never silently inherits obsolete COMP* cards).
+    newest_input_mtime = os.path.getmtime(image_path)
+    if os.path.isfile(weight_path):
+        newest_input_mtime = max(newest_input_mtime, os.path.getmtime(weight_path))
+    if (
+        os.path.isfile(results_path)
+        and not setup.overwrite
+        and os.path.getmtime(results_path) >= newest_input_mtime
+    ):
         check_file_exists(file_path=results_path, silent=setup.silent)
+        # Ensure COMP* cards are present on the tile header (e.g. from an
+        # interrupted prior run before card stamping)
+        loaded_results, _ = load_completeness_results(results_path)
+        cards = completeness_cards(loaded_results)
+        if cards:
+            hdr_tile = fits.getheader(image_path, 0)
+            if any(key not in hdr_tile for key, _, _ in cards):
+                set_cards(image_path, cards, hdu=0)
         print_message(
             message=f"\n-> Elapsed time: {time.time() - tstart:.2f}s",
             kind="okblue",
@@ -1603,9 +1720,6 @@ def qc_completeness_tile(image_path: str, setup) -> None:
     comp_keys = tuple(f"COMP{lvl}{s}" for lvl in (90, 50) for s in ("MD", "MN", "MX"))
     if any(key in fits.getheader(image_path, 0) for key in comp_keys):
         set_cards(image_path, [], hdu=0, remove=comp_keys)
-
-    # The tile image and its weight file (both in the primary)
-    weight_path = image_path.removesuffix(".fits") + ".weight.fits"
 
     # Zero point for the injected (unit-sum PSF) stars: the Phase 3 PHOTZP of
     # the tile, written by the photometry step.
@@ -1650,10 +1764,24 @@ def qc_completeness_tile(image_path: str, setup) -> None:
             dpi=setup.qc_plot_dpi,
         )
 
-        # Write completeness FITS image
+        # Write completeness FITS image with full fine sub-tile grid dimensions
         with fits.open(image_path) as hdul:
             tile_header = hdul[0].header
             tile_shape = (hdul[0].data.shape[0], hdul[0].data.shape[1])
+        tile_size_pix = int(
+            round(setup.completeness_tile_size_arcmin * 60.0 / setup.coadd_pixel_scale)
+        )
+        nx_tiles = max(1, int(round(tile_shape[1] / tile_size_pix)))
+        ny_tiles = max(1, int(round(tile_shape[0] / tile_size_pix)))
+        n_sub = max(
+            1,
+            int(
+                round(
+                    setup.completeness_tile_size_arcmin
+                    / setup.completeness_resolution_arcmin
+                )
+            ),
+        )
         build_completeness_image(
             results=results,
             tile_header=tile_header,
@@ -1661,20 +1789,22 @@ def qc_completeness_tile(image_path: str, setup) -> None:
             out_path=os.path.join(qc_dir, "completeness.fits"),
             resize_factor=setup.image_statistics_resize_factor,
             weight_path=weight_path,
+            grid_shape=(ny_tiles * n_sub, nx_tiles * n_sub),
         )
 
-        # Save results table
+        # Write completeness summary cards to the tile header BEFORE publishing
+        # results_path, so the skip check above only triggers once cards exist
+        comp90_values = [r["comp90"] for r in results if np.isfinite(r["comp90"])]
+        comp50_values = [r["comp50"] for r in results if np.isfinite(r["comp50"])]
+
+        set_cards(image_path, completeness_cards(results), hdu=0)
+
+        # Save results table atomically last
         save_completeness_results(
             results=results,
             out_path=results_path,
             mag_range=(setup.completeness_mag_lo, setup.completeness_mag_hi),
         )
-
-        # Compute and store completeness summary in tile header
-        comp90_values = [r["comp90"] for r in results if np.isfinite(r["comp90"])]
-        comp50_values = [r["comp50"] for r in results if np.isfinite(r["comp50"])]
-
-        set_cards(image_path, completeness_cards(results), hdu=0)
 
         comp90_med, comp90_min, comp90_max = (
             f(comp90_values) if comp90_values else np.nan
@@ -1711,11 +1841,10 @@ def qc_completeness_tile(image_path: str, setup) -> None:
         else:
             log.warning("Completeness: no finite comp50/comp90 values measured")
     else:
-        # A completely failed analysis would otherwise end silently (and the
-        # pipeline checkpoint still marks the stage complete).
-        log.warning(
+        raise PipelineError(
             "Completeness analysis produced no results (no valid sub-tiles); "
-            "no QC products written"
+            "no QC products written",
+            logger=log,
         )
 
     print_message(

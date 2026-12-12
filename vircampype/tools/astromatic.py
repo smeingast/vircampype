@@ -173,12 +173,17 @@ def verify_sextractor_winpos_cap(setup):
 
     sxs = SextractorSetup(setup=setup)
     try:
-        out = subprocess.run(
+        res = subprocess.run(
             [sxs.bin, "-dd"], capture_output=True, text=True, check=False
-        ).stdout
+        )
     except OSError as e:
         raise PipelineError(f"Cannot run SExtractor '{sxs.bin}': {e}") from e
-    if "WINPOS_SIGMAP" not in out:
+    if res.returncode != 0:
+        raise PipelineError(
+            f"SExtractor '{sxs.bin} -dd' failed (exit {res.returncode}): "
+            f"{res.stderr.strip()}"
+        )
+    if "WINPOS_SIGMAP" not in res.stdout:
         raise PipelineError(
             f"SExtractor '{sxs.bin}' has no WINPOS_SIGMAP (sex_winpos_cap needs the "
             "window-cap build)"
@@ -198,6 +203,9 @@ def verify_sextractor_multi_seeing(setup):
         Pipeline setup (used to locate the SExtractor binary and resources).
 
     """
+    import shutil
+    import subprocess
+
     from vircampype.pipeline.errors import PipelineError
 
     sxs = SextractorSetup(setup=setup)
@@ -219,18 +227,39 @@ def verify_sextractor_multi_seeing(setup):
         with open(path_param, "w") as f:
             f.write("XWIN_IMAGE\nYWIN_IMAGE\nCLASS_STAR\n")
 
-        cmd = (
-            f"{sxs.bin} {path_image} "
-            f"-CATALOG_NAME {path_catalog} "
-            f"-CATALOG_TYPE FITS_LDAC "
-            f"-PARAMETERS_NAME {path_param} "
-            f"-FILTER_NAME {sxs.default_filter} "
-            f"-STARNNW_NAME {sxs.default_nnw} "
-            f"-DETECT_THRESH 3.0 "
-            f"-SEEING_FWHM 0.8,1.0 "
-            f"-VERBOSE_TYPE QUIET"
-        )
-        run_command_shell(cmd=cmd, silent=True)
+        argv = [
+            sxs.bin,
+            "-c",
+            sxs.default_config,
+            path_image,
+            "-CATALOG_NAME",
+            path_catalog,
+            "-CATALOG_TYPE",
+            "FITS_LDAC",
+            "-PARAMETERS_NAME",
+            path_param,
+            "-FILTER_NAME",
+            sxs.default_filter,
+            "-STARNNW_NAME",
+            sxs.default_nnw,
+            "-WEIGHT_TYPE",
+            "NONE",
+            "-DETECT_THRESH",
+            "3.0",
+            "-SEEING_FWHM",
+            "0.8,1.0",
+            "-VERBOSE_TYPE",
+            "QUIET",
+        ]
+        try:
+            res = subprocess.run(argv, capture_output=True, text=True, check=False)
+        except OSError as e:
+            raise PipelineError(f"Cannot run SExtractor '{sxs.bin}': {e}") from e
+        if res.returncode != 0 or not os.path.isfile(path_catalog):
+            raise PipelineError(
+                f"SExtractor multi-seeing check failed (exit {res.returncode}): "
+                f"{res.stderr.strip()}"
+            )
 
         cat_data = Table.read(path_catalog, hdu=2)
         class_star = np.array(cat_data["CLASS_STAR"])
@@ -245,10 +274,7 @@ def verify_sextractor_multi_seeing(setup):
                 ),
             )
     finally:
-        for f in [path_image, path_catalog, path_param]:
-            if os.path.isfile(f):
-                os.remove(f)
-        os.rmdir(tmp_dir)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 class AstromaticSetup:

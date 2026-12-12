@@ -139,7 +139,12 @@ def build_exposure_map(
                         strip[~(weight[start : start + 1024] > 0)] = 0
 
             # Strip pass: median and covered area
-            counts = scan_expmap(data)[2]
+            not_finite, negative, counts = scan_expmap(data)
+            if not_finite or negative:
+                raise PipelineValueError(
+                    f"exposure map has invalid pixels "
+                    f"(not_finite={not_finite}, negative={negative})"
+                )
         covered = sum(counts.values())
         if covered == 0:
             raise PipelineValueError("exposure map has no covered pixels")

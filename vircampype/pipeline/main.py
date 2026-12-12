@@ -3,8 +3,11 @@ import glob
 import json
 import logging
 import math
+import operator
 import os.path
 import resource
+import shlex
+import shutil
 import sys
 import time
 
@@ -132,19 +135,21 @@ class Pipeline:
         self.log.info("Instantiating pipeline status")
         self.status = PipelineStatus()
 
-        # Read status
-        self.log.info("Try to read previous pipeline status")
+        # Read or reset status (skip loading when reset_status=True so a
+        # corrupted pipeline_status.p never blocks recovery)
         self.path_status = os.path.join(self.setup.folders["temp"], "pipeline_status.p")
-        try:
-            self.status.load(path=self.path_status)
-            self.log.info(f"Previous pipeline status found at {self.path_status}")
-        except FileNotFoundError:
-            self.log.info(f"No previous pipeline status found at {self.path_status}")
-
-        # Reset status if requested
         if reset_status:
             self.reset_status()
             self.log.info("Pipeline status has been reset.")
+        else:
+            self.log.info("Try to read previous pipeline status")
+            try:
+                self.status.load(path=self.path_status)
+                self.log.info(f"Previous pipeline status found at {self.path_status}")
+            except FileNotFoundError:
+                self.log.info(
+                    f"No previous pipeline status found at {self.path_status}"
+                )
 
         # Log status
         self.log.info(
@@ -243,10 +248,14 @@ class Pipeline:
 
     @property
     def dark_all(self):
-        try:
-            return self.dark_science + self.dark_lin + self.dark_gain
-        except TypeError:
+        parts = [
+            d
+            for d in (self.dark_science, self.dark_lin, self.dark_gain)
+            if d is not None
+        ]
+        if not parts:
             return None
+        return functools.reduce(operator.add, parts)
 
     @property
     def flat_twilight(self):
@@ -370,12 +379,14 @@ class Pipeline:
     def illumination_corrected(self):
         from vircampype.fits.images.sky import SkyImagesProcessedScience
 
-        return SkyImagesProcessedScience.from_folder(
-            path=self.setup.folders["illumcorr"],
-            pattern="*.proc.final.ic.fits",
-            setup=self.setup,
-            exclude=None,
-        )
+        paths = self._paths_illumination_corrected
+        missing = [p for p in paths if not os.path.isfile(p)]
+        if missing:
+            raise PipelineFileNotFoundError(
+                f"Missing {len(missing)} of {len(paths)} illumination-corrected "
+                f"image(s) (e.g. '{missing[0]}')"
+            )
+        return SkyImagesProcessedScience(file_paths=paths, setup=self.setup)
 
     @property
     def _paths_resampled(self):
@@ -1233,6 +1244,28 @@ class Pipeline:
         self.sources_stacks_full.calibrate_photometry()
         self.sources_stacks_cal.write_photometric_cards(self.stacks)
 
+    def _check_tile_winpos_cap(self):
+        """Refuse to reuse a tile full catalog made with the opposite sex_winpos_cap."""
+        from astropy.io import fits
+
+        if not os.path.isfile(self.setup.path_coadd):
+            return
+        # Only bypass when overwrite is enabled AND photometry_tile will actually run
+        if self.setup.overwrite and not self.status.photometry_tile:
+            return
+        path_cat = self.tile.paths_source_tables(preset="full")[0]
+        if not os.path.isfile(path_cat):
+            return
+        capped = "WINPSMAP" in fits.getheader(path_cat, 0)
+        if capped != self.setup.sex_winpos_cap:
+            raise PipelineValueError(
+                f"{path_cat} was built {'with' if capped else 'without'} the window "
+                f"cap, sex_winpos_cap is {self.setup.sex_winpos_cap}; remove it (and "
+                "the products derived from it) or reset from 'photometry_tile' "
+                "(with overwrite)",
+                logger=self.log,
+            )
+
     @pipeline_step("photometry_tile", message="TILE PHOTOMETRY")
     def photometry_tile(self):
         """Extract and photometrically calibrate the tile source catalog.
@@ -1530,11 +1563,28 @@ class Pipeline:
         )
 
         if fz_files:
-            cmds = [f"funpack -F {f}" for f in fz_files]
+            funpack_bin = shutil.which("funpack")
+            if funpack_bin is None:
+                raise PipelineFileNotFoundError("funpack executable not found in PATH")
+            cmds = [f"{shlex.quote(funpack_bin)} -F {shlex.quote(f)}" for f in fz_files]
             n_jobs = min(self.setup.n_jobs, 2)
             run_commands_shell_parallel(
-                cmds=cmds, n_jobs=n_jobs, silent=True, label="Decompressing"
+                cmds=cmds,
+                n_jobs=n_jobs,
+                silent=True,
+                label="Decompressing",
+                raise_on_error=True,
             )
+            missing = [
+                f.removesuffix(".fz")
+                for f in fz_files
+                if not os.path.isfile(f.removesuffix(".fz"))
+            ]
+            if missing:
+                raise PipelineFileNotFoundError(
+                    f"funpack did not restore {len(missing)} file(s) "
+                    f"(e.g. '{missing[0]}')"
+                )
 
         self.update_status(archive=False)
 
@@ -1543,12 +1593,17 @@ class Pipeline:
     def _notify_pushover(self, message: str) -> None:
         """Send a Pushover notification if credentials are configured."""
         if self.setup.pushover_user_key and self.setup.pushover_api_token:
-            notify_pushover(
-                title=f"vircampype: {self.setup.name}",
-                message=message,
-                user_key=self.setup.pushover_user_key,
-                api_token=self.setup.pushover_api_token,
-            )
+            import requests
+
+            try:
+                notify_pushover(
+                    title=f"vircampype: {self.setup.name}",
+                    message=message,
+                    user_key=self.setup.pushover_user_key,
+                    api_token=self.setup.pushover_api_token,
+                )
+            except requests.RequestException as exc:
+                self.log.warning(f"Pushover notification failed: {exc}")
 
     # =========================================================================== #
     # Pipeline processors
@@ -1640,6 +1695,7 @@ class Pipeline:
             self.build_tile()
             self.build_saturation_map_tile()
             self.exposure_map_tile()
+            self._check_tile_winpos_cap()
             self.photometry_tile()
             self.qc_photometry_tile()
             self.qc_psf_tile()

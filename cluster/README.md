@@ -24,9 +24,9 @@ Copy `cluster.yml.template` and edit it:
 
 ```yaml
 image: smeingast/vircampype:2.7.0      # pin a version: every node runs the same code
-nas: /Volumes/visions                  # NAS root on this machine
-configs: /Volumes/visions/configs/CrA  # every *.yml below is one job
-queue: /Volumes/visions/queue/CrA      # created automatically
+nas: /Volumes/data/NIR/VISIONS                  # NAS root on this machine
+configs: /Volumes/data/NIR/VISIONS/configs/CrA  # every *.yml below is one job
+queue: /Volumes/data/NIR/VISIONS/queue/CrA      # created automatically
 
 nodes:
   local:                               # this machine

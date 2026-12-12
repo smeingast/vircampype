@@ -31,10 +31,13 @@ class DarkImages(FitsImages):
         )
         tstart = time.time()
 
-        # Split files first on NDIT, then on lag
-        split = self.split_keywords(
-            keywords=[self.setup.keywords.ndit, self.setup.keywords.dit]
-        )
+        # Split files first on normalized (NDIT, DIT), then on lag
+        groups: dict[tuple, list[str]] = {}
+        for path, ndit_val, dit_val in zip(self.paths_full, self.ndit, self.dit):
+            groups.setdefault((ndit_val, dit_val), []).append(path)
+        split = [
+            DarkImages(setup=self.setup, file_paths=paths) for paths in groups.values()
+        ]
         split = flat_list([s.split_lag(max_lag=self.setup.dark_max_lag) for s in split])
 
         # Remove sequences with too few images

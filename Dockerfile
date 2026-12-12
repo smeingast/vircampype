@@ -26,8 +26,8 @@ RUN git clone -b feature/multi-seeing-class-star https://github.com/smeingast/se
     cd /root && git clone https://github.com/astromatic/swarp.git && \
     cd swarp && ./autogen.sh && ./configure && make -j"$(nproc)" && make install && \
     cd /root && rm -rf sextractor scamp psfex skymaker swarp && \
-    find /usr/local/bin -type f -executable -exec strip {} + 2>/dev/null; \
-    find /usr/local/lib -name '*.so*' -exec strip --strip-unneeded {} + 2>/dev/null; \
+    (find /usr/local/bin -type f -executable -exec strip {} + 2>/dev/null || true) && \
+    (find /usr/local/lib -name '*.so*' -exec strip --strip-unneeded {} + 2>/dev/null || true) && \
     ldconfig
 
 # Install Python package
@@ -52,7 +52,7 @@ WORKDIR /home
 # ---- Stage 3: Runtime (default) ----
 FROM fedora:43
 
-RUN dnf install -y --setopt=install_weak_deps=False \
+RUN dnf update -y && dnf install -y --setopt=install_weak_deps=False \
     fftw-libs openblas-threads cfitsio plplot libcurl wcslib gsl \
     python3.14 fpack rsync procps-ng \
     && dnf clean all && rm -rf /var/cache/dnf/* /tmp/* /var/tmp/*

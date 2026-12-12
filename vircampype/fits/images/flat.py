@@ -11,7 +11,7 @@ from vircampype.data.cube import ImageCube
 from vircampype.fits.images.bpm import MasterBadPixelMask
 from vircampype.fits.images.common import FitsImages, MasterImages
 from vircampype.fits.tables.gain import MasterGain
-from vircampype.pipeline.errors import PipelineValueError
+from vircampype.pipeline.errors import PipelineFileNotFoundError, PipelineValueError
 from vircampype.tools.fitstools import *
 from vircampype.tools.mathtools import *
 from vircampype.tools.messaging import *
@@ -571,12 +571,37 @@ class FlatLampLin(FlatImages):
         )
         tstart = time.time()
 
+        if darks is None or len(darks) == 0:
+            raise PipelineFileNotFoundError(
+                "No linearity dark frames available to pair with linearity flats"
+            )
+
         # Split based on lag and filter
         split_flat = self.split_lag(max_lag=self.setup.linearity_max_lag)
         split_dark = darks.split_lag(max_lag=self.setup.linearity_max_lag)
         log.info(f"Number of linearity groups: {len(split_flat)}")
 
-        for sflats, sdarks, fidx in zip(split_flat, split_dark, range(len(split_flat))):
+        # Match each linearity flat group 1-to-1 with its closest dark group in time
+        matched_pairs = []
+        used_dark_ids = set()
+        max_lag_days = self.setup.linearity_max_lag / 24
+        for fidx, sflats in enumerate(split_flat):
+            sdarks = closest_group(split_dark, sflats.mjd_mean, max_lag=max_lag_days)
+            if sdarks is None:
+                raise ValueError(
+                    f"No matching linearity dark group within "
+                    f"{self.setup.linearity_max_lag} h for flat group {fidx + 1} "
+                    f"(MJD {sflats.mjd_mean:.4f})"
+                )
+            if id(sdarks) in used_dark_ids:
+                raise ValueError(
+                    f"Ambiguous linearity pairing: dark group at MJD "
+                    f"{sdarks.mjd_mean:.4f} matched more than one flat group"
+                )
+            used_dark_ids.add(id(sdarks))
+            matched_pairs.append((sflats, sdarks, fidx))
+
+        for sflats, sdarks, fidx in matched_pairs:
             # Check exposure sequence
             if (sflats.dit != sdarks.dit) | (sflats.ndit != sdarks.ndit):
                 raise ValueError("Linearity flat/dark sequence is broken")
@@ -1130,6 +1155,11 @@ class FlatLampGain(FlatImages):
         )
         tstart = time.time()
 
+        if darks is None or len(darks) == 0:
+            raise PipelineFileNotFoundError(
+                "No gain dark frames available to pair with gain flats"
+            )
+
         # Split based on lag
         split_flats = self.split_lag(max_lag=self.setup.gain_max_lag, sort_mjd=True)
         split_darks = darks.split_lag(max_lag=self.setup.gain_max_lag, sort_mjd=True)
@@ -1145,13 +1175,13 @@ class FlatLampGain(FlatImages):
 
             # Check sequence suitability for Dark (same number of HDUs and NDIT)
             flats.check_compatibility(n_hdu_max=1, n_ndit_max=1, n_filter_max=1)
-            if len(flats) != len(darks):
+            if len(flats) < 2 or len(flats) != len(darks):
                 raise ValueError("Gain sequence not compatible!")
 
-            # Also DITs must match
+            # DITs and NDITs must match
             if (
                 np.sum(np.abs(np.array(flats.dit) - np.array(darks.dit)) < 0.001)
-            ) != len(flats):
+            ) != len(flats) or flats.ndit != darks.ndit:
                 raise ValueError("Gain sequence not compatible!")
 
             # Create master name
@@ -1195,14 +1225,12 @@ class FlatLampGain(FlatImages):
             f0.apply_masks(bpm=m0), f1.apply_masks(bpm=m1)
             d0.apply_masks(bpm=m0), d1.apply_masks(bpm=m1)
 
-            # Mask saturated pixels in flats
+            # Mask saturated pixels in flats (raw frames are NDIT-summed)
+            ndit_flat = flats.ndit[0]
             for idx_hdu in range(len(self.setup.saturation_levels)):
-                f0.cube[idx_hdu][
-                    f0.cube[idx_hdu] > self.setup.saturation_levels[idx_hdu]
-                ] = np.nan
-                f1.cube[idx_hdu][
-                    f1.cube[idx_hdu] > self.setup.saturation_levels[idx_hdu]
-                ] = np.nan
+                sat_thr = self.setup.saturation_levels[idx_hdu] * ndit_flat
+                f0.cube[idx_hdu][f0.cube[idx_hdu] > sat_thr] = np.nan
+                f1.cube[idx_hdu][f1.cube[idx_hdu] > sat_thr] = np.nan
 
             # Robust per-detector gain and read noise (median over readout channels)
             n_det = f0.cube.shape[0]

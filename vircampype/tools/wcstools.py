@@ -604,7 +604,7 @@ def _canonicalize_rotation(
     hdr = make_hdr(r)
 
     def ensure_long_axis_y(_r, _hdr):
-        if _hdr["NAXIS1"] >= _hdr["NAXIS2"]:
+        if _hdr["NAXIS1"] > _hdr["NAXIS2"]:
             _r = (_r + 90.0) % 360.0
             _hdr = make_hdr(_r)
         return _r, _hdr
@@ -638,8 +638,12 @@ def _canonicalize_rotation(
     r, hdr = ensure_north_up(r, hdr)
 
     # Final hard checks
-    assert hdr["NAXIS2"] > hdr["NAXIS1"]
-    assert hdr.get("CD2_2", 0.0) > 0
+    if hdr["NAXIS2"] < hdr["NAXIS1"]:
+        raise ValueError(
+            f"Canonical rotation failed: NAXIS2 ({hdr['NAXIS2']}) < NAXIS1 ({hdr['NAXIS1']})"
+        )
+    if hdr.get("CD2_2", 0.0) < 0:
+        raise ValueError(f"Canonical rotation failed: CD2_2 ({hdr.get('CD2_2')}) < 0")
 
     return float(r)
 

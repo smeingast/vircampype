@@ -1,5 +1,7 @@
 import logging
 import re
+import shlex
+import shutil
 import warnings
 from typing import Callable, Generator
 
@@ -276,14 +278,22 @@ def clean_source_table(
 
     # Apply nearest neighbor limit if set
     if nndis_limit is not None:
-        # Get distance to nearest neighbor for cleaning
-        stacked = np.stack([table["XWIN_IMAGE"], table["YWIN_IMAGE"]]).T
-        nndis = (
-            NearestNeighbors(n_neighbors=2, algorithm="auto", n_jobs=n_jobs)
-            .fit(stacked)
-            .kneighbors(stacked)[0][:, -1]
+        # Get distance to nearest neighbor for cleaning (filter non-finite coords)
+        stacked = np.column_stack(
+            (
+                np.asarray(table["XWIN_IMAGE"], dtype=float),
+                np.asarray(table["YWIN_IMAGE"], dtype=float),
+            )
         )
-        good &= nndis > nndis_limit
+        finite_xy = np.all(np.isfinite(stacked), axis=1)
+        good &= finite_xy
+        if int(np.sum(finite_xy)) >= 2:
+            nndis = (
+                NearestNeighbors(n_neighbors=2, algorithm="auto", n_jobs=n_jobs)
+                .fit(stacked[finite_xy])
+                .kneighbors(stacked[finite_xy])[0][:, -1]
+            )
+            good[finite_xy] &= nndis > nndis_limit
         if verbose:
             print(f" - After NN distance cut: {np.sum(good)} entries remain.")
 
@@ -291,6 +301,13 @@ def clean_source_table(
         good &= (table["FLAGS"] == 0) | (table["FLAGS"] == 2)
         if verbose:
             print(f" - After FLAGS cut: {np.sum(good)} entries remain.")
+    except KeyError:
+        pass
+
+    try:
+        good &= table["IMAFLAGS_ISO"] == 0
+        if verbose:
+            print(f" - After IMAFLAGS_ISO cut: {np.sum(good)} entries remain.")
     except KeyError:
         pass
 
@@ -551,44 +568,55 @@ def interpolate_classification(source_table, classification_table, verbose=False
     )
 
     # Sextractor may not deliver the same sources between classification and full mode,
-    # so we do a NN search
-    stacked_source = np.stack([xx_source, yy_source]).T
-    stacked_class = np.stack([xx_class, yy_class]).T
-    dis, idx = (
-        NearestNeighbors(n_neighbors=1).fit(stacked_class).kneighbors(stacked_source)
+    # so we do a NN search (filtering non-finite coordinates first)
+    stacked_source = np.column_stack(
+        (np.asarray(xx_source, dtype=float), np.asarray(yy_source, dtype=float))
     )
-    dis, idx = dis[:, -1], idx[:, -1]
-
-    # Read classifications in array
-    array_class = np.array(
-        [classification_table[f"CLASS_STAR_{s:5.3f}"][idx] for s in fwhm_range]
+    stacked_class = np.column_stack(
+        (np.asarray(xx_class, dtype=float), np.asarray(yy_class, dtype=float))
     )
+    finite_source = np.all(np.isfinite(stacked_source), axis=1)
+    finite_class = np.all(np.isfinite(stacked_class), axis=1)
+    class_star_interp = np.full(len(source_table), np.nan, dtype=np.float32)
 
-    # Mulit-dimensional interpolation consumes far too much memory
-    # f = interp1d(seeing_range, array_class, axis=0, fill_value="extrapolate")
-    # class_star_interp = np.diag(f(source_table["FWHM_WORLD_INTERP"] * 3600),
-    # k=0).astype(np.float32)
+    if np.any(finite_source) and np.any(finite_class):
+        class_valid_idx = np.flatnonzero(finite_class)
+        source_valid_idx = np.flatnonzero(finite_source)
+        dis, idx_local = (
+            NearestNeighbors(n_neighbors=1)
+            .fit(stacked_class[finite_class])
+            .kneighbors(stacked_source[finite_source])
+        )
+        dis, idx = dis[:, -1], class_valid_idx[idx_local[:, -1]]
 
-    # Loop over each source
-    class_star_interp = []
-    total_iterations = len(source_table["FWHM_WORLD_INTERP"])
-    for i, (sc, ac) in enumerate(
-        zip(source_table["FWHM_WORLD_INTERP"] * 3600, array_class.T)
-    ):
-        class_star_interp.append(np.interp(x=sc, xp=fwhm_range, fp=ac))
-        # Print progress every 100 iterations
-        if verbose and (i % 100 == 0 or i == total_iterations - 1):
-            print(
-                f"\r{i + 1}/{total_iterations} ({(i + 1) / total_iterations * 100:.2f}%)",
-                end="",
-            )
-    class_star_interp = np.array(class_star_interp, dtype=np.float32)
+        # Read classifications in array
+        array_class = np.array(
+            [classification_table[f"CLASS_STAR_{s:5.3f}"][idx] for s in fwhm_range]
+        )
 
-    # Mask bad values
-    class_star_interp[dis > 0.1] = np.nan
+        # Loop over each valid source
+        fwhm_src = (
+            np.asarray(source_table["FWHM_WORLD_INTERP"], dtype=float)[source_valid_idx]
+            * 3600
+        )
+        interp_valid = np.empty(len(source_valid_idx), dtype=np.float32)
+        total_iterations = len(source_valid_idx)
+        for i, (sc, ac) in enumerate(zip(fwhm_src, array_class.T)):
+            interp_valid[i] = np.interp(x=sc, xp=fwhm_range, fp=ac)
+            # Print progress every 100 iterations
+            if verbose and (i % 100 == 0 or i == total_iterations - 1):
+                print(
+                    f"\r{i + 1}/{total_iterations} ({(i + 1) / total_iterations * 100:.2f}%)",
+                    end="",
+                )
 
-    # Just be sure to not have values above 1
-    class_star_interp[class_star_interp > 1.0] = 1.0
+        # Mask bad values
+        interp_valid[dis > 0.1] = np.nan
+
+        # Just be sure to not have values above 1
+        interp_valid[interp_valid > 1.0] = 1.0
+
+        class_star_interp[source_valid_idx] = interp_valid
 
     # Interpolate classification for each source
     source_table.add_column(class_star_interp, name="CLASS_STAR_INTERP")
@@ -639,22 +667,29 @@ def remove_duplicates_wcs(
         temp_name = temp_dir + "temp_stilts_table.fits"
         temp_name_clean = temp_dir + "temp_stilts_table_clean.fits"
 
-        # Write table to temp dir
-        table.write(temp_name, format="fits", overwrite=True)
+        exe = shutil.which(bin_name)
+        if exe is None:
+            raise FileNotFoundError(f"Executable not found: {bin_name}")
 
-        # Run stilts
-        cmd = (
-            f'{which(bin_name)} tmatch1 matcher=sky values="{key_lon} {key_lat}"'
-            f" params={sep} action=keep1 in={temp_name} out={temp_name_clean}"
-        )
-        run_command_shell(cmd=cmd, silent=silent)
+        try:
+            # Write table to temp dir
+            table.write(temp_name, format="fits", overwrite=True)
 
-        # Read cleaned catalog
-        table_cleaned = Table.read(temp_name_clean)
+            # Run stilts
+            cmd = (
+                f"{shlex.quote(exe)} tmatch1 matcher=sky "
+                f"values={shlex.quote(f'{key_lon} {key_lat}')} "
+                f"params={sep} action=keep1 in={shlex.quote(temp_name)} "
+                f"out={shlex.quote(temp_name_clean)}"
+            )
+            run_command_shell(cmd=cmd, silent=silent, raise_on_error=True)
 
-        # Delete temp files
-        remove_file(temp_name)
-        remove_file(temp_name_clean)
+            # Read cleaned catalog
+            table_cleaned = Table.read(temp_name_clean)
+        finally:
+            # Delete temp files
+            remove_file(temp_name)
+            remove_file(temp_name_clean)
 
         return table_cleaned
 
@@ -805,23 +840,33 @@ def scamp_xml_reference_rms_highsn(path_xml: str) -> tuple[float, float] | None:
         XML), so callers skip injection and fall back to the full-sample ``ASTRRMS1/2``.
     """
     try:
-        # FGroups (table_id=1) holds one row: the combined-image group statistics.
+        # FGroups (table_id=1) holds one row per astrometric group.
         # AstromSigma_Reference_HighSN is a per-axis (naxis,) vector, in arcsec.
         group = Table.read(path_xml, format="votable", table_id=1)
-        sigma = np.ravel(
-            np.array(group["AstromSigma_Reference_HighSN"][0], dtype=float)
-        )
+        col = group["AstromSigma_Reference_HighSN"]
     except (FileNotFoundError, OSError, KeyError, IndexError, ValueError):
         return None
 
-    if sigma.size < 2:
+    if len(group) == 0:
         return None
+    if len(group) > 1:
+        logging.getLogger(__name__).warning(
+            f"SCAMP XML '{path_xml}' contains {len(group)} FGroups; "
+            "using conservative per-axis maximum high-S/N reference RMS."
+        )
 
-    # arcsec -> degrees for the ASTRRMS1/2 convention.
-    rms1, rms2 = float(sigma[0]) / 3600.0, float(sigma[1]) / 3600.0
-    if not (np.isfinite(rms1) and np.isfinite(rms2)) or rms1 <= 0 or rms2 <= 0:
+    valid_rows: list[tuple[float, float]] = []
+    for row in col:
+        sigma = np.ravel(np.asarray(row, dtype=float))
+        if sigma.size < 2:
+            continue
+        rms1, rms2 = float(sigma[0]) / 3600.0, float(sigma[1]) / 3600.0
+        if np.isfinite(rms1) and np.isfinite(rms2) and rms1 > 0 and rms2 > 0:
+            valid_rows.append((rms1, rms2))
+
+    if not valid_rows:
         return None
-    return rms1, rms2
+    return max(r[0] for r in valid_rows), max(r[1] for r in valid_rows)
 
 
 def centroid_covariance_radec_mas2(
@@ -1068,7 +1113,15 @@ def detections_to_sources(
         astrms_corr = np.zeros_like(astrms1)
     # A correlation coefficient must lie in [-1, 1]. Fail loud rather than silently
     # clip: an out-of-range value signals a real upstream problem (e.g. the SCAMP
-    # group AstromCorr_*_HighSN bug). NaNs are ignored; the tolerance absorbs float noise.
+    # group AstromCorr_*_HighSN bug). NaNs are ignored; +-inf is rejected; small
+    # float overshoot within 1e-6 is clamped after validation so PSD holds.
+    astrms_corr = np.asarray(astrms_corr, dtype=float)
+    if np.any(np.isinf(astrms_corr)):
+        n_inf = int(np.sum(np.isinf(astrms_corr)))
+        raise PipelineValueError(
+            f"ASTRMS_CORR contains {n_inf} infinite value(s).",
+            logger=logging.getLogger(__name__),
+        )
     finite_corr = astrms_corr[np.isfinite(astrms_corr)]
     if finite_corr.size and np.max(np.abs(finite_corr)) > 1.0 + 1e-6:
         n_bad = int(np.sum(np.abs(finite_corr) > 1.0 + 1e-6))
@@ -1081,6 +1134,9 @@ def detections_to_sources(
         # Pass the logger so the error is written to the pipeline log file, not
         # just surfaced as a traceback / Pushover notification.
         raise PipelineValueError(msg, logger=logging.getLogger(__name__))
+    astrms_corr = np.where(
+        np.isfinite(astrms_corr), np.clip(astrms_corr, -1.0, 1.0), astrms_corr
+    )
     data_exptime = table["EXPTIME"].value
     data_mjd = table["MJDEFF"].value
     # Undefined widths (<= 0) are kept as NaN, not removed or flagged
@@ -1117,7 +1173,7 @@ def detections_to_sources(
     diff = cov_dec - cov_ra
     disc = np.sqrt(diff**2 + 4 * cov_radec**2)
     data_erra_tot = np.sqrt((trace + disc) / 2)
-    data_errb_tot = np.sqrt((trace - disc) / 2)
+    data_errb_tot = np.sqrt(np.maximum(0.0, (trace - disc) / 2))
     errpa_rad = 0.5 * np.arctan2(2 * cov_radec, diff)
     data_errpa = np.where(
         errpa_rad < 0, np.rad2deg(errpa_rad) + 180.0, np.rad2deg(errpa_rad)
@@ -1186,30 +1242,35 @@ def detections_to_sources(
     # hot pixels or cosmic-ray residuals). Extended emission is caught by the
     # nebula filter below (bit 32), not by this test.
     growth = data_mag_aper_matched_cal[:, 0] - data_mag_aper_matched_cal[:, 1]
-    mag_min, mag_max = np.nanmin(mag_best), np.nanmax(mag_best)
-    mag_range = np.arange(mag_min, mag_max + 0.25, 0.25)
+    valid_mag = np.isfinite(mag_best) & (mag_best > 0) & (mag_best < 50)
     idx_all = np.arange(len(mag_best))
 
     # Loop over magnitude range
     bad_idx = []
-    for mm in mag_range:
-        # Grab all sources within 0.25 mag of current position
-        cidx_all = (mag_best > mm - 0.25) & (mag_best < mm + 0.25)
-        cidx_pnt = (data_cls > 0.5) & (mag_best > mm - 0.25) & (mag_best < mm + 0.25)
-
-        # Filter presumably bad sources
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore")
-            mean, median, stddev = sigma_clipped_stats(
-                growth[cidx_pnt], sigma=5, maxiters=1
-            )
-            bad = (growth[cidx_all] < median - 0.10) & (
-                growth[cidx_all] < median - 3 * stddev
+    if np.any(valid_mag):
+        mag_min = float(np.min(mag_best[valid_mag]))
+        mag_max = float(np.max(mag_best[valid_mag]))
+        mag_range = np.arange(mag_min, mag_max + 0.25, 0.25)
+        for mm in mag_range:
+            # Grab all sources within 0.25 mag of current position
+            cidx_all = (mag_best > mm - 0.25) & (mag_best < mm + 0.25)
+            cidx_pnt = (
+                (data_cls > 0.5) & (mag_best > mm - 0.25) & (mag_best < mm + 0.25)
             )
 
-        # Save bad sources
-        if np.sum(bad) > 0:
-            bad_idx.append(idx_all[cidx_all][bad])
+            # Filter presumably bad sources
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore")
+                mean, median, stddev = sigma_clipped_stats(
+                    growth[cidx_pnt], sigma=5, maxiters=1
+                )
+                bad = (growth[cidx_all] < median - 0.10) & (
+                    growth[cidx_all] < median - 3 * stddev
+                )
+
+            # Save bad sources
+            if np.sum(bad) > 0:
+                bad_idx.append(idx_all[cidx_all][bad])
 
     # Flag outliers
     fil_growth = np.unique(np.asarray(flat_list(bad_idx), dtype=int))
@@ -1546,7 +1607,7 @@ def sextractor_nanify_bad_values(table: Table) -> None:
         "FLUX_RADIUS": lambda x: x <= 0,
         "FWHM_IMAGE": lambda x: x <= 0,
         "FWHM_WORLD": lambda x: x <= 0,
-        "ELLIPTICITY": lambda x: x <= 0,
+        "ELLIPTICITY": lambda x: x < 0,
         "ELONGATION": lambda x: x <= 0,
         "FLUX_AUTO": lambda x: x <= 0,
         "FLUXERR_AUTO": lambda x: x <= 0,

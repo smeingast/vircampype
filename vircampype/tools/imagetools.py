@@ -97,11 +97,9 @@ def interpolate_image(data, kernel=None, max_bad_neighbors=None):
         if np.sum(nans_fil) == 0:
             return array
 
-        # Get the NaNs which were skipped
+        # Get the NaNs which were skipped (leave them as NaN so they do not
+        # bias neighboring interpolated pixels with a global frame median)
         nans_skipped = (nans_fil == 0) & (nans == 1)
-
-        # Set those to the median
-        array[nans_skipped] = np.nanmedian(array)
 
         # Assign new NaNs
         nans = nans_fil
@@ -380,9 +378,20 @@ def background_image(image, mesh_size, mesh_filtersize=3, vectorized_mmm=False):
 
     # Scale back to 2D array
     bg, bg_std = (
-        bg.reshape(n_tiles_y, n_tiles_x),
-        bg_std.reshape(n_tiles_y, n_tiles_x),
+        bg.reshape(n_tiles_y, n_tiles_x).astype(float, copy=True),
+        bg_std.reshape(n_tiles_y, n_tiles_x).astype(float, copy=True),
     )
+
+    # Mask failed mmm tiles (e.g. bg_std == -1 or non-finite; also bg_std == 0
+    # when other tiles have positive noise) so interpolate_replace_nans fills them
+    has_positive_std = bool(np.any(np.isfinite(bg_std) & (bg_std > 0)))
+    bad = ~(
+        np.isfinite(bg)
+        & np.isfinite(bg_std)
+        & (bg_std > 0 if has_positive_std else bg_std >= 0)
+    )
+    bg[bad] = np.nan
+    bg_std[bad] = np.nan
 
     # Interpolate NaN values in grid
     bg = interpolate_replace_nans(bg, kernel=Gaussian2DKernel(3), boundary="extend")
@@ -440,10 +449,10 @@ def upscale_image(image, new_size, method="pil", order=3):
             Image.fromarray(image).resize(size=new_size, resample=Image.BICUBIC)  # noqa
         )
     elif "spline" in method.lower():
-        # Determine edge coordinates of input wrt output size
+        # Determine edge coordinates of input wrt output size (new_size = (nx, ny))
         xedge, yedge = (
-            np.linspace(0, new_size[0], image.shape[0] + 1),
-            np.linspace(0, new_size[1], image.shape[1] + 1),
+            np.linspace(0, new_size[0], image.shape[1] + 1),
+            np.linspace(0, new_size[1], image.shape[0] + 1),
         )
 
         # Determine pixel center coordinates
@@ -459,9 +468,9 @@ def upscale_image(image, new_size, method="pil", order=3):
                 xcenter.ravel(), ycenter.ravel(), image.ravel(), kx=order, ky=order
             ).ev
 
-            # Return interpolated spline
+            # Return interpolated spline at output pixel centers
             return spline_fit(
-                *np.meshgrid(np.arange(new_size[0]), np.arange(new_size[1]))
+                *np.meshgrid(np.arange(new_size[0]) + 0.5, np.arange(new_size[1]) + 0.5)
             )
     else:
         raise ValueError(f"Method '{method}' not supported")
@@ -524,8 +533,14 @@ def grid_value_2d(
 
     """
 
-    # Filter infinite values
+    # Filter non-finite values
+    x = np.asarray(x)
+    y = np.asarray(y)
+    value = np.asarray(value)
     good = np.isfinite(x) & np.isfinite(y) & np.isfinite(value)
+    if weights is not None:
+        weights = np.asarray(weights)
+        good &= np.isfinite(weights) & (weights > 0)
 
     # Grid
     with warnings.catch_warnings():
@@ -556,21 +571,25 @@ def grid_value_2d(
             for cidx in idx_combinations:
                 # Get filter for current bin
                 fil = (nbx == cidx[0]) & (nby == cidx[1])
+                if not np.any(fil):
+                    stat[cidx[0], cidx[1]] = np.nan
+                    continue
 
                 # sigma clip each bin separately
                 # TODO: This should use astropy sigma clipping
-                value_mask = value[good][fil].copy()
-                mask = np.isnan(
-                    apply_sigma_clip(value_mask, sigma_level=3, sigma_iter=3)
+                value_bin = value[good][fil].astype(float, copy=True)
+                weight_bin = weights[good][fil]
+                keep = ~np.isnan(
+                    apply_sigma_clip(value_bin, sigma_level=3, sigma_iter=3)
                 )
 
-                # Check sum of weights
-                if np.sum(weights[good][fil]) < 0.0001:
+                # Check sum of surviving weights
+                if not np.any(keep) or np.sum(weight_bin[keep]) < 0.0001:
                     stat[cidx[0], cidx[1]] = np.nan
                 else:
                     # Compute weighted average for this bin
                     stat[cidx[0], cidx[1]] = np.average(
-                        value[good][fil][mask], weights=weights[good][fil][mask]
+                        value_bin[keep], weights=weight_bin[keep]
                     )
 
         # Transpose

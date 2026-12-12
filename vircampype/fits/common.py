@@ -5,6 +5,7 @@ import logging
 import os
 import shelve
 import tempfile
+import threading
 import time
 
 import numpy as np
@@ -19,7 +20,8 @@ from vircampype.tools.gaiatools import check_gaia_cards
 # Header shelve caches accumulate (one per tile, hash-keyed, never removed);
 # sweep anything untouched for two weeks. mtime updates on every write, so
 # live reductions keep theirs fresh.
-_HEADER_DB_MAX_AGE_DAYS = 14.0
+_HEADER_DB_MAX_AGE_DAYS = 14
+_HEADER_DB_LOCK = threading.Lock()
 _swept_header_db_dirs: set[str] = set()
 
 
@@ -67,24 +69,36 @@ class FitsFiles:
 
         # Set setup
         self.setup = Setup.load_pipeline_setup(setup)
+        self._set_paths(file_paths, sort=True)
 
-        # Make sure the paths are in a list and sorted
+    def _set_paths(self, file_paths, *, sort: bool = True) -> None:
+        """Populate path attributes; ``sort=False`` preserves 1-to-1 match order."""
         if file_paths is None:
-            file_paths = []
+            paths = []
         elif isinstance(file_paths, str):
-            file_paths = [file_paths]
+            paths = [file_paths]
+        else:
+            paths = list(file_paths)
 
-        # Resolve absolute paths and sort
-        file_paths = sorted(os.path.abspath(x) for x in file_paths)
+        resolved = [os.path.abspath(x) for x in paths]
+        if sort:
+            resolved.sort()
 
-        # Paths and properties
-        self.paths_full = file_paths
+        self._sorted = sort
+        self.paths_full = resolved
         self.basenames = [os.path.basename(x) for x in self.paths_full]
         self.names = [
             x.removesuffix(".fits.fz").removesuffix(".fits") for x in self.basenames
         ]
         self.extensions = [os.path.splitext(x)[1] for x in self.basenames]
         self.directories = [os.path.dirname(x) + "/" for x in self.paths_full]
+
+    @classmethod
+    def _from_ordered_paths(cls, setup, file_paths):
+        """Construct a collection preserving exact ``file_paths`` order (no sorting)."""
+        obj = cls(setup=setup, file_paths=[])
+        obj._set_paths(file_paths, sort=False)
+        return obj
 
     @property
     def n_files(self):
@@ -111,20 +125,31 @@ class FitsFiles:
             raise FileNotFoundError(f"The specified file '{item}' does not exist.")
 
     def __getitem__(self, key):
-        return self.__class__(setup=self.setup, file_paths=self.paths_full[key])
+        paths = self.paths_full[key]
+        if not getattr(self, "_sorted", True):
+            return self.__class__._from_ordered_paths(
+                setup=self.setup, file_paths=paths
+            )
+        return self.__class__(setup=self.setup, file_paths=paths)
 
     def __len__(self):
         return self.n_files
 
     def __add__(self, other):
-        return self.__class__(
-            setup=self.setup, file_paths=self.paths_full + other.paths_full
-        )
+        paths = self.paths_full + other.paths_full
+        if not getattr(self, "_sorted", True) or not getattr(other, "_sorted", True):
+            return self.__class__._from_ordered_paths(
+                setup=self.setup, file_paths=paths
+            )
+        return self.__class__(setup=self.setup, file_paths=paths)
 
     def __iadd__(self, other):
-        return self.__class__(
-            setup=self.setup, file_paths=self.paths_full + other.paths_full
-        )
+        paths = self.paths_full + other.paths_full
+        if not getattr(self, "_sorted", True) or not getattr(other, "_sorted", True):
+            return self.__class__._from_ordered_paths(
+                setup=self.setup, file_paths=paths
+            )
+        return self.__class__(setup=self.setup, file_paths=paths)
 
     # =========================================================================== #
     # I/O
@@ -229,34 +254,37 @@ class FitsFiles:
         signatures = [self._file_signature(p) for p in self.paths_full]
 
         # Split into reusable and missing/stale, preserving original order.
-        missing_indices = []
-        with shelve.open(self._path_header_db) as db:
-            for idx, key in enumerate(self.paths_full):
-                entry = db.get(key)
-                if not (
-                    isinstance(entry, dict)
-                    and entry.get("sig") is not None
-                    and entry["sig"] == signatures[idx]
-                ):
-                    missing_indices.append(idx)
+        with _HEADER_DB_LOCK:
+            if self._headers is not None:
+                return self._headers
+            missing_indices = []
+            with shelve.open(self._path_header_db) as db:
+                for idx, key in enumerate(self.paths_full):
+                    entry = db.get(key)
+                    if not (
+                        isinstance(entry, dict)
+                        and entry.get("sig") is not None
+                        and entry["sig"] == signatures[idx]
+                    ):
+                        missing_indices.append(idx)
 
-            # Read missing/stale files in parallel and write back to shelve
-            if missing_indices:
-                missing_paths = [self.paths_full[i] for i in missing_indices]
-                new_headers = Parallel(n_jobs=self.setup.n_jobs, prefer="threads")(
-                    delayed(read_fits_headers)(p) for p in missing_paths
-                )
-                for idx, fileheaders in zip(missing_indices, new_headers):
-                    db[self.paths_full[idx]] = {
-                        "sig": signatures[idx],
-                        "headers": fileheaders,
-                    }
+                # Read missing/stale files in parallel and write back to shelve
+                if missing_indices:
+                    missing_paths = [self.paths_full[i] for i in missing_indices]
+                    new_headers = Parallel(n_jobs=self.setup.n_jobs, prefer="threads")(
+                        delayed(read_fits_headers)(p) for p in missing_paths
+                    )
+                    for idx, fileheaders in zip(missing_indices, new_headers):
+                        db[self.paths_full[idx]] = {
+                            "sig": signatures[idx],
+                            "headers": fileheaders,
+                        }
 
-            # Assemble in original order
-            headers = [db[path]["headers"] for path in self.paths_full]
+                # Assemble in original order
+                headers = [db[path]["headers"] for path in self.paths_full]
 
-        # Return all headers
-        self._headers = headers
+            # Return all headers
+            self._headers = headers
         return self._headers
 
     @property
@@ -401,7 +429,7 @@ class FitsFiles:
     def delete_headers(self, idx_file=None):
         """Removes header entries from the consolidated header database."""
 
-        with shelve.open(self._path_header_db) as db:
+        with _HEADER_DB_LOCK, shelve.open(self._path_header_db) as db:
             if idx_file is None:
                 for key in self.paths_full:
                     db.pop(key, None)
@@ -569,9 +597,9 @@ class FitsFiles:
                 lower = split_indices[idx]
                 upper = split_indices[idx + 1]
 
-                # Append files
+                # Append files (preserving chronological MJD order)
                 split_list.append(
-                    self.__class__(
+                    self.__class__._from_ordered_paths(
                         setup=self.setup, file_paths=sorted_paths[lower:upper]
                     )
                 )
@@ -729,8 +757,10 @@ class FitsFiles:
             # Get minimum index and append files
             matched.append(match_to.paths_full[mjd_diff.index(min(mjd_diff))])
 
-        # Return
-        return match_to.__class__(setup=self.setup, file_paths=matched)
+        # Return in exact 1-to-1 order of self.paths_full
+        return match_to.__class__._from_ordered_paths(
+            setup=self.setup, file_paths=matched
+        )
 
     # =========================================================================== #
     # Master finder

@@ -2,6 +2,7 @@ import gc
 import glob
 import logging
 import os
+import shlex
 import shutil
 import tempfile
 import time
@@ -77,8 +78,14 @@ def _build_sky_detector(d, files, master_mask, master_bpm, setup):
     # Compute sky level in each plane
     bkg, bkg_std = cube.background_planes()
 
+    # Mask planes without a valid sky measurement BEFORE normalization and
+    # extremum/sigma rejection so failed planes cannot displace valid data.
+    valid_sky = np.isfinite(bkg) & (bkg > 0) & np.isfinite(bkg_std) & (bkg_std > 0)
+    if not np.all(valid_sky):
+        cube.cube[~valid_sky] = np.nan
+
     # Normalize to same flux level
-    cube.normalize(norm=bkg)
+    cube.normalize(norm=np.where(valid_sky, bkg, 1.0))
 
     # Apply sky masks
     cube.apply_masks(
@@ -112,19 +119,28 @@ def _build_sky_detector(d, files, master_mask, master_bpm, setup):
     # Create header with sky measurements
     hdr = fits.Header()
     for cidx, bb in enumerate(bkg):
+        sky_val = float(np.round(bb, 2)) if np.isfinite(bb) else -1.0
+        noise_val = (
+            float(np.round(bkg_std[cidx], 2)) if np.isfinite(bkg_std[cidx]) else -1.0
+        )
+        mjd_val = (
+            float(np.round(files.mjd[cidx], 6))
+            if np.isfinite(files.mjd[cidx])
+            else -1.0
+        )
         hdr.set(
             f"HIERARCH PYPE SKY MEAN {cidx}",
-            value=np.round(bb, 2),
+            value=sky_val,
             comment="Measured sky (ADU)",
         )
         hdr.set(
             f"HIERARCH PYPE SKY NOISE {cidx}",
-            value=np.round(bkg_std[cidx], 2),
+            value=noise_val,
             comment="Measured sky noise (ADU)",
         )
         hdr.set(
             f"HIERARCH PYPE SKY MJD {cidx}",
-            value=np.round(files.mjd[cidx], 6),
+            value=mjd_val,
             comment="MJD of measured sky",
         )
 
@@ -552,27 +568,37 @@ class SkyImages(FitsImages):
         if return_cmds:
             return cmds
 
-        # Run Sextractor
-        run_commands_shell_parallel(
-            cmds=cmds,
-            silent=True,
-            n_jobs=self.setup.n_jobs_sex,
-            label="Source detection",
-        )
-
-        # Add some keywords to primary header
-        for cat, i in zip(paths_tables_sex, indices_to_process):
-            copy_keywords(
-                path_1=cat,
-                path_2=self.paths_full[i],
-                hdu_1=0,
-                hdu_2=0,
-                keywords=[self.setup.keywords.object, self.setup.keywords.filter_name],
+        # Run Sextractor, stamp headers, and publish atomically; clean up any
+        # leftover temporary catalogs on failure.
+        try:
+            run_commands_shell_parallel(
+                cmds=cmds,
+                silent=True,
+                n_jobs=self.setup.n_jobs_sex,
+                label="Source detection",
+                raise_on_error=True,
             )
 
-        # Move temporary files to final location
-        for temp_path, final_path in zip(paths_tables_sex, path_tables_clean):
-            shutil.move(temp_path, final_path)
+            # Add some keywords to primary header
+            for cat, i in zip(paths_tables_sex, indices_to_process):
+                copy_keywords(
+                    path_1=cat,
+                    path_2=self.paths_full[i],
+                    hdu_1=0,
+                    hdu_2=0,
+                    keywords=[
+                        self.setup.keywords.object,
+                        self.setup.keywords.filter_name,
+                    ],
+                )
+
+            # Move temporary files to final location
+            for temp_path, final_path in zip(paths_tables_sex, path_tables_clean):
+                move_file(temp_path, final_path)
+                remove_file(temp_path)
+        finally:
+            for temp_path in paths_tables_sex:
+                remove_file(temp_path)
 
         # Print time
         if not silent:
@@ -614,7 +640,9 @@ class SkyImages(FitsImages):
         """
         if not self.setup.sex_winpos_cap:
             return ""
-        if self.paths_full[idx_file] != self.setup.path_coadd:
+        if os.path.abspath(self.paths_full[idx_file]) != os.path.abspath(
+            self.setup.path_coadd
+        ):
             return ""
         path_map = self.setup.path_coadd.replace(".fits", ".winsig.map.fits")
         if not os.path.isfile(path_map):
@@ -713,57 +741,57 @@ class SkyImages(FitsImages):
             # Same WIN window cap as the full catalogue (WIN positions must match)
             cmd += self._winpos_sigmap_option(idx_file)
 
-            # Extract catalog path from command and run
+            # Extract catalog path from command and run (always clean up temp cat)
             catalog_path = cmd.split("-CATALOG_NAME ")[1].split(" ")[0]
-            run_command_shell(cmd=cmd, silent=True)
+            try:
+                run_command_shell(cmd=cmd, silent=True, raise_on_error=True)
 
-            # Read single catalog, split 2D CLASS_STAR vector into columns
-            tables_out = []
-            with fits.open(catalog_path) as hdul_cat:
-                for hdu_idx in range(2, len(hdul_cat), 2):
-                    cat_data = Table.read(catalog_path, hdu=hdu_idx)
-                    t = Table()
-                    t["XWIN_IMAGE"] = cat_data["XWIN_IMAGE"]
-                    t["YWIN_IMAGE"] = cat_data["YWIN_IMAGE"]
+                # Read single catalog, split 2D CLASS_STAR vector into columns
+                tables_out = []
+                with fits.open(catalog_path) as hdul_cat:
+                    for hdu_idx in range(2, len(hdul_cat), 2):
+                        cat_data = Table.read(catalog_path, hdu=hdu_idx)
+                        t = Table()
+                        t["XWIN_IMAGE"] = cat_data["XWIN_IMAGE"]
+                        t["YWIN_IMAGE"] = cat_data["YWIN_IMAGE"]
 
-                    # CLASS_STAR is now shape (nobj, nseeing)
-                    class_star = np.array(cat_data["CLASS_STAR"])
-                    if class_star.ndim == 1:
-                        class_star = class_star[:, np.newaxis]
+                        # CLASS_STAR is now shape (nobj, nseeing)
+                        class_star = np.array(cat_data["CLASS_STAR"])
+                        if class_star.ndim == 1:
+                            class_star = class_star[:, np.newaxis]
 
-                    if class_star.shape[1] != len(fwhm_range):
-                        raise PipelineError(
-                            logger=log,
-                            message=(
-                                f"CLASS_STAR has {class_star.shape[1]} columns, "
-                                f"expected {len(fwhm_range)}. The installed "
-                                f"SExtractor binary does not support multi-seeing "
-                                f"CLASS_STAR. Install the modified version from "
-                                f"github.com/smeingast/sextractor "
-                                f"(branch feature/multi-seeing-class-star)."
-                            ),
-                        )
+                        if class_star.shape[1] != len(fwhm_range):
+                            raise PipelineError(
+                                logger=log,
+                                message=(
+                                    f"CLASS_STAR has {class_star.shape[1]} columns, "
+                                    f"expected {len(fwhm_range)}. The installed "
+                                    f"SExtractor binary does not support multi-seeing "
+                                    f"CLASS_STAR. Install the modified version from "
+                                    f"github.com/smeingast/sextractor "
+                                    f"(branch feature/multi-seeing-class-star)."
+                                ),
+                            )
 
-                    for idx_fwhm, fwhm_val in enumerate(fwhm_range):
-                        t[f"CLASS_STAR_{fwhm_val:5.3f}"] = class_star[:, idx_fwhm]
+                        for idx_fwhm, fwhm_val in enumerate(fwhm_range):
+                            t[f"CLASS_STAR_{fwhm_val:5.3f}"] = class_star[:, idx_fwhm]
 
-                    tables_out.append(t)
+                        tables_out.append(t)
 
-            # Make FITS table
-            header_prime = fits.Header()
-            for fidx in range(len(fwhm_range)):
-                add_float_to_header(
-                    header=header_prime,
-                    key=f"HIERARCH PYPE CS FWHM {fidx + 1}",
-                    value=fwhm_range[fidx],
-                )
-            hdul = fits.HDUList(hdus=[fits.PrimaryHDU(header=header_prime)])
-            for t in tables_out:
-                hdul.append(fits.BinTableHDU(t))
-            hdul.writeto(outpath, overwrite=True)
-
-            # Remove sextractor catalog
-            remove_file(filepath=catalog_path)
+                # Make FITS table
+                header_prime = fits.Header()
+                for fidx in range(len(fwhm_range)):
+                    add_float_to_header(
+                        header=header_prime,
+                        key=f"HIERARCH PYPE CS FWHM {fidx + 1}",
+                        value=fwhm_range[fidx],
+                    )
+                hdul = fits.HDUList(hdus=[fits.PrimaryHDU(header=header_prime)])
+                for t in tables_out:
+                    hdul.append(fits.BinTableHDU(t))
+                hdul.writeto(outpath, overwrite=True)
+            finally:
+                remove_file(filepath=catalog_path)
 
         # Print time
         elapsed = time.time() - tstart
@@ -888,6 +916,8 @@ def _process_one_basic_file(
     # Divide by flat if set
     if setup.flat_type == "twilight":
         cube /= flat_cache[master_flat.paths_full[idx_file]]
+    elif setup.flat_type != "sky":
+        raise PipelineValueError(f"Unsupported flat_type: '{setup.flat_type}'")
 
     # Add file info to main header
     phdr = files.headers_primary[idx_file].copy()
@@ -961,7 +991,10 @@ def _process_one_basic_file(
         sat_lin = min(sat_vals) if sat_vals else 0.97 * sat_raw
         if setup.flat_type == "twilight":
             flat_plane = flat_cache[master_flat.paths_full[idx_file]].cube[idx_hdu]
-            sat_lin /= np.nanmedian(flat_plane)
+            flat_med = float(np.nanmedian(flat_plane))
+            if np.isfinite(flat_med) and flat_med > 0:
+                sat_lin /= flat_med
+                gain *= flat_med
 
         # Add stuff to header
         dhdr.set(setup.keywords.gain, value=np.round(gain, 3), comment="Gain (e-/ADU)")
@@ -1052,6 +1085,23 @@ class SkyImagesRaw(SkyImages):
                     flat_cache[flat_path] = master_flat.file2cube(
                         file_index=idx_file, dtype=np.float32
                     )
+
+        # Pre-warm lazy cached properties before worker threads start
+        _ = (
+            self.headers_primary,
+            self.headers_data,
+            self.iter_data_hdu,
+            self.dit,
+            self.ndit,
+            self.ndit_norm,
+            self.passband,
+            master_gain.gain,
+            master_gain.rdnoise,
+            master_linearity.coeff,
+            master_linearity.iter_data_hdu,
+            master_dark.basenames,
+            master_linearity.basenames,
+        )
 
         # Process files in parallel (threads backend: FITS I/O releases the GIL).
         # Progress bar driven from the main thread (a live bar can't be drawn off it).
@@ -1211,12 +1261,26 @@ class SkyImagesProcessed(SkyImages):
         # Construct final output names
         outpaths = [
             self.setup.folders["master_object"]
-            + f"MASTER-SOURCE-MASK.{self.mjd[i]:0.4f}.FIL_{self.passband[i]}.fits"
+            + f"MASTER-SOURCE-MASK.{self.mjd[i]:0.6f}.FIL_{self.passband[i]}.fits"
             for i in range(self.n_files)
         ]
+        if len(set(outpaths)) != len(outpaths):
+            raise PipelineValueError(
+                "Duplicate MASTER-SOURCE-MASK output paths detected "
+                "(colliding MJD/filter)",
+                logger=log,
+            )
 
         # Check if all files exist and return if they do
-        if all([check_file_exists(file_path=oo, silent=False) for oo in outpaths]):
+        if (
+            all(
+                [
+                    check_file_exists(file_path=oo, silent=self.setup.silent)
+                    for oo in outpaths
+                ]
+            )
+            and not self.setup.overwrite
+        ):
             print_elapsed(tstart, logger=log)
             return
 
@@ -1257,15 +1321,18 @@ class SkyImagesProcessed(SkyImages):
                 # remove those that are too far away from edges
                 naxis1 = self.headers_data[idx_file][d - 1]["NAXIS1"]
                 naxis2 = self.headers_data[idx_file][d - 1]["NAXIS2"]
+                sizes = np.asarray(additional_masks["size"], dtype=float)
                 keep = (
-                    (mxx > -200)
-                    & (myy > -200)
-                    & (mxx < naxis1 + 200)
-                    & (myy < naxis2 + 200)
+                    np.isfinite(mxx)
+                    & np.isfinite(myy)
+                    & np.isfinite(sizes)
+                    & (sizes > 0)
+                    & (mxx > -sizes)
+                    & (myy > -sizes)
+                    & (mxx < naxis1 + sizes)
+                    & (myy < naxis2 + sizes)
                 )
-                for sx, sy, ss in zip(
-                    mxx[keep], myy[keep], np.array(additional_masks["size"])[keep]
-                ):
+                for sx, sy, ss in zip(mxx[keep], myy[keep], sizes[keep]):
                     aa, bb = disk((sy, sx), ss, shape=(naxis2, naxis1))
                     mask_additional.cube[idx_file][aa, bb] = True
 
@@ -1297,6 +1364,11 @@ class SkyImagesProcessed(SkyImages):
                     )
                 elif self.setup.flat_type == "sky":
                     cube_raw_temp /= sky_median
+                else:
+                    raise PipelineValueError(
+                        f"Unsupported flat_type: '{self.setup.flat_type}'",
+                        logger=log,
+                    )
 
             # Add extreme outliers to additional masks
             # TODO: Fix this for twilight mode
@@ -1350,7 +1422,10 @@ class SkyImagesProcessed(SkyImages):
 
         # ---- Write final output files directly ----
         for idx_file, outpath in enumerate(outpaths):
-            if check_file_exists(file_path=outpath, silent=self.setup.silent):
+            if (
+                check_file_exists(file_path=outpath, silent=self.setup.silent)
+                and not self.setup.overwrite
+            ):
                 continue
 
             # Assemble one plane per detector for this file (transpose from
@@ -1379,6 +1454,20 @@ class SkyImagesProcessed(SkyImages):
                 dtype=np.uint8,
                 overwrite=True,
             )
+            # Retire superseded legacy 4-decimal mask for this exposure if present
+            legacy_outpath = (
+                self.setup.folders["master_object"]
+                + f"MASTER-SOURCE-MASK.{self.mjd[idx_file]:0.4f}.FIL_{self.passband[idx_file]}.fits"
+            )
+            if legacy_outpath != outpath and os.path.isfile(legacy_outpath):
+                try:
+                    legacy_mjd = fits.getval(
+                        legacy_outpath, self.setup.keywords.date_mjd, ext=0
+                    )
+                    if abs(float(legacy_mjd) - float(self.mjd[idx_file])) < 1e-9:
+                        os.remove(legacy_outpath)
+                except (OSError, KeyError, ValueError):
+                    pass
 
         # Print time
         elapsed = time.time() - tstart
@@ -1404,7 +1493,10 @@ class SkyImagesProcessed(SkyImages):
         log.info(f"Output path: {outpath}")
 
         # Check if the file is already there and skip if it is
-        if not check_file_exists(file_path=outpath, silent=self.setup.silent):
+        if (
+            not check_file_exists(file_path=outpath, silent=self.setup.silent)
+            or self.setup.overwrite
+        ):
             # Print processing info
             message_calibration(
                 n_current=1,
@@ -1479,7 +1571,10 @@ class SkyImagesProcessed(SkyImages):
         log.info(f"Output path: {outpath}")
 
         # Check if the file is already there and skip if it is
-        if not check_file_exists(file_path=outpath, silent=self.setup.silent):
+        if (
+            not check_file_exists(file_path=outpath, silent=self.setup.silent)
+            or self.setup.overwrite
+        ):
             # Print processing info
             message_calibration(
                 n_current=1,
@@ -1624,12 +1719,23 @@ class SkyImagesProcessed(SkyImages):
             )
 
             # Check if the file is already there and skip if it is
-            if check_file_exists(file_path=outpath, silent=self.setup.silent):
+            if (
+                check_file_exists(file_path=outpath, silent=self.setup.silent)
+                and not self.setup.overwrite
+            ):
                 continue
 
             # Fetch the Masterfiles
             master_bpm = files.get_master_bpm()
             master_mask = files.get_master_source_mask()
+
+            # Pre-warm lazy cached properties before worker threads start
+            _ = (
+                files.headers,
+                files.mjd,
+                master_bpm.headers,
+                master_mask.headers,
+            )
 
             # Instantiate output
             master_cube = ImageCube(setup=self.setup, cube=None)
@@ -1652,10 +1758,26 @@ class SkyImagesProcessed(SkyImages):
                 data_headers.append(hdr)
                 master_cube.extend(data=collapsed)
 
-            # Compute gain harmonization
-            flat_scale = np.array(bkg_all) / np.mean(bkg_all)
-            flat_scale_std = np.std(flat_scale, axis=1)
-            flat_scale = np.mean(flat_scale, axis=1)
+            # Compute gain harmonization per exposure so sky brightness drifts
+            # across exposures do not inflate flat_scale_std or bias flat_scale;
+            # exclude unconverged mmm estimates (bkg_std <= 0 or non-finite).
+            bkg_arr = np.asarray(bkg_all, dtype=float)
+            bkg_std_arr = np.asarray(bkg_std_all, dtype=float)
+            valid_sky = (
+                np.isfinite(bkg_arr)
+                & (bkg_arr > 0)
+                & np.isfinite(bkg_std_arr)
+                & (bkg_std_arr > 0)
+            )
+            bkg_clean = np.where(valid_sky, bkg_arr, np.nan)
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", category=RuntimeWarning)
+                scale_exp = np.nanmedian(bkg_clean, axis=0)
+                normed = bkg_clean / np.where(
+                    np.isfinite(scale_exp) & (scale_exp > 0), scale_exp, np.nan
+                )
+                flat_scale_std = np.nanstd(normed, axis=1)
+                flat_scale = np.nanmean(normed, axis=1)
 
             # Apply gain harmonization only for the sky flat path: the master sky is
             # used as a flat field (cube /= sky_norm), so flat_scale[d] must be baked
@@ -1665,10 +1787,23 @@ class SkyImagesProcessed(SkyImages):
             # (measured from the already gain-harmonized frame) to be multiplied by
             # flat_scale a second time, over-subtracting sky by a factor flat_scale[d].
             if self.setup.flat_type == "sky":
+                if not np.all(np.isfinite(flat_scale) & (flat_scale > 0)):
+                    raise PipelineValueError(
+                        f"Invalid sky flat scale factors: {flat_scale}", logger=log
+                    )
                 master_cube.scale_planes(flat_scale)
+            elif self.setup.flat_type != "twilight":
+                raise PipelineValueError(
+                    f"Unsupported flat_type: '{self.setup.flat_type}'", logger=log
+                )
 
             # Mean flat field error
-            flat_err = np.round(100.0 * np.mean(flat_scale_std), decimals=2)
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", category=RuntimeWarning)
+                flat_err_raw = float(
+                    np.round(100.0 * np.nanmean(flat_scale_std), decimals=2)
+                )
+            flat_err = flat_err_raw if np.isfinite(flat_err_raw) else -1.0
             log.info(f"Mean flat-field variation: {flat_err}%")
 
             # Create primary header
@@ -1771,8 +1906,13 @@ class SkyImagesProcessed(SkyImages):
                     temp.apply_masks(sources=source_mask)
                     sky_level, _ = temp.background_planes()
                     cube -= sky_norm * sky_level[:, np.newaxis, np.newaxis]
-                else:
+                elif self.setup.flat_type == "sky":
                     cube /= sky_norm
+                else:
+                    raise PipelineValueError(
+                        f"Unsupported flat_type: '{self.setup.flat_type}'",
+                        logger=log,
+                    )
 
             # Destriping
             if self.setup.destripe:
@@ -1851,8 +1991,23 @@ class SkyImagesProcessed(SkyImages):
                 sat = float(hdr[self.setup.keywords.saturate])
                 if self.setup.flat_type == "twilight":
                     sat -= float(sky_level[idx_hdu])
+                elif self.setup.flat_type == "sky":
+                    sky_med = float(np.nanmedian(sky_norm.cube[idx_hdu]))
+                    if np.isfinite(sky_med) and sky_med > 0:
+                        sat /= sky_med
+                        if self.setup.keywords.gain in hdr:
+                            hdr.set(
+                                self.setup.keywords.gain,
+                                value=np.round(
+                                    float(hdr[self.setup.keywords.gain]) * sky_med, 3
+                                ),
+                                comment="Gain (e-/ADU)",
+                            )
                 else:
-                    sat /= float(np.nanmedian(sky_norm.cube[idx_hdu]))
+                    raise PipelineValueError(
+                        f"Unsupported flat_type: '{self.setup.flat_type}'",
+                        logger=log,
+                    )
                 if self.setup.subtract_background:
                     sat -= float(sky[idx_hdu])
                 hdr.set(
@@ -1959,8 +2114,17 @@ class SkyImagesProcessedScience(SkyImagesProcessed):
                 ]
             )
 
-            # Normalize to same flux level
-            sky_scale = sky / np.mean(sky)
+            # Normalize to same flux level using valid measurements only
+            valid_static = (
+                np.isfinite(sky) & (sky > 0) & np.isfinite(sky_std) & (sky_std > 0)
+            )
+            if not np.any(valid_static):
+                raise PipelineValueError(
+                    f"No valid static sky measurements for detector {idx_hdu}",
+                    logger=log,
+                )
+            sky_mean = float(np.mean(sky[valid_static]))
+            sky_scale = np.where(valid_static, sky / sky_mean, np.nan)
             cube.normalize(norm=sky_scale)
 
             # Collapse cube
@@ -1973,22 +2137,30 @@ class SkyImagesProcessedScience(SkyImagesProcessed):
             for cidx in range(len(sky)):
                 hdr.set(
                     f"HIERARCH PYPE SKY MEAN {cidx}",
-                    value=np.round(sky[cidx], 2),
+                    value=float(np.round(sky[cidx], 2))
+                    if np.isfinite(sky[cidx])
+                    else -1.0,
                     comment="Measured sky (ADU)",
                 )
                 hdr.set(
                     f"HIERARCH PYPE SKY NOISE {cidx}",
-                    value=np.round(sky_std[cidx], 2),
+                    value=float(np.round(sky_std[cidx], 2))
+                    if np.isfinite(sky_std[cidx])
+                    else -1.0,
                     comment="Measured sky noise (ADU)",
                 )
                 hdr.set(
                     f"HIERARCH PYPE SKY MJD {cidx}",
-                    value=np.round(self.mjd[cidx], 6),
+                    value=float(np.round(self.mjd[cidx], 6))
+                    if np.isfinite(self.mjd[cidx])
+                    else -1.0,
                     comment="MJD of measured sky",
                 )
                 hdr.set(
                     f"HIERARCH PYPE SKY SCL {cidx}",
-                    value=np.round(sky_scale[cidx], 6),
+                    value=float(np.round(sky_scale[cidx], 6))
+                    if np.isfinite(sky_scale[cidx])
+                    else -1.0,
                     comment="Sky scale",
                 )
 
@@ -2037,31 +2209,41 @@ class SkyImagesProcessedScience(SkyImagesProcessed):
         outpaths = [
             (
                 f"{self.setup.folders['master_object']}"
-                f"MASTER-WEIGHT-IMAGE.MJD_{mjd:0.5f}.fits"
+                f"MASTER-WEIGHT-IMAGE.MJD_{mjd:0.6f}.fits"
             )
             for mjd in self.mjd
         ]
+        if len(set(outpaths)) != len(outpaths):
+            raise PipelineValueError(
+                "Duplicate MASTER-WEIGHT-IMAGE output paths detected (colliding MJD)",
+                logger=log,
+            )
 
         # MaxiMasking
         if self.setup.build_individual_weights_maximask:
             # Build commands for MaxiMask
-            bin_mm = which("maximask")
+            bin_mm = shutil.which("maximask")
             if bin_mm is None:
-                raise ValueError("MaxiMask executable not found")
-            cmds = [
-                f"{bin_mm} {n} --batch_size 4 --single_mask True"
+                raise PipelineValueError("MaxiMask executable not found")
+            cmds_all = [
+                f"{shlex.quote(bin_mm)} {shlex.quote(n)} --batch_size 4 --single_mask True"
                 for n in self.paths_full
             ]
 
             # Construct output names for masks
             paths_masks = [x.replace(".fits", ".masks.fits") for x in self.paths_full]
 
-            # Clean commands
-            cmds = [
-                c
-                for c, n, o in zip(cmds, paths_masks, outpaths)
-                if not (os.path.exists(n) | os.path.exists(o))
-            ]
+            # Build command list honoring overwrite consistently with the write loop
+            cmds = []
+            for c, n, o in zip(cmds_all, paths_masks, outpaths):
+                if self.setup.overwrite:
+                    try:
+                        os.remove(n)
+                    except FileNotFoundError:
+                        pass
+                    cmds.append(c)
+                elif not (os.path.exists(n) or os.path.exists(o)):
+                    cmds.append(c)
 
             if len(paths_masks) != len(self):
                 raise ValueError("Something went wrong with MaxiMask")
@@ -2070,13 +2252,14 @@ class SkyImagesProcessedScience(SkyImagesProcessed):
             if len(cmds) > 0:
                 print_message(f"Running MaxiMask on {len(cmds)} files with 2 threads")
             run_commands_shell_parallel(
-                cmds=cmds, n_jobs=2, silent=True, label="MaxiMask"
+                cmds=cmds,
+                n_jobs=2,
+                silent=True,
+                label="MaxiMask",
+                raise_on_error=True,
             )
-
-            # Put masks into FitsImages object
-            masks = FitsImages(setup=self.setup, file_paths=paths_masks)
         else:
-            masks = None
+            paths_masks = None
 
         # Fetch master
         master_weights = self.get_master_weight_global()
@@ -2113,9 +2296,17 @@ class SkyImagesProcessedScience(SkyImagesProcessed):
             # data as bad: with non-zero weight it becomes 0 ADU at full weight.
             master_weight.cube[~np.isfinite(cube.cube)] = 0
 
+            # Load MaxiMask only for exposures actually being built
+            bpm_mm = (
+                FitsImages(
+                    setup=self.setup, file_paths=[paths_masks[idx_file]]
+                ).file2cube(file_index=0)
+                if paths_masks is not None
+                else None
+            )
+
             # Apply MaxiMask to image if set for better background determination
-            if isinstance(masks, FitsImages):
-                bpm_mm = masks.file2cube(file_index=idx_file)
+            if bpm_mm is not None:
                 cube.cube[(bpm_mm > 1) & (bpm_mm < 128)] = np.nan
 
             # Get background statistics
@@ -2124,10 +2315,9 @@ class SkyImagesProcessedScience(SkyImagesProcessed):
                 mesh_size=self.setup.weight_background_mesh_size, mesh_filtersize=3
             )[1]
 
-            # Read and apply MaxiMask to weight
-            if isinstance(masks, FitsImages):
-                mask = masks.file2cube(file_index=idx_file)
-                master_weight.cube[(mask > 0) & (mask < 256)] = 0
+            # Apply MaxiMask to weight
+            if bpm_mm is not None:
+                master_weight.cube[(bpm_mm > 0) & (bpm_mm < 256)] = 0
 
             # Mask bad pixels
             try:
@@ -2153,6 +2343,20 @@ class SkyImagesProcessedScience(SkyImagesProcessed):
 
             # Write to disk
             master_weight.write_mef(path=outpaths[idx_file], prime_header=prime_header)
+            # Retire superseded legacy 5-decimal weight for this exposure if present
+            legacy_weight = (
+                f"{self.setup.folders['master_object']}"
+                f"MASTER-WEIGHT-IMAGE.MJD_{self.mjd[idx_file]:0.5f}.fits"
+            )
+            if legacy_weight != outpaths[idx_file] and os.path.isfile(legacy_weight):
+                try:
+                    legacy_mjd = fits.getval(
+                        legacy_weight, self.setup.keywords.date_mjd, ext=0
+                    )
+                    if abs(float(legacy_mjd) - float(self.mjd[idx_file])) < 1e-9:
+                        os.remove(legacy_weight)
+                except (OSError, KeyError, ValueError):
+                    pass
 
         # Print time
         elapsed = time.time() - tstart
@@ -2276,117 +2480,142 @@ class SkyImagesProcessedScience(SkyImagesProcessed):
         # Make system temp directory for resampling
         path_resampled_dir = make_system_tempdir(base_dir=self.setup.local_cache_dir)
 
-        # Read YML and override defaults; with COMBINE N SWarp writes neither output,
-        # but it reads the grid from <imageout>.ahead
-        ss = yml2config(
-            path_yml=sws.preset_resampling,
-            imageout_name=self.setup.path_coadd,
-            weightout_name=f"{path_resampled_dir}coadd.weight.fits",
-            nthreads=self.setup.n_jobs_swarp,
-            resample_suffix=sws.resample_suffix,
-            resampling_type=self.setup.resampling_kernel.upper(),
-            gain_keyword=self.setup.keywords.gain,
-            satlev_keyword=self.setup.keywords.saturate,
-            fscale_keyword="FSCLSTCK",
-            skip=["weight_image", "weight_thresh", "resample_dir"],
-        )
-
-        # Construct commands for resampling
-        cmds = [
-            (
-                f"{sws.bin} -c {sws.default_config} {path_image} "
-                f"-WEIGHT_IMAGE {weight} "
-                f"-RESAMPLE_DIR {path_resampled_dir} {ss}"
+        try:
+            # Read YML and override defaults; with COMBINE N SWarp writes neither output,
+            # but it reads the grid from <imageout>.ahead
+            ss = yml2config(
+                path_yml=sws.preset_resampling,
+                imageout_name=self.setup.path_coadd,
+                weightout_name=f"{path_resampled_dir}coadd.weight.fits",
+                nthreads=self.setup.n_jobs_swarp,
+                resample_suffix=sws.resample_suffix,
+                resampling_type=self.setup.resampling_kernel.upper(),
+                gain_keyword=self.setup.keywords.gain,
+                satlev_keyword=self.setup.keywords.saturate,
+                fscale_keyword="FSCLSTCK",
+                skip=["weight_image", "weight_thresh", "resample_dir"],
             )
-            for path_image, weight in zip(
-                self.paths_full, self.get_master_weight_image().paths_full
-            )
-        ]
 
-        # Run for each individual image and make MEF
-        for idx_file in range(self.n_files):
-            # Construct output path
-            outpath = (
-                f"{self.setup.folders['resampled']}"
-                f"{self.names[idx_file]}"
-                f"{sws.resample_suffix}"
-            )
-            outpath_weight = outpath.replace(".fits", ".weight.fits")
+            # Construct commands for resampling
+            cmds = [
+                (
+                    f"{sws.bin} -c {sws.default_config} {path_image} "
+                    f"-WEIGHT_IMAGE {weight} "
+                    f"-RESAMPLE_DIR {path_resampled_dir} {ss}"
+                )
+                for path_image, weight in zip(
+                    self.paths_full, self.get_master_weight_image().paths_full
+                )
+            ]
 
-            # Check if file already exists
-            if (
-                check_file_exists(file_path=outpath, silent=self.setup.silent)
-                and not self.setup.overwrite
-            ):
-                # Keep it only if complete and made with this Gaia reference (not,
-                # e.g., a pawprint of a v3.1 run resampled without the cards)
-                if not os.path.isfile(outpath_weight):
-                    raise PipelineFileNotFoundError(
-                        f"Resampled weight '{outpath_weight}' not found. Delete "
-                        f"'{outpath}' to rebuild both."
+            # Run for each individual image and make MEF
+            for idx_file in range(self.n_files):
+                # Construct output path
+                outpath = (
+                    f"{self.setup.folders['resampled']}"
+                    f"{self.names[idx_file]}"
+                    f"{sws.resample_suffix}"
+                )
+                outpath_weight = outpath.replace(".fits", ".weight.fits")
+
+                # Check if file already exists
+                if (
+                    check_file_exists(file_path=outpath, silent=self.setup.silent)
+                    and not self.setup.overwrite
+                ):
+                    # Keep it only if complete and made with this Gaia reference (not,
+                    # e.g., a pawprint of a v3.1 run resampled without the cards)
+                    if not os.path.isfile(outpath_weight):
+                        raise PipelineFileNotFoundError(
+                            f"Resampled weight '{outpath_weight}' not found. Delete "
+                            f"'{outpath}' to rebuild both."
+                        )
+                    gaiatools.check_resampled_gaia(
+                        outpath,
+                        self.setup.gaia_ruwe_max,
+                        n_headers=self.n_data_hdu[idx_file],
                     )
-                gaiatools.check_resampled_gaia(
-                    outpath,
-                    self.setup.gaia_ruwe_max,
-                    n_headers=self.n_data_hdu[idx_file],
-                )
-                continue
+                    continue
 
-            # Print processing info
-            message_calibration(
-                n_current=idx_file + 1,
-                n_total=len(self),
-                name=outpath,
-                d_current=None,
-                d_total=None,
-                silent=self.setup.silent,
-            )
-
-            # Run Swarp
-            run_command_shell(cmd=cmds[idx_file], silent=True, raise_on_error=True)
-
-            # Find images generated by swarp.
-            paths_images = glob.glob(
-                f"{path_resampled_dir}{self.names[idx_file]}*{sws.resample_suffix}"
-            )
-            paths_weights = [p.replace(".fits", ".weight.fits") for p in paths_images]
-
-            # Check if files are there
-            if len(paths_images) == 0:
-                raise ValueError(
-                    f"No resampled images found for file {self.names[idx_file]}"
-                )
-            if len(paths_images) != self.n_data_hdu[idx_file]:
-                raise PipelineValueError(
-                    f"SWarp wrote {len(paths_images)} detectors for "
-                    f"{self.names[idx_file]}, expected {self.n_data_hdu[idx_file]}"
+                # Print processing info
+                message_calibration(
+                    n_current=idx_file + 1,
+                    n_total=len(self),
+                    name=outpath,
+                    d_current=None,
+                    d_total=None,
+                    silent=self.setup.silent,
                 )
 
-            # Construct MEF from resampled detectors
-            make_mef_image(
-                paths_input=sorted(paths_images),
-                overwrite=self.setup.overwrite,
-                path_output=outpath,
-                primeheader=self.headers_primary[idx_file],
-                cache_dir=self.setup.local_cache_dir,
-            )
-            make_mef_image(
-                paths_input=sorted(paths_weights),
-                overwrite=self.setup.overwrite,
-                path_output=outpath_weight,
-                primeheader=self.headers_primary[idx_file],
-                cache_dir=self.setup.local_cache_dir,
-            )
+                # Run Swarp
+                run_command_shell(cmd=cmds[idx_file], silent=True, raise_on_error=True)
 
-            # Remove intermediate files
-            [os.remove(x) for x in paths_images]
-            [os.remove(x) for x in paths_weights]
+                # Find images generated by swarp.
+                paths_images = glob.glob(
+                    f"{path_resampled_dir}{self.names[idx_file]}*{sws.resample_suffix}"
+                )
+                paths_weights = [
+                    p.replace(".fits", ".weight.fits") for p in paths_images
+                ]
 
-            # Copy header entries from original file
-            merge_headers(path_1=outpath, path_2=self.paths_full[idx_file])
+                # Check if files are there
+                if len(paths_images) == 0:
+                    raise ValueError(
+                        f"No resampled images found for file {self.names[idx_file]}"
+                    )
+                if len(paths_images) != self.n_data_hdu[idx_file]:
+                    raise PipelineValueError(
+                        f"SWarp wrote {len(paths_images)} detectors for "
+                        f"{self.names[idx_file]}, expected {self.n_data_hdu[idx_file]}"
+                    )
 
-        # Remove temporary resampling directory
-        shutil.rmtree(path_resampled_dir, ignore_errors=True)
+                # Construct MEF from resampled detectors in temp dir, merge headers
+                # before publishing, then publish weight first and science last so an
+                # interrupted run never leaves a science pawprint without its weight
+                # or merged headers.
+                tmp_outpath = os.path.join(
+                    path_resampled_dir, f"{self.names[idx_file]}.tmp.fits"
+                )
+                tmp_outpath_weight = os.path.join(
+                    path_resampled_dir, f"{self.names[idx_file]}.tmp.weight.fits"
+                )
+                make_mef_image(
+                    paths_input=sorted(paths_images),
+                    overwrite=True,
+                    path_output=tmp_outpath,
+                    primeheader=self.headers_primary[idx_file],
+                    cache_dir=self.setup.local_cache_dir,
+                )
+                make_mef_image(
+                    paths_input=sorted(paths_weights),
+                    overwrite=True,
+                    path_output=tmp_outpath_weight,
+                    primeheader=self.headers_primary[idx_file],
+                    cache_dir=self.setup.local_cache_dir,
+                )
+
+                # Remove intermediate files
+                for x in paths_images:
+                    os.remove(x)
+                for x in paths_weights:
+                    os.remove(x)
+
+                # Copy header entries from original file onto staged MEF
+                merge_headers(path_1=tmp_outpath, path_2=self.paths_full[idx_file])
+
+                # Publish atomically: mandatory removal of stale science before
+                # publishing replacement weight so mixed pairs cannot survive.
+                try:
+                    os.remove(outpath)
+                except FileNotFoundError:
+                    pass
+                move_file(tmp_outpath_weight, outpath_weight)
+                remove_file(tmp_outpath_weight)
+                move_file(tmp_outpath, outpath)
+                remove_file(tmp_outpath)
+        finally:
+            # Remove temporary resampling directory
+            shutil.rmtree(path_resampled_dir, ignore_errors=True)
 
         # Print time
         elapsed = time.time() - tstart
@@ -2521,14 +2750,19 @@ class SkyImagesResampled(SkyImagesProcessed):
         )
         log = logging.getLogger(__name__)
         tstart = time.time()
-        # Rebuild a map that is missing or older than its image (resampled again after a
-        # reset); finished maps are kept on a resume
+        # Rebuild a map that is missing or older than its image or weight
+        # (resampled again after a reset); finished maps are kept on a resume
         todo = [
             i
             for i, p in enumerate(self.paths_saturation_maps)
             if self.setup.overwrite
             or not os.path.isfile(p)
             or os.path.getmtime(p) < os.path.getmtime(self.paths_full[i])
+            or (
+                os.path.isfile(self.paths_full[i].replace(".fits", ".weight.fits"))
+                and os.path.getmtime(p)
+                < os.path.getmtime(self.paths_full[i].replace(".fits", ".weight.fits"))
+            )
         ]
         counts = Parallel(n_jobs=self.setup.n_jobs, prefer="threads")(
             delayed(build_pawprint_saturation_map)(
@@ -4058,43 +4292,66 @@ class MasterSky(MasterImages):
             )
             axes = axes.ravel()
 
-            # Helpers
-            mjd_floor = np.floor(np.min(mjd))
+            # Helpers (filter out invalid -1.0 sentinel / non-positive / non-finite triplets)
+            valid_per_det = []
+            for s, n, m in zip(sky, noise, mjd):
+                s_arr = np.asarray(s, dtype=float)
+                n_arr = np.asarray(n, dtype=float)
+                m_arr = np.asarray(m, dtype=float)
+                ok = (
+                    np.isfinite(s_arr)
+                    & (s_arr > 0)
+                    & np.isfinite(n_arr)
+                    & (n_arr > 0)
+                    & np.isfinite(m_arr)
+                    & (m_arr > 0)
+                )
+                valid_per_det.append((s_arr[ok], n_arr[ok], m_arr[ok]))
+
+            if not any(len(m) > 0 for _, _, m in valid_per_det):
+                plt.close("all")
+                continue
+
+            all_mjd = np.concatenate([m for _, _, m in valid_per_det if len(m) > 0])
+            all_sky = np.concatenate([s for s, _, _ in valid_per_det if len(s) > 0])
+            all_noise = np.concatenate([n for _, n, _ in valid_per_det if len(n) > 0])
+
+            mjd_floor = np.floor(np.min(all_mjd))
             xmin, xmax = (
-                0.999 * np.min(24 * (mjd - mjd_floor)),
-                1.001 * np.max(24 * (mjd - mjd_floor)),
+                0.999 * np.min(24 * (all_mjd - mjd_floor)),
+                1.001 * np.max(24 * (all_mjd - mjd_floor)),
             )
-            maxnoise = np.max([i for s in noise for i in s])
-            allsky = np.array([i for s in sky for i in s])
+            maxnoise = float(np.max(all_noise))
             ymin, ymax = (
-                0.98 * np.min(allsky) - maxnoise,
-                1.02 * np.max(allsky) + maxnoise,
+                0.98 * np.min(all_sky) - maxnoise,
+                1.02 * np.max(all_sky) + maxnoise,
             )
 
             # Plot
-            for idx in range(len(sky)):
+            for idx, (s_det, n_det, m_det) in enumerate(valid_per_det):
                 # Grab axes
                 ax = axes[idx]
 
                 # Plot sky levels
-                ax.scatter(
-                    24 * (mjd[idx] - mjd_floor),
-                    sky[idx],
-                    c="#DC143C",
-                    lw=0,
-                    s=40,
-                    alpha=1,
-                    zorder=1,
-                    rasterized=True,
-                )
-                ax.errorbar(
-                    24 * (mjd[idx] - mjd_floor),
-                    sky[idx],
-                    yerr=noise[idx],
-                    ecolor="#101010",
-                    fmt="none",
-                    zorder=0,
-                )
+                if len(s_det) > 0:
+                    ax.scatter(
+                        24 * (m_det - mjd_floor),
+                        s_det,
+                        c="#DC143C",
+                        lw=0,
+                        s=40,
+                        alpha=1,
+                        zorder=1,
+                        rasterized=True,
+                    )
+                    ax.errorbar(
+                        24 * (m_det - mjd_floor),
+                        s_det,
+                        yerr=n_det,
+                        ecolor="#101010",
+                        fmt="none",
+                        zorder=0,
+                    )
 
                 # Annotate detector ID
                 ax.annotate(
@@ -4153,24 +4410,42 @@ class MasterSky(MasterImages):
         # Plot paths
         paths = self.paths_qc_plots(paths=paths, mode="sky_stability")
 
-        for sky, mjd, path in zip(self.sky, self.sky_mjd, paths):
-            # Subtract median from eavh sky level
-            sky = [s - np.median(s) for s in sky]
+        for sky, noise, mjd, path in zip(self.sky, self.noise, self.sky_mjd, paths):
+            # Filter out invalid -1.0 sentinel / non-finite triplets
+            det_series = []
+            for s, n, m in zip(sky, noise, mjd):
+                s_arr = np.asarray(s, dtype=float)
+                n_arr = np.asarray(n, dtype=float)
+                m_arr = np.asarray(m, dtype=float)
+                ok = (
+                    np.isfinite(s_arr)
+                    & (s_arr > 0)
+                    & np.isfinite(n_arr)
+                    & (n_arr > 0)
+                    & np.isfinite(m_arr)
+                    & (m_arr > 0)
+                )
+                if np.any(ok):
+                    s_ok = s_arr[ok]
+                    det_series.append((s_ok - np.median(s_ok), m_arr[ok]))
+            if not det_series:
+                continue
 
-            # Get some helper variables
-            mjd_floor = np.floor(np.min(mjd))
+            all_mjd = np.concatenate([m for _, m in det_series])
+            all_sky = np.concatenate([s for s, _ in det_series])
+            mjd_floor = np.floor(np.min(all_mjd))
             xmin, xmax = (
-                0.999 * np.min(24 * (mjd - mjd_floor)),
-                1.001 * np.max(24 * (mjd - mjd_floor)),
+                0.999 * np.min(24 * (all_mjd - mjd_floor)),
+                1.001 * np.max(24 * (all_mjd - mjd_floor)),
             )
-            ymin, ymax = np.min(sky), np.max(sky)
+            ymin, ymax = float(np.min(all_sky)), float(np.max(all_sky))
 
             # Create figure
             fig, ax = plt.subplots(
                 nrows=1, ncols=1, **{"figsize": [axis_size, axis_size * 0.6]}
             )
 
-            for ss, mm in zip(sky, mjd):
+            for ss, mm in det_series:
                 ax.plot(24 * (mm - mjd_floor), ss, alpha=0.75)
 
             # Labels

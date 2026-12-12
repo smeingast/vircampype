@@ -4,7 +4,9 @@ import importlib
 import logging
 import os
 import re
+import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -96,8 +98,7 @@ def make_folder(path: str) -> None:
     -------
     None
     """
-    if not os.path.exists(path):
-        os.makedirs(path)
+    os.makedirs(path, exist_ok=True)
 
 
 def which(program: str) -> str:
@@ -164,7 +165,7 @@ def read_yml(path_yml: str) -> dict:
     # Read YAML
     with open(path_yml, "r") as stream:
         try:
-            return yaml.full_load(stream)
+            return yaml.safe_load(stream)
         except yaml.YAMLError as exc:
             log.error(f"Could not parse YAML file {path_yml}: {exc}")
             raise ValueError(f"Could not read YAML file at {path_yml}.") from exc
@@ -249,9 +250,15 @@ def cmd_prepend_libraries(cmd: str) -> str:
     # If in a Mac, we need to append the dynamic libraries manually
     if sys.platform == "darwin":
         if "LD_LIBRARY_PATH" in sys_env:
-            cmd = f"export LD_LIBRARY_PATH={sys_env['LD_LIBRARY_PATH']} && {cmd}"
+            cmd = (
+                f"export LD_LIBRARY_PATH={shlex.quote(sys_env['LD_LIBRARY_PATH'])} "
+                f"&& {cmd}"
+            )
         if "DYLD_LIBRARY_PATH" in sys_env:
-            cmd = f"export DYLD_LIBRARY_PATH={sys_env['DYLD_LIBRARY_PATH']} && {cmd}"
+            cmd = (
+                f"export DYLD_LIBRARY_PATH={shlex.quote(sys_env['DYLD_LIBRARY_PATH'])} "
+                f"&& {cmd}"
+            )
         # This is a silly workaround because DYLD_LIBRARY_PATH is for some reason
         # not in sys_env even though it should be defined.
         else:
@@ -270,6 +277,7 @@ def run_commands_shell_parallel(
     shell: str = "bash",
     silent: bool = True,
     label: str | None = None,
+    raise_on_error: bool = False,
 ):
     """
     Runs a list of shell commands in parallel using a thread pool.
@@ -297,13 +305,15 @@ def run_commands_shell_parallel(
 
     # Append dynamic libraries
     cmds = [cmd_prepend_libraries(cmd) for cmd in cmds]
-    shell_path = which(shell)
+    shell_path = shutil.which(shell)
+    if shell_path is None:
+        raise FileNotFoundError(f"Shell executable not found: '{shell}'")
 
     def _run_one(cmd: str) -> None:
         # The command line itself is always recorded, also for non-silent
         # batches whose output is not captured.
         log.debug(f"ran: {cmd}")
-        stderr = ""
+        stdout, stderr = "", ""
         if silent:
             # Capture to the DEBUG file log; subprocess.run drains the pipes,
             # so PIPE can't deadlock.
@@ -330,6 +340,10 @@ def run_commands_shell_parallel(
                 f"command exited with code {result.returncode}: {cmd}"
                 + (f"\n{_truncate_output(stderr)}" if stderr else "")
             )
+            if raise_on_error:
+                raise subprocess.CalledProcessError(
+                    result.returncode, cmd, output=stdout, stderr=stderr
+                )
 
     # Drive a determinate progress bar from this (main) thread as each command
     # finishes. Only when output is captured (silent): a non-silent batch
@@ -342,9 +356,14 @@ def run_commands_shell_parallel(
         track(bar_label, len(cmds)) as advance,
     ):
         futures = [pool.submit(_run_one, cmd) for cmd in cmds]
-        for f in as_completed(futures):
-            f.result()
-            advance()
+        try:
+            for f in as_completed(futures):
+                f.result()
+                advance()
+        except Exception:
+            for pending in futures:
+                pending.cancel()
+            raise
 
 
 def run_command_shell(
@@ -404,21 +423,47 @@ def run_command_shell(
         # The bar is clamped below 100% while the command runs: the size is a
         # best-effort proxy (pre-allocation or an estimated total must never
         # show a full bar before the command exits).
+        shell_path = shutil.which(shell)
+        if shell_path is None:
+            raise FileNotFoundError(f"Shell executable not found: '{shell}'")
         with (
             tempfile.TemporaryFile() as fout,
             tempfile.TemporaryFile() as ferr,
             monitor(label, progress_total_bytes) as set_completed,
         ):
             process = subprocess.Popen(
-                cmd, shell=True, executable=which(shell), stdout=fout, stderr=ferr
+                cmd,
+                shell=True,
+                executable=shell_path,
+                stdout=fout,
+                stderr=ferr,
+                start_new_session=True,
             )
             ceiling = int(progress_total_bytes * 0.99)
-            while process.poll() is None:
-                size = sum(
-                    os.path.getsize(p) for p in progress_paths if os.path.isfile(p)
-                )
-                set_completed(min(size, ceiling))
-                time.sleep(_PROGRESS_POLL_INTERVAL)
+            try:
+                while process.poll() is None:
+                    size = 0
+                    for p in progress_paths:
+                        try:
+                            size += os.stat(p).st_size
+                        except OSError:
+                            pass
+                    set_completed(min(size, ceiling))
+                    time.sleep(_PROGRESS_POLL_INTERVAL)
+            except BaseException:
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except OSError:
+                    process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except OSError:
+                        process.kill()
+                    process.wait()
+                raise
             if process.returncode == 0:
                 set_completed(progress_total_bytes)
             fout.seek(0)
@@ -429,11 +474,14 @@ def run_command_shell(
         # Animate a spinner while the (single, long) command runs. Its output
         # is captured here and only printed after completion, so the spinner
         # never collides with live tool output.
+        shell_path = shutil.which(shell)
+        if shell_path is None:
+            raise FileNotFoundError(f"Shell executable not found: '{shell}'")
         with spinner(label):
             result = subprocess.run(
                 cmd,
                 shell=True,
-                executable=which(shell),
+                executable=shell_path,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
@@ -638,15 +686,15 @@ def remove_directory(path_folder: str) -> None:
     None
     """
 
-    def _on_error(func, path, exc_info):
-        """Skip macOS metadata files locked by the OS on network shares."""
-        if isinstance(exc_info[1], OSError) and exc_info[1].errno in (16, 66):
+    def _on_exc(func, path, exc):
+        """Skip OS-locked metadata files (e.g. .AppleDouble / .nfs*) on network shares."""
+        if isinstance(exc, OSError) and exc.errno in (errno.EBUSY, errno.ENOTEMPTY):
             pass
         else:
-            raise exc_info[1]
+            raise exc
 
     try:
-        shutil.rmtree(path_folder, onerror=_on_error)
+        shutil.rmtree(path_folder, onexc=_on_exc)
     except FileNotFoundError:
         pass
 

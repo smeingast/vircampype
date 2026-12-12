@@ -301,10 +301,13 @@ def finalize_files(products: list[tuple[str, str, tuple[str, ...]]]) -> None:
     Raises PipelineError with all findings when a check fails, and PipelineValueError
     when an HDU lacks the blank cards for its new cards.
     """
-    # Pass 1: products as the recipes wrote them
+    # Pass 1: products as the recipes wrote them (also verify any pre-existing
+    # checksums before set_cards strips and recomputes them so corrupt already-
+    # sealed products are never silently re-sealed).
     problems = []
     for path, prodcatg, _ in products:
         problems += sdpcheck.check_product(path, prodcatg, final=False)
+        problems += sdpcheck.verify_checksums(path)
     if problems:
         raise PipelineError("Products fail the Phase 3 check:\n" + "\n".join(problems))
 

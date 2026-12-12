@@ -18,11 +18,13 @@ import argparse
 import datetime
 import fnmatch
 import glob
+import hashlib
 import logging
 import os
 import sys
 import tempfile
 from collections.abc import Sequence
+from pathlib import Path
 
 
 def get_worker_path() -> str:
@@ -127,6 +129,52 @@ def _run_sort(paths: Sequence[str]) -> None:
     )
 
 
+def _validate_reset_all_target(cfg) -> Path:
+    """Resolve and validate the target directory for ``--reset all`` before rmtree."""
+    from vircampype.pipeline.errors import PipelineValueError
+
+    pype_root = Path(cfg.path_pype).resolve()
+    obj_path = Path(cfg.folders["object"])
+    if obj_path.is_symlink():
+        raise PipelineValueError(
+            f"Refusing to delete symlink '{obj_path}' during '--reset all'"
+        )
+    expected = (pype_root / cfg.name).resolve()
+    target = obj_path.resolve()
+    if target == pype_root or pype_root not in target.parents or target != expected:
+        raise PipelineValueError(
+            f"Refusing to delete '{target}': not a strict descendant of '{pype_root}'"
+        )
+    for label, protected in (
+        ("path_data", cfg.path_data),
+        ("path_master_common", cfg.path_master_common),
+    ):
+        prot = Path(protected).resolve()
+        if prot == target or target in prot.parents:
+            raise PipelineValueError(
+                f"Refusing to delete '{target}': contains {label} ('{prot}')"
+            )
+    return target
+
+
+def _validate_reset_temp_dir(cfg) -> Path:
+    """Validate that the object and temp directories are not symlinks escaping pype."""
+    from vircampype.pipeline.errors import PipelineValueError
+
+    obj_target = _validate_reset_all_target(cfg)
+    temp_path = Path(cfg.folders["temp"])
+    if temp_path.is_symlink():
+        raise PipelineValueError(
+            f"Refusing to reset symlinked temp directory '{temp_path}'"
+        )
+    resolved_temp = temp_path.resolve()
+    if resolved_temp != obj_target and obj_target not in resolved_temp.parents:
+        raise PipelineValueError(
+            f"Refusing to reset temp directory '{resolved_temp}': outside '{obj_target}'"
+        )
+    return resolved_temp
+
+
 def _run_pipeline(
     setup: str | None,
     reset: str | None,
@@ -134,48 +182,87 @@ def _run_pipeline(
     **setup_overrides,
 ) -> None:
     from vircampype.pipeline.main import Pipeline
+    from vircampype.pipeline.setup import Setup
     from vircampype.tools.systemtools import remove_directory, remove_file
+
+    log = logging.getLogger(__name__)
+
+    # Handle explicit resets from validated Setup before Pipeline() so a corrupt
+    # pipeline_status.p never blocks recovery and no open log FD sits inside the
+    # deleted output tree. Dry-run keeps precedence over --reset.
+    if reset and not dry_run:
+        cfg = Setup.load_pipeline_setup(setup, **setup_overrides)
+        _set_console_title(cfg.name)
+
+        if reset == "cache":
+            cache_dir = Path(cfg.local_cache_dir or tempfile.gettempdir())
+            temp_dir = _validate_reset_temp_dir(cfg)
+            path_hash = hashlib.md5(cfg.folders["temp"].encode()).hexdigest()[:12]
+            removed_cache = 0
+            if cache_dir.is_dir():
+                for entry in cache_dir.iterdir():
+                    if entry.is_file() and entry.name.startswith(
+                        f"vircampype_headers_{path_hash}"
+                    ):
+                        try:
+                            entry.unlink()
+                            removed_cache += 1
+                        except FileNotFoundError:
+                            pass
+            removed_temp = 0
+            if temp_dir.is_dir():
+                for entry in temp_dir.iterdir():
+                    if entry.is_file() and ".imageheader" in entry.name:
+                        try:
+                            entry.unlink()
+                            removed_temp += 1
+                        except FileNotFoundError:
+                            pass
+            total_removed = removed_cache + removed_temp
+            log.info(
+                f"Reset 'cache': removed {removed_cache} header DB file(s) from "
+                f"{cache_dir} and {removed_temp} imageheader cache file(s) from {temp_dir}"
+            )
+            print(
+                f"Removed {total_removed} cached header file(s) "
+                f"({removed_cache} from {cache_dir}, {removed_temp} from {temp_dir})"
+            )
+            return
+
+        if reset == "all":
+            target = _validate_reset_all_target(cfg)
+            log.warning(f"Reset 'all': removing output folder {target}")
+            remove_directory(str(target))
+            return
+
+        if reset == "progress":
+            temp_dir = _validate_reset_temp_dir(cfg)
+            paths_remove = (
+                [
+                    entry
+                    for entry in temp_dir.iterdir()
+                    if entry.is_file()
+                    and not fnmatch.fnmatch(entry.name, "pipeline_*.log*")
+                ]
+                if temp_dir.is_dir()
+                else []
+            )
+            log.warning(
+                f"Reset 'progress': removing {len(paths_remove)} file(s) from "
+                f"{temp_dir} (pipeline logs kept)"
+            )
+            for entry in paths_remove:
+                try:
+                    entry.unlink()
+                except FileNotFoundError:
+                    pass
+            return
 
     pipeline = Pipeline(setup=setup, **setup_overrides)
     _set_console_title(pipeline.setup.name)
-    log = logging.getLogger(__name__)
 
     if dry_run:
         print(f"Setup '{pipeline.setup.name}' validated successfully.")
-        return
-
-    if reset == "cache":
-        cache_dir = pipeline.setup.local_cache_dir or tempfile.gettempdir()
-        removed = 0
-        for path in glob.glob(os.path.join(cache_dir, "vircampype_headers_*")):
-            os.remove(path)
-            removed += 1
-        log.info(f"Reset 'cache': removed {removed} header cache file(s)")
-        print(f"Removed {removed} cached header file(s) from {cache_dir}")
-        return
-
-    if reset == "all":
-        path_object = pipeline.setup.folders["object"]
-        # WARNING reaches the console; the file record dies with the tree.
-        log.warning(f"Reset 'all': removing output folder {path_object}")
-        remove_directory(path_object)
-        return
-
-    if reset == "progress":
-        # Keep pipeline_*.log so the reset itself stays on record (and the
-        # live log handler keeps writing to a valid file).
-        temp_dir = pipeline.setup.folders["temp"]
-        paths_remove = [
-            p
-            for p in glob.glob(os.path.join(temp_dir, "*"))
-            if not fnmatch.fnmatch(os.path.basename(p), "pipeline_*.log*")
-        ]
-        log.warning(
-            f"Reset 'progress': removing {len(paths_remove)} file(s) from "
-            f"{temp_dir} (pipeline logs kept)"
-        )
-        for p in paths_remove:
-            remove_file(p)
         return
 
     if "calibration" in pipeline.setup.name.lower():

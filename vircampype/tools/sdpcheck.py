@@ -221,7 +221,13 @@ def _check_link(
     headers = _read_headers(paths[target])
     if headers is None or len(headers) < 2:
         return [f"{where}: TXRGF{index} {target!r} has no table"]
-    table = headers[1]
+    data_headers = [h for h in headers[1:] if h.get("EXTNAME") != "PHASE3PROVENANCE"]
+    if not data_headers:
+        return [f"{where}: TXRGF{index} {target!r} has no table"]
+    table = next(
+        (h for h in data_headers if h.get("EXTNAME") == "PHASE3CATALOG"),
+        data_headers[0],
+    )
     names = [table.get(f"TTYPE{i}") for i in range(1, table.get("TFIELDS", 0) + 1)]
     column = header.get(f"TXCTY{index}")
     if column not in names:
@@ -481,7 +487,9 @@ def scan_expmap(data: np.ndarray) -> tuple[bool, bool, dict]:
         chunk = data[start : start + 1024]
         not_finite = not_finite or not np.isfinite(chunk).all()
         negative = negative or bool((chunk < 0).any())
-        values, numbers = np.unique(chunk[chunk > 0], return_counts=True)
+        values, numbers = np.unique(
+            chunk[np.isfinite(chunk) & (chunk > 0)], return_counts=True
+        )
         for value, number in zip(values.tolist(), numbers.tolist()):
             counts[value] = counts.get(value, 0) + number
     return not_finite, negative, counts
@@ -625,11 +633,12 @@ def _check_catalog(path: str, hdul: fits.HDUList) -> list[str]:
         problems += _require_numbers(primary, ("ABMAGLIM",), where)
     problems += _check_prov(hdul, where, origfile=True)
 
-    if len(hdul) != 2 or type(hdul[1]) is not fits.BinTableHDU:
+    tables = [hdu for hdu in hdul[1:] if hdu.name != "PHASE3PROVENANCE"]
+    if len(tables) != 1 or type(tables[0]) is not fits.BinTableHDU:
         problems.append(f"{name}: expected exactly one binary table extension")
         return problems
-    table = hdul[1]
-    where_table = f"{name}[1]"
+    table = tables[0]
+    where_table = f"{name}[{hdul.index(table)}]"
     if table.name != "PHASE3CATALOG":
         problems.append(f"{where_table}: EXTNAME {table.name!r}, not PHASE3CATALOG")
     rows = table.header.get("NAXIS2", 0)
@@ -738,9 +747,11 @@ def _check_detectors(name: str, images: list) -> list[str]:
         header = hdu.header
         where = f"{name}[{index}]"
         problems += _require(header, ("EXTNAME",), where)
-        if header.get("EXTNAME") in extnames:
-            problems.append(f"{where}: EXTNAME {header['EXTNAME']!r} is not unique")
-        extnames.append(header.get("EXTNAME"))
+        extname = header.get("EXTNAME")
+        if extname is not None:
+            if extname in extnames:
+                problems.append(f"{where}: EXTNAME {extname!r} is not unique")
+            extnames.append(extname)
         shape = [header.get(key) for key in ("NAXIS1", "NAXIS2")]
         if header.get("NAXIS") != 2 or not all(_is_number(n) and n > 0 for n in shape):
             problems.append(f"{where}: expected 2-D data (NAXIS = 2, NAXIS1/2 > 0)")
@@ -904,6 +915,8 @@ def _check_prov(hdul: fits.HDUList, where: str, origfile: bool = False) -> list[
         problems += _check_sequence(primary, "PROV", where)
 
     entries = _prov_entries(hdul)
+    if not entries:
+        problems.append(f"{where}: provenance table is empty")
     values = [value for _, value in entries]
     if len(set(values)) < len(values):
         problems.append(f"{where}: duplicate provenance entries")
@@ -930,7 +943,7 @@ def _check_ncombine(hdul: fits.HDUList, where: str) -> list[str]:
         return []
     problems = []
     entries = _prov_entries(hdul)
-    if entries and len(entries) != ncombine:
+    if len(entries) != ncombine:
         problems.append(
             f"{where}: NCOMBINE = {ncombine}, {len(entries)} provenance entries"
         )

@@ -55,9 +55,16 @@ def _sample_statistics_grid(
     the statistics grid only; holes below its pixel scale are left to SExtractor
     FLAGS_WEIGHT. Returns (mjdeff, exptime, nimg, off_grid, bad).
     """
-    ix = np.floor(np.asarray(xx) + 0.5).astype(int)
-    iy = np.floor(np.asarray(yy) + 0.5).astype(int)
-    off = (ix < 0) | (ix >= nimg.shape[1]) | (iy < 0) | (iy >= nimg.shape[0])
+    xx_arr = np.asarray(xx, dtype=float)
+    yy_arr = np.asarray(yy, dtype=float)
+    finite = np.isfinite(xx_arr) & np.isfinite(yy_arr)
+    ix = np.full(xx_arr.shape, -1, dtype=int)
+    iy = np.full(yy_arr.shape, -1, dtype=int)
+    ix[finite] = np.floor(xx_arr[finite] + 0.5).astype(int)
+    iy[finite] = np.floor(yy_arr[finite] + 0.5).astype(int)
+    off = (
+        (~finite) | (ix < 0) | (ix >= nimg.shape[1]) | (iy < 0) | (iy >= nimg.shape[0])
+    )
     ix[off], iy[off] = 0, 0
     mjdeff_s = mjdeff[iy, ix].astype(float)
     exptime_s = exptime[iy, ix].astype(float)
@@ -317,81 +324,101 @@ class SextractorCatalogs(SourceCatalogs):
         log.info("Waiting for a free scamp slot (max 2 running)...")
         wait_for_process_slot(executable="scamp", max_running=2, timeout_s=7200)
 
-        # Run Scamp
-        stdout, stderr = run_command_shell(cmd, silent=False, label="SCAMP")
+        # Backup any previously-accepted .ahead files so a failed run restores
+        # them rather than deleting accepted solutions or leaving unstamped ones.
+        backups: dict[str, bytes] = {}
+        for ap, present in zip(ahead_paths, ehdrs):
+            if present and os.path.isfile(ap):
+                with open(ap, "rb") as f:
+                    backups[ap] = f.read()
 
-        # Add stdout and stderr to log
-        log.info(f"Scamp stdout:\n{stdout}")
-        log.info(f"Scamp stderr:\n{stderr}")
+        # Run SCAMP, validate XML, and stamp headers; on any failure remove
+        # newly generated unaccepted .ahead files (and restore backups) so the
+        # next run does not trip check_gaia_reference() on unstamped/partial headers.
+        try:
+            stdout, stderr = run_command_shell(
+                cmd, silent=False, label="SCAMP", raise_on_error=True
+            )
 
-        # Some basic QC on XML
-        xml = Table.read(path_xml, format="votable", table_id=1)
-        if np.max(xml["AstromSigma_Internal"].data.ravel() * 1000) > 100:
-            # Remove the .ahead SCAMP just wrote, so a rerun re-solves instead of
-            # silently reusing this rejected solution.
-            for ap in ahead_paths:
-                remove_file(ap)
-            raise ValueError("Astrometric solution may be crap, please check")
+            # Add stdout and stderr to log
+            log.info(f"Scamp stdout:\n{stdout}")
+            log.info(f"Scamp stderr:\n{stderr}")
 
-        # Inject the group-level RA/Dec astrometric correlation into the .ahead headers.
-        # SCAMP reports this cross-axis correlation only in scamp.xml, never in the
-        # headers; writing it as ASTCORR lets it ride the solution (resampling
-        # COPY_KEYWORDS propagates it into the resampled-pawprint headers, where
-        # build_statistics_tile reads it as the flat-SCAMP correlation fallback).
-        radec_correlation = scamp_xml_radec_correlation(path_xml)
-        log.info(
-            f"SCAMP RA/Dec astrometric correlation r_eff = {radec_correlation:.4f}"
-        )
+            # Some basic QC on XML
+            xml = Table.read(path_xml, format="votable", table_id=1)
+            rms = (
+                np.asarray(xml["AstromSigma_Internal"].data, dtype=float).ravel() * 1000
+            )
+            if rms.size == 0 or not np.all(np.isfinite(rms)) or np.max(rms) > 100:
+                raise ValueError("Astrometric solution may be crap, please check")
 
-        # High-S/N external (vs-reference) astrometric RMS per axis (degrees). Used as
-        # the per-source systematic floor in build_statistics. SCAMP reports this only in
-        # scamp.xml; the per-detector header ASTRRMS1/2 is the full-sample RMS, which is
-        # dominated by faint calibrators and over-estimates bright-source errors. One
-        # per-pointing pair is written to every detector header. None if unavailable
-        # (older SCAMP / cache-skipped run) -> build_statistics falls back to ASTRRMS1/2.
-        astrrms_hsn = scamp_xml_reference_rms_highsn(path_xml)
-        if astrrms_hsn is not None:
+            # Inject the group-level RA/Dec astrometric correlation into the .ahead headers.
+            # SCAMP reports this cross-axis correlation only in scamp.xml, never in the
+            # headers; writing it as ASTCORR lets it ride the solution (resampling
+            # COPY_KEYWORDS propagates it into the resampled-pawprint headers, where
+            # build_statistics_tile reads it as the flat-SCAMP correlation fallback).
+            radec_correlation = scamp_xml_radec_correlation(path_xml)
             log.info(
-                "SCAMP high-S/N external RMS = "
-                f"{astrrms_hsn[0] * 3_600_000:.1f}/"
-                f"{astrrms_hsn[1] * 3_600_000:.1f} mas"
+                f"SCAMP RA/Dec astrometric correlation r_eff = {radec_correlation:.4f}"
             )
 
-        # SCAMP must have written a complete .ahead for every catalog
-        missing = [ap for ap in ahead_paths if not os.path.isfile(ap)]
-        if missing:
-            raise PipelineValueError(
-                f"SCAMP wrote no header for {len(missing)} of {len(ahead_paths)} "
-                f"catalogs (e.g. '{missing[0]}')"
-            )
-        for ap, n in zip(ahead_paths, n_headers):
-            headers = read_aheaders(ap, strict=True)
-            if len(headers) != n:
+            # High-S/N external (vs-reference) astrometric RMS per axis (degrees). Used as
+            # the per-source systematic floor in build_statistics. SCAMP reports this only in
+            # scamp.xml; the per-detector header ASTRRMS1/2 is the full-sample RMS, which is
+            # dominated by faint calibrators and over-estimates bright-source errors. One
+            # per-pointing pair is written to every detector header. None if unavailable
+            # (older SCAMP / cache-skipped run) -> build_statistics falls back to ASTRRMS1/2.
+            astrrms_hsn = scamp_xml_reference_rms_highsn(path_xml)
+            if astrrms_hsn is not None:
+                log.info(
+                    "SCAMP high-S/N external RMS = "
+                    f"{astrrms_hsn[0] * 3_600_000:.1f}/"
+                    f"{astrrms_hsn[1] * 3_600_000:.1f} mas"
+                )
+
+            # SCAMP must have written a complete .ahead for every catalog
+            missing = [ap for ap in ahead_paths if not os.path.isfile(ap)]
+            if missing:
                 raise PipelineValueError(
-                    f"SCAMP header '{ap}' has {len(headers)} headers, expected {n}"
+                    f"SCAMP wrote no header for {len(missing)} of {len(ahead_paths)} "
+                    f"catalogs (e.g. '{missing[0]}')"
                 )
-            for hdr in headers:
-                # SCAMP writes FLXSCALE=0 with SOLVE_PHOTOM N; drop the trap
-                hdr.remove("FLXSCALE", ignore_missing=True, remove_all=True)
-                hdr.set(
-                    "ASTCORR",
-                    radec_correlation,
-                    "RA/Dec astrometric correlation (group r_eff)",
-                )
-                for key, value, comment in gaia_cards(self.setup.gaia_ruwe_max):
-                    hdr.set(key, value, comment)
-                if astrrms_hsn is not None:
-                    hdr.set(
-                        "ASTRMSH1",
-                        astrrms_hsn[0],
-                        "High-S/N external astrom. RMS axis 1 (deg)",
+            for ap, n in zip(ahead_paths, n_headers):
+                headers = read_aheaders(ap, strict=True)
+                if len(headers) != n:
+                    raise PipelineValueError(
+                        f"SCAMP header '{ap}' has {len(headers)} headers, expected {n}"
                     )
+                for hdr in headers:
+                    # SCAMP writes FLXSCALE=0 with SOLVE_PHOTOM N; drop the trap
+                    hdr.remove("FLXSCALE", ignore_missing=True, remove_all=True)
                     hdr.set(
-                        "ASTRMSH2",
-                        astrrms_hsn[1],
-                        "High-S/N external astrom. RMS axis 2 (deg)",
+                        "ASTCORR",
+                        radec_correlation,
+                        "RA/Dec astrometric correlation (group r_eff)",
                     )
-            write_aheaders(headers, ap)
+                    for key, value, comment in gaia_cards(self.setup.gaia_ruwe_max):
+                        hdr.set(key, value, comment)
+                    if astrrms_hsn is not None:
+                        hdr.set(
+                            "ASTRMSH1",
+                            astrrms_hsn[0],
+                            "High-S/N external astrom. RMS axis 1 (deg)",
+                        )
+                        hdr.set(
+                            "ASTRMSH2",
+                            astrrms_hsn[1],
+                            "High-S/N external astrom. RMS axis 2 (deg)",
+                        )
+                write_aheaders(headers, ap)
+        except Exception:
+            for ap in ahead_paths:
+                if ap in backups:
+                    with open(ap, "wb") as f:
+                        f.write(backups[ap])
+                else:
+                    remove_file(ap)
+            raise
 
         # Cache .ahead files for future reprocessing (now carrying ASTCORR)
         if self.setup.scamp_cache_dir is not None:
@@ -444,25 +471,34 @@ class SextractorCatalogs(SourceCatalogs):
 
         self._image_headers = []
         for idx in range(self.n_files):
-            # Try to read the database
+            path_cache = self._paths_image_headers[idx]
+            sig = self._file_signature(self.paths_full[idx])
+            headers = None
             try:
-                with open(self._paths_image_headers[idx], "rb") as f:
-                    # If the file is there, load the headers...
-                    self._image_headers.append(pickle.load(f))
+                with open(path_cache, "rb") as f:
+                    cached = pickle.load(f)
+                if (
+                    isinstance(cached, dict)
+                    and sig is not None
+                    and cached.get("sig") == sig
+                    and isinstance(cached.get("headers"), list)
+                ):
+                    headers = cached["headers"]
+            except (FileNotFoundError, EOFError, pickle.UnpicklingError, OSError):
+                headers = None
 
-                    # And continue with next file
-                    continue
-
-            # If not found we move on to read the headers from the fits file
-            except FileNotFoundError:
+            if headers is None:
                 headers = sextractor2imagehdr(path=self.paths_full[idx])
+                path_part = f"{path_cache}.{os.getpid()}.part"
+                try:
+                    with open(path_part, "wb") as d:
+                        pickle.dump({"sig": sig, "headers": headers}, d)
+                    os.replace(path_part, path_cache)
+                finally:
+                    if os.path.exists(path_part):
+                        os.remove(path_part)
 
-                # When done for all headers dump them into the designated database
-                with open(self._paths_image_headers[idx], "wb") as d:
-                    pickle.dump(headers, d)
-
-                # Append converted headers
-                self._image_headers.append(headers)
+            self._image_headers.append(headers)
 
         # Return
         return self._image_headers
@@ -1024,9 +1060,14 @@ class AstrometricCalibratedSextractorCatalogs(SextractorCatalogs):
                     name="MAG_APER_COR",
                 )
 
-                # Get first-order ZP
+                # Get first-order ZP (exclude non-finite coords and saturated sources)
                 log.info("Computing first-order zero point for table cleaning")
-                sc_table = SkyCoord(table[self.key_ra], table[self.key_dec], unit="deg")
+                ra_arr = np.asarray(table[self.key_ra], dtype=float)
+                dec_arr = np.asarray(table[self.key_dec], dtype=float)
+                zp_mask = np.isfinite(ra_arr) & np.isfinite(dec_arr)
+                if "IMAFLAGS_ISO" in table.colnames:
+                    zp_mask &= np.asarray(table["IMAFLAGS_ISO"]) == 0
+                sc_table = SkyCoord(ra_arr[zp_mask], dec_arr[zp_mask], unit="deg")
                 sc_master = SkyCoord(
                     table_master[master_phot.key_ra],
                     table_master[master_phot.key_dec],
@@ -1034,8 +1075,8 @@ class AstrometricCalibratedSextractorCatalogs(SextractorCatalogs):
                 )
                 zp_auto, _ = get_zeropoint(
                     skycoord1=sc_table,
-                    mag1=table["MAG_AUTO"],
-                    magerr1=table["MAGERR_AUTO"],
+                    mag1=table["MAG_AUTO"][zp_mask],
+                    magerr1=table["MAGERR_AUTO"][zp_mask],
                     skycoord2=sc_master,
                     mag2=table_master[passband_2mass],
                     magerr2=table_master[f"e_{passband_2mass}"],
@@ -1072,23 +1113,38 @@ class AstrometricCalibratedSextractorCatalogs(SextractorCatalogs):
                     n_jobs=self.setup.n_jobs,
                 )
                 log.info(f"Created clean source table with {len(table_clean)} sources")
+                if len(table_clean) == 0:
+                    raise PipelineValueError(
+                        f"Clean source table is empty for {self.paths_full[idx_file]} "
+                        f"(HDU {tidx_hdu})",
+                        logger=log,
+                    )
 
                 # Add cleaned index to table
                 table.add_column(clean_idx, name="IDX_CLEAN")
 
-                # Compute nearest neighbors matrix
+                # Compute nearest neighbors matrix (query only finite coords)
                 log.info("Computing nearest neighbors matrix")
                 max_dis = 1800.0
-                nn_dis, nn_idx = get_nearest_neighbors(
-                    x=table["XWIN_IMAGE"],
-                    y=table["YWIN_IMAGE"],
-                    x0=table_clean["XWIN_IMAGE"],
-                    y0=table_clean["YWIN_IMAGE"],
-                    max_dis=max_dis,
-                    n_neighbors=100,
-                    n_jobs=self.setup.n_jobs,
-                    leaf_size=50,
-                )
+                q_x = np.asarray(table["XWIN_IMAGE"], dtype=float)
+                q_y = np.asarray(table["YWIN_IMAGE"], dtype=float)
+                finite_q = np.isfinite(q_x) & np.isfinite(q_y)
+                n_k = min(100, len(table_clean))
+                nn_dis = np.full((len(table), n_k), np.nan, dtype=float)
+                nn_idx = np.zeros((len(table), n_k), dtype=int)
+                if np.any(finite_q):
+                    nn_dis_f, nn_idx_f = get_nearest_neighbors(
+                        x=q_x[finite_q],
+                        y=q_y[finite_q],
+                        x0=table_clean["XWIN_IMAGE"],
+                        y0=table_clean["YWIN_IMAGE"],
+                        max_dis=max_dis,
+                        n_neighbors=n_k,
+                        n_jobs=self.setup.n_jobs,
+                        leaf_size=50,
+                    )
+                    nn_dis[finite_q] = nn_dis_f
+                    nn_idx[finite_q] = nn_idx_f
 
                 # Determine the number of parallel chunks from the number of sources
                 n_max = 200_000
@@ -1101,12 +1157,17 @@ class AstrometricCalibratedSextractorCatalogs(SextractorCatalogs):
                 len_table_chunks = [len(chunk) for chunk in table_chunks]
 
                 # Compute adaptive gaussian kernel width from k-th neighbor distance
-                kernel_std_pix = np.median(nn_dis[:, self.setup.phot_interp_kernel_k])
-                kernel_std_pix = np.clip(kernel_std_pix, 30 * 3, 5 * 60 * 3)
+                k_idx = min(
+                    max(0, self.setup.phot_interp_kernel_k), nn_dis.shape[1] - 1
+                )
+                kernel_std_pix = float(np.nanmedian(nn_dis[:, k_idx]))
+                if not np.isfinite(kernel_std_pix):
+                    kernel_std_pix = 5 * 60 * 3
+                kernel_std_pix = float(np.clip(kernel_std_pix, 30 * 3, 5 * 60 * 3))
                 log.info(
                     f"Adaptive kernel std: {kernel_std_pix:.1f} px "
                     f"({kernel_std_pix / 3 / 60:.2f} arcmin, "
-                    f"k={self.setup.phot_interp_kernel_k})"
+                    f"k={k_idx})"
                 )
                 # Split the neighbour matrices at the same indices as the table; the
                 # neighbour data and weights are built per chunk (bounded memory)
@@ -1133,13 +1194,22 @@ class AstrometricCalibratedSextractorCatalogs(SextractorCatalogs):
                                 weights[:, :, np.newaxis], data.shape[2], axis=2
                             )
 
+                        # Mask zero-weight (out-of-range/padded) neighbors before
+                        # sigma-clipping so they do not bias the clipped statistics
+                        data = np.array(
+                            data,
+                            dtype=np.result_type(data.dtype, np.float32),
+                            copy=True,
+                        )
+                        data[weights <= 0] = np.nan
+
                         # sigma clip
                         with warnings.catch_warnings():
                             warnings.filterwarnings("ignore")
                             data = sigma_clip(
                                 data, axis=1, sigma=2.0, maxiters=3, masked=False
                             )
-                        bad_data_mask = np.isnan(data)
+                        bad_data_mask = ~np.isfinite(data)
 
                         # Set weights to 0 and data to NaN for both masks
                         data[bad_data_mask] = 0
@@ -1187,9 +1257,14 @@ class AstrometricCalibratedSextractorCatalogs(SextractorCatalogs):
                 setattr(table, "zp", dict())
                 setattr(table, "zperr", dict())
 
-                # Create skycoord instances
+                # Create skycoord instances (exclude non-finite coords & saturated)
                 log.info("Creating SkyCoord instances")
-                sc_table = SkyCoord(table[self.key_ra], table[self.key_dec], unit="deg")
+                ra_arr = np.asarray(table[self.key_ra], dtype=float)
+                dec_arr = np.asarray(table[self.key_dec], dtype=float)
+                zp_mask = np.isfinite(ra_arr) & np.isfinite(dec_arr)
+                if "IMAFLAGS_ISO" in table.colnames:
+                    zp_mask &= np.asarray(table["IMAFLAGS_ISO"]) == 0
+                sc_table = SkyCoord(ra_arr[zp_mask], dec_arr[zp_mask], unit="deg")
                 sc_master = SkyCoord(
                     table_master[master_phot.key_ra],
                     table_master[master_phot.key_dec],
@@ -1205,9 +1280,9 @@ class AstrometricCalibratedSextractorCatalogs(SextractorCatalogs):
                     zeropoint, zeropoint_err = get_zeropoint(
                         skycoord1=sc_table,
                         skycoord2=sc_master,
-                        mag1=table[cmag].data,
+                        mag1=table[cmag].data[zp_mask],
                         mag2=table_master[passband_2mass].data,
-                        magerr1=table[cmagerr].data,
+                        magerr1=table[cmagerr].data[zp_mask],
                         magerr2=table_master[f"e_{passband_2mass}"].data,
                         mag_limits_ref=master_phot.mag_lim(passband),
                         method="weighted",
@@ -1444,8 +1519,12 @@ class AstrometricCalibratedSextractorCatalogs(SextractorCatalogs):
                     silent=self.setup.silent,
                 )
 
-                # Grab data for current HDU
+                # Grab finite coordinates for current HDU
                 sc_hdu = sc_file[idx_hdu]
+                finite_sc = np.isfinite(sc_hdu.ra.deg) & np.isfinite(sc_hdu.dec.deg)
+                sc_hdu = sc_hdu[finite_sc]
+                if len(sc_hdu) == 0:
+                    continue
 
                 # Get separations and position angles between matched master and table
                 idx, sep2d_equal = sc_hdu.match_to_catalog_sky(
@@ -1644,21 +1723,25 @@ class AstrometricCalibratedSextractorCatalogs(SextractorCatalogs):
                 # Read header
                 header = self.image_headers[idx_file][idx_hdu]
 
-                # Get separations between master and current table
-                i1, sep, _ = sc_file[idx_hdu].match_to_catalog_sky(sc_master_matched)
-
-                # Extract position angles between master catalog and input
-                # sc1 = sc_master_astrometry[i1]
-                # ang = sc1.position_angle(sc_hdu)
+                # Get separations between master and current table (finite coords only)
+                sc_hdu_full = sc_file[idx_hdu]
+                finite_sc = np.isfinite(sc_hdu_full.ra.deg) & np.isfinite(
+                    sc_hdu_full.dec.deg
+                )
+                if not np.any(finite_sc):
+                    continue
+                i1, sep, _ = sc_hdu_full[finite_sc].match_to_catalog_sky(
+                    sc_master_matched
+                )
 
                 # Keep only those with a maximum of 0.5 arcsec
                 keep = sep.arcsec < 0.5
                 sep, x_hdu, y_hdu = (
                     sep[keep],
-                    xx_file[idx_hdu][keep],
-                    yy_file[idx_hdu][keep],
+                    xx_file[idx_hdu][finite_sc][keep],
+                    yy_file[idx_hdu][finite_sc][keep],
                 )
-                snr_hdu = snr_file[idx_hdu][keep]
+                snr_hdu = snr_file[idx_hdu][finite_sc][keep]
 
                 # Determine number of bins (with given radius at least 10 sources)
                 stacked = np.stack([x_hdu, y_hdu]).T
@@ -1856,10 +1939,11 @@ class PhotometricCalibratedSextractorCatalogs(AstrometricCalibratedSextractorCat
             table_master = table.vstack(tables_all)
 
         # Remove all sources without a match from the master table
+        # sklearn haversine expects [latitude, longitude] = [dec, ra] in radians
         stacked = np.stack(
             [
-                np.deg2rad(table_master[self.key_ra]),
                 np.deg2rad(table_master[self.key_dec]),
+                np.deg2rad(table_master[self.key_ra]),
             ]
         ).T
         dis, idx = (
@@ -1914,12 +1998,12 @@ class PhotometricCalibratedSextractorCatalogs(AstrometricCalibratedSextractorCat
 
         stacked_master = np.stack(
             [
-                np.deg2rad(table_master[self.key_ra]),
                 np.deg2rad(table_master[self.key_dec]),
+                np.deg2rad(table_master[self.key_ra]),
             ]
         ).T
         stacked_table = [
-            np.stack([np.deg2rad(tt[self.key_ra]), np.deg2rad(tt[self.key_dec])]).T
+            np.stack([np.deg2rad(tt[self.key_dec]), np.deg2rad(tt[self.key_ra])]).T
             for tt in tables_all
         ]
         # threads: sklearn KD-tree is compiled C/Cython, releases GIL
@@ -2142,9 +2226,9 @@ class PhotometricCalibratedSextractorCatalogs(AstrometricCalibratedSextractorCat
                 )
 
                 # Guard: no more than 5% of sources may fall outside the edges
-                if sum(off) / len(off) > 0.05:
+                if len(off) > 0 and np.sum(off) / len(off) > 0.05:
                     raise ValueError(
-                        f"Too many sources are close to the image edge ({sum(off)}/{len(off)}). "
+                        f"Too many sources are close to the image edge ({np.sum(off)}/{len(off)}). "
                         f"Please check for issues. (file: {self.paths_full[idx_file]}, TableHDU: {idx_hdu_self})"
                     )
 
@@ -2287,6 +2371,8 @@ class PhotometricCalibratedSextractorCatalogs(AstrometricCalibratedSextractorCat
         """
         log = logging.getLogger(__name__)
         setup = self.setup
+        if len(table_hdu) == 0:
+            return astrms_sources1, astrms_sources2, astrms_corr_sources
 
         # --- Crossmatch the tile catalog to epoch-warped Gaia (mirrors
         # plot_qc_astrometry_2d) ---
@@ -2297,8 +2383,13 @@ class PhotometricCalibratedSextractorCatalogs(AstrometricCalibratedSextractorCat
                 new_obstime=self.time_obs[idx_file]
             )
         sc_file = self.skycoord[idx_file][idx_hdu_position]
-        i1, sep, _ = sc_file.match_to_catalog_sky(sc_master_matched)
-        matched = sep.arcsec < setup.astrms_self_match_radius
+        finite_sc = np.isfinite(sc_file.ra.deg) & np.isfinite(sc_file.dec.deg)
+        i1 = np.zeros(len(sc_file), dtype=int)
+        matched = np.zeros(len(sc_file), dtype=bool)
+        if np.any(finite_sc):
+            i1_f, sep_f, _ = sc_file[finite_sc].match_to_catalog_sky(sc_master_matched)
+            i1[finite_sc] = i1_f
+            matched[finite_sc] = sep_f.arcsec < setup.astrms_self_match_radius
 
         # Residuals are taken against the matched Gaia stars moved to each
         # source's own effective epoch (MJDEFF): a multi-epoch coadd position sits
@@ -2617,8 +2708,8 @@ class PhotometricCalibratedSextractorCatalogs(AstrometricCalibratedSextractorCat
                 m = flat == cid
                 j, i = divmod(int(cid), nbx)
                 n = int(np.sum(m))
-                cell_n[j, i] = n
                 if n < min_n:
+                    cell_n[j, i] = n
                     continue
                 # Per-cell floor via the SAME excess-variance estimator as the
                 # global floor (estimate_astrms_floor): sigma-clip the residuals,
@@ -2627,7 +2718,7 @@ class PhotometricCalibratedSextractorCatalogs(AstrometricCalibratedSextractorCat
                 # low. cov_a/cov_d already fold in the Gaia variance, so the Gaia
                 # term is passed as zero. var1/var2/cross share support by
                 # construction (all written together for cells with >= min_n).
-                f1, f2, rho, _ = estimate_astrms_floor(
+                f1, f2, rho, n_used = estimate_astrms_floor(
                     da[m],
                     dd[m],
                     cov_a[m],
@@ -2637,6 +2728,7 @@ class PhotometricCalibratedSextractorCatalogs(AstrometricCalibratedSextractorCat
                     zero[m],
                     sigma=sclip,
                 )
+                cell_n[j, i] = n_used
                 if not (np.isfinite(f1) and np.isfinite(f2)):
                     continue
                 cell_var1[j, i] = f1**2
@@ -3164,8 +3256,14 @@ class PhotometricCalibratedSextractorCatalogs(AstrometricCalibratedSextractorCat
                 # Grab current catalog
                 tab_hdu = tab_file[idx_hdu]
 
-                # Clean table
+                # Clean table and filter finite celestial coordinates
                 tab_hdu = clean_source_table(table=tab_hdu)
+                finite_rd = np.isfinite(
+                    np.asarray(tab_hdu[self.key_ra], dtype=float)
+                ) & np.isfinite(np.asarray(tab_hdu[self.key_dec], dtype=float))
+                tab_hdu = tab_hdu[finite_rd]
+                if len(tab_hdu) == 0:
+                    continue
 
                 # Construct skycoordinates
                 sc_hdu = SkyCoord(
@@ -3322,8 +3420,14 @@ class PhotometricCalibratedSextractorCatalogs(AstrometricCalibratedSextractorCat
                 # Grab current catalog
                 tab_hdu = table_file[idx_hdu]
 
-                # Clean table
+                # Clean table and filter finite celestial coordinates
                 tab_hdu = clean_source_table(table=tab_hdu)
+                finite_rd = np.isfinite(
+                    np.asarray(tab_hdu[self.key_ra], dtype=float)
+                ) & np.isfinite(np.asarray(tab_hdu[self.key_dec], dtype=float))
+                tab_hdu = tab_hdu[finite_rd]
+                if len(tab_hdu) == 0:
+                    continue
 
                 # Construct skycoordinates
                 sc_hdu = SkyCoord(
@@ -3919,11 +4023,28 @@ class PhotometricCalibratedSextractorCatalogs(AstrometricCalibratedSextractorCat
             )
 
         # If the check passes, make a match
-        xy_cs = np.column_stack((table_class["XWIN_IMAGE"], table_class["YWIN_IMAGE"]))
-        xy_full = np.column_stack((table["XWIN_IMAGE"], table["YWIN_IMAGE"]))
-        nbrs = NearestNeighbors(n_neighbors=1, algorithm="auto").fit(xy_cs)
-        distances, _ = nbrs.kneighbors(xy_full)
-        len_table_final = int(np.sum(distances.ravel() < 0.1))
+        xy_cs = np.column_stack(
+            (
+                np.asarray(table_class["XWIN_IMAGE"], dtype=float),
+                np.asarray(table_class["YWIN_IMAGE"], dtype=float),
+            )
+        )
+        xy_full = np.column_stack(
+            (
+                np.asarray(table["XWIN_IMAGE"], dtype=float),
+                np.asarray(table["YWIN_IMAGE"], dtype=float),
+            )
+        )
+        finite_cs = np.all(np.isfinite(xy_cs), axis=1)
+        finite_full = np.all(np.isfinite(xy_full), axis=1)
+        if np.any(finite_cs) and np.any(finite_full):
+            nbrs = NearestNeighbors(n_neighbors=1, algorithm="auto").fit(
+                xy_cs[finite_cs]
+            )
+            distances, _ = nbrs.kneighbors(xy_full[finite_full])
+            len_table_final = int(np.sum(distances.ravel() < 0.1))
+        else:
+            len_table_final = 0
         log.info(f"{label}: {len_table_final} classification matches")
 
         # At most 5 % of the sources unmatched (same limit; no matches -> error)
@@ -4132,12 +4253,17 @@ class PhotometricCalibratedSextractorCatalogs(AstrometricCalibratedSextractorCat
                         round(float(self.setup.photometric_error_background_beta), 5),
                         "MAGERR correlated-noise: background beta",
                     ),
-                    (
-                        "PHOTCND",
-                        round(float(self.setup.photometric_error_background_dmax), 2),
-                        "MAGERR correlated-noise: beta cap diameter (px)",
-                    ),
                 ]
+                if self.setup.photometric_error_background_dmax is not None:
+                    primary_cards.append(
+                        (
+                            "PHOTCND",
+                            round(
+                                float(self.setup.photometric_error_background_dmax), 2
+                            ),
+                            "MAGERR correlated-noise: beta cap diameter (px)",
+                        )
+                    )
             table_cards = [
                 (
                     "REFMAGLO",
