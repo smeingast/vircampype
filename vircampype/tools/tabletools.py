@@ -211,6 +211,8 @@ def clean_source_table(
     mag_cal_max: float | None = None,
     n_jobs: int | None = None,
     verbose=False,
+    *,
+    allow_saturation_flag: bool = False,
 ):
     """
     Filter a SExtractor source table by a set of quality criteria.
@@ -261,6 +263,11 @@ def clean_source_table(
         Minimum ``MAG_AUTO_CAL`` (bright/saturation limit).
     mag_cal_max : float, optional
         Maximum ``MAG_AUTO_CAL`` (faint limit).
+    allow_saturation_flag : bool, optional
+        If ``True`` and ``IMAFLAGS_ISO`` is present in *table*, mask out
+        SExtractor ``FLAGS`` bit 4 (scalar ``SATURATE``) and rely on
+        ``IMAFLAGS_ISO == 0`` (per-detector saturation map) for saturation
+        rejection. Default is ``False``.
     n_jobs : int, optional
         Number of parallel jobs for the nearest-neighbour search.
     verbose : bool, optional
@@ -299,19 +306,32 @@ def clean_source_table(
         if verbose:
             print(f" - After NN distance cut: {np.sum(good)} entries remain.")
 
-    try:
-        good &= (table["FLAGS"] == 0) | (table["FLAGS"] == 2)
+    colnames = getattr(table, "colnames", None)
+    if colnames is None:
+        colnames = table.dtype.names or ()
+
+    if "FLAGS" in colnames:
+        raw_flags = np.ma.array(table["FLAGS"])
+        if raw_flags.dtype.kind in ("i", "u"):
+            flags = np.asarray(
+                np.ma.filled(raw_flags.astype(np.int64), -1), dtype=np.int64
+            )
+        else:
+            fvals = np.asarray(np.ma.filled(raw_flags, np.nan), dtype=float)
+            valid_int = np.isfinite(fvals) & (fvals == np.trunc(fvals))
+            flags = np.full(len(fvals), -1, dtype=np.int64)
+            flags[valid_int] = fvals[valid_int].astype(np.int64)
+        if allow_saturation_flag and "IMAFLAGS_ISO" in colnames:
+            flags = flags & ~4
+        good &= (flags == 0) | (flags == 2)
         if verbose:
             print(f" - After FLAGS cut: {np.sum(good)} entries remain.")
-    except KeyError:
-        pass
 
-    try:
-        good &= table["IMAFLAGS_ISO"] == 0
+    if "IMAFLAGS_ISO" in colnames:
+        imaflags = np.ma.array(table["IMAFLAGS_ISO"])
+        good &= np.asarray(np.ma.filled(imaflags == 0, False), dtype=bool)
         if verbose:
             print(f" - After IMAFLAGS_ISO cut: {np.sum(good)} entries remain.")
-    except KeyError:
-        pass
 
     try:
         good &= table["SNR_WIN"] >= min_snr

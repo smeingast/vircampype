@@ -3258,8 +3258,9 @@ class PhotometricCalibratedSextractorCatalogs(AstrometricCalibratedSextractorCat
                 # Grab current catalog
                 tab_hdu = tab_file[idx_hdu]
 
-                # Clean table and filter finite celestial coordinates
-                tab_hdu = clean_source_table(table=tab_hdu)
+                # Clean table and filter finite celestial coordinates (rely on
+                # per-detector IMAFLAGS_ISO instead of tile-min scalar bit 4)
+                tab_hdu = clean_source_table(table=tab_hdu, allow_saturation_flag=True)
                 finite_rd = np.isfinite(
                     np.asarray(tab_hdu[self.key_ra], dtype=float)
                 ) & np.isfinite(np.asarray(tab_hdu[self.key_dec], dtype=float))
@@ -3429,8 +3430,9 @@ class PhotometricCalibratedSextractorCatalogs(AstrometricCalibratedSextractorCat
                 # Grab current catalog
                 tab_hdu = table_file[idx_hdu]
 
-                # Clean table and filter finite celestial coordinates
-                tab_hdu = clean_source_table(table=tab_hdu)
+                # Clean table and filter finite celestial coordinates (rely on
+                # per-detector IMAFLAGS_ISO instead of tile-min scalar bit 4)
+                tab_hdu = clean_source_table(table=tab_hdu, allow_saturation_flag=True)
                 finite_rd = np.isfinite(
                     np.asarray(tab_hdu[self.key_ra], dtype=float)
                 ) & np.isfinite(np.asarray(tab_hdu[self.key_dec], dtype=float))
