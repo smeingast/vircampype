@@ -271,7 +271,16 @@ class TestSextractorPresets(unittest.TestCase):
 class TestScampCatalogColumns(unittest.TestCase):
     def test_scamp_catalog_has_elongation(self):
         # SCAMP's ELLIPTICITY_MAX cut reads ELONGATION; without it the cut is silently off
-        with tempfile.TemporaryDirectory() as tmp:
+        # No SExtractor binary needed (CI has none): only the param file is read
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(
+                AstromaticSetup,
+                "bin",
+                new_callable=PropertyMock,
+                return_value=sys.executable,
+            ),
+        ):
             sxs = SextractorSetup(setup=make_test_setup(tmp))
             with open(sxs.path_param(preset="scamp")) as f:
                 columns = [line.split()[0] for line in f if line.strip()]
