@@ -46,7 +46,7 @@ The following tools must be installed and available in `PATH`:
 | [PSFEx](https://github.com/astromatic/psfex) | PSF modelling (completeness testing) |
 | [SkyMaker](https://github.com/astromatic/skymaker) | Artificial image generation (completeness testing) |
 
-**Important:** This pipeline requires a [modified SExtractor build](https://github.com/smeingast/sextractor/tree/feature/multi-seeing-class-star) that supports multi-seeing CLASS_STAR output. The upstream astromatic SExtractor will **not** work (classification runs for every source list). The pipeline verifies this at every start and will raise an error if the installed binary lacks multi-seeing support. The same fork (commit `5cb35ce`, pinned in the Dockerfile) adds the `WINPOS_SIGMAP` parameter used by `sex_winpos_cap`; with that option on, the pipeline checks for it at startup as well. The Docker image includes the correct build.
+**Important:** This pipeline requires a [modified SExtractor build](https://github.com/smeingast/sextractor/tree/feature/multi-seeing-class-star) that supports multi-seeing CLASS_STAR output. The upstream astromatic SExtractor will **not** work (classification runs for every source list). The pipeline verifies this at every start and will raise an error if the installed binary lacks multi-seeing support. The same fork (commit `5cb35ce`, pinned in the Dockerfile) adds the `WINPOS_SIGMAP` parameter used by `sex_winpos_cap`; with that option on, the pipeline checks for it at startup as well. The Docker image includes the correct build, and SCAMP, SWarp, PSFEx and SkyMaker are pinned to commits there as well. Products record the version (`SEXVERS`, `SCAMPVER`, `SWARPVER`, `PSFEXVER`) and the sha256 of each tool binary (`SEXSHA`, `SCAMPSHA`, `SWARPSHA`, `PSFEXSHA`).
 
 ### Gaia DR4
 Science runs fetch Gaia DR4 `GaiaSource` directly over HTTPS from the [ESA bulk archive](https://cdn.gea.esac.esa.int/Gaia/gdr4/) using HTTP byte-range requests. The loader reads the table inventories, the Parquet metadata of candidate HEALPix regions, and the 20 required columns from row groups whose bounds can overlap the field. No API key, account, or local catalog download is needed, and the Docker image works out of the box with network access.
@@ -135,6 +135,8 @@ python vircampype/pipeline/worker.py --reset all --setup /path/to/setup.yml
 # Validate setup paths without processing
 python vircampype/pipeline/worker.py --dry-run --setup /path/to/setup.yml
 ```
+
+The pipeline status records the major.minor version that wrote it. A run started with another minor version (e.g. 3.2 when running 3.3) does not resume and does not accept `--reset progress`; start it fresh with `--reset all`.
 
 ### 4. Cluster batch processing (optional)
 
