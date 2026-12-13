@@ -13,6 +13,7 @@ from tests.test_cube import make_test_setup
 from tests.test_sdpcheck import make_products
 from vircampype.pipeline.errors import PipelineError, PipelineValueError
 from vircampype.tools.productmeta import (
+    _check_card,
     expected_products,
     finalize_files,
     finalize_products,
@@ -20,6 +21,7 @@ from vircampype.tools.productmeta import (
     prov_cards,
     provenance_cards,
     set_cards,
+    tool_sha256,
     tool_version,
     vircampype_commit,
 )
@@ -90,7 +92,7 @@ class TestObsCards(unittest.TestCase):
             "REFERENC": "2023A&A...673A..59M",
         }
         provenance = ["PROCCOMM", "SEXVERS", "SCAMPVER", "SWARPVER", "PSFEXVER"]
-        provenance += ["ASTREF"]
+        provenance += ["SEXSHA", "SCAMPSHA", "SWARPSHA", "PSFEXSHA", "ASTREF"]
         self.assertEqual([key for key, _, _ in cards], list(expected) + provenance)
         values = as_dict(cards)
         for key, value in expected.items():
@@ -99,7 +101,8 @@ class TestObsCards(unittest.TestCase):
             else:
                 self.assertEqual(values[key], value, msg=key)
         self.assertTrue(values["PROCSOFT"].startswith("vircampype v"))
-        self.assertTrue(all(comment for _, _, comment in cards))
+        # Every card has a comment, except the SHA cards (no room next to the digest)
+        self.assertTrue(all(c for k, _, c in cards if not k.endswith("SHA")))
 
         setup = make_test_setup(self._tmp.name, reference="2025A&A...000A...1M")
         self.assertEqual(
@@ -120,6 +123,40 @@ class TestObsCards(unittest.TestCase):
         self.assertEqual(cards["PROCCOMM"], "a" * 12)
         self.assertEqual(cards["ASTREF"], "GAIA-DR4")
         self.assertEqual(tool_version("no_such_binary_xyz"), "unknown")
+
+    def test_tool_sha256(self):
+        import hashlib
+
+        path = os.path.join(self._tmp.name, "fake_tool")
+        with open(path, "wb") as f:
+            f.write(b"#!/bin/sh\necho tool\n")
+        os.chmod(path, 0o755)
+        tool_sha256.cache_clear()
+        self.addCleanup(tool_sha256.cache_clear)
+        with open(path, "rb") as f:
+            expected = hashlib.sha256(f.read()).hexdigest()
+        self.assertEqual(tool_sha256(path), expected)
+        with self.assertLogs("vircampype.tools.productmeta", "WARNING"):
+            self.assertEqual(tool_sha256("no_such_binary_xyz"), "unknown")
+
+    def test_provenance_sha_cards_are_valid(self):
+        setup = make_test_setup(self._tmp.name)
+        # Distinct digest per binary, so a swapped tool-to-key mapping is caught
+        bins = {
+            setup.bin_sex: "SEXSHA",
+            setup.bin_scamp: "SCAMPSHA",
+            setup.bin_swarp: "SWARPSHA",
+            setup.bin_psfex: "PSFEXSHA",
+        }
+        digest = {b: f"{i:x}" * 64 for i, b in enumerate(bins, start=1)}
+        with unittest.mock.patch(
+            "vircampype.tools.productmeta.tool_sha256", side_effect=digest.get
+        ):
+            cards = provenance_cards(setup)
+        shas = {k: v for k, v, _ in cards if k.endswith("SHA")}
+        self.assertEqual(shas, {key: digest[b] for b, key in bins.items()})
+        for key, value, comment in cards:  # one 80-character card each
+            _check_card(key, value, comment)
 
     def test_setup_record_written_without_tile(self):
         # The finalizer writes the setup record also for runs without a tile

@@ -18,13 +18,13 @@ RUN git clone -b feature/multi-seeing-class-star https://github.com/smeingast/se
     cd sextractor && git checkout 5cb35ce4ff49a0aab3c46c8d7682cd197d8ee7f7 && \
     ./autogen.sh && ./configure --enable-openblas && make -j"$(nproc)" && make install && \
     cd /root && git clone https://github.com/astromatic/scamp.git && \
-    cd scamp && ./autogen.sh && ./configure --enable-openblas --enable-plplot && make -j"$(nproc)" && make install && \
+    cd scamp && git checkout 83475300f2ce5a1647c78d2899c92b10f8a61c4d && ./autogen.sh && ./configure --enable-openblas --enable-plplot && make -j"$(nproc)" && make install && \
     cd /root && git clone https://github.com/astromatic/psfex.git && \
-    cd psfex && ./autogen.sh && ./configure --enable-openblas --enable-plplot && make -j"$(nproc)" && make install && \
+    cd psfex && git checkout 25a586d16ba02d7ac06956e64d4e60ab85ed276c && ./autogen.sh && ./configure --enable-openblas --enable-plplot && make -j"$(nproc)" && make install && \
     cd /root && git clone https://github.com/astromatic/skymaker.git && \
-    cd skymaker && ./autogen.sh && CFLAGS="-O2 -std=gnu17" ./configure && make -j"$(nproc)" && make install && \
+    cd skymaker && git checkout 534967bae04f1bdd305836f04eea1d3ae1d59d9c && ./autogen.sh && CFLAGS="-O2 -std=gnu17" ./configure && make -j"$(nproc)" && make install && \
     cd /root && git clone https://github.com/astromatic/swarp.git && \
-    cd swarp && ./autogen.sh && ./configure && make -j"$(nproc)" && make install && \
+    cd swarp && git checkout 2f7e8b62a2ff78fa1dbd5d964cca7467f6e1966e && ./autogen.sh && ./configure && make -j"$(nproc)" && make install && \
     cd /root && rm -rf sextractor scamp psfex skymaker swarp && \
     (find /usr/local/bin -type f -executable -exec strip {} + 2>/dev/null || true) && \
     (find /usr/local/lib -name '*.so*' -exec strip --strip-unneeded {} + 2>/dev/null || true) && \

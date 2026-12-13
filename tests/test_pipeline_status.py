@@ -4,6 +4,7 @@ import pickle
 import unittest
 from tempfile import NamedTemporaryFile
 
+from vircampype.pipeline.errors import PipelineValueError
 from vircampype.pipeline.status import (
     _PAWPRINT_STEPS,
     _SCIENCE_PREFIX,
@@ -11,6 +12,8 @@ from vircampype.pipeline.status import (
     _TAIL,
     _TILE_STEPS,
     PipelineStatus,
+    _running_version,
+    check_status_version,
 )
 
 
@@ -74,7 +77,9 @@ class TestPipelineStatus(unittest.TestCase):
 
     def test_load_drops_phase3(self):
         with NamedTemporaryFile(delete=False) as f:
-            pickle.dump({"phase3": True, "master_bpm": True}, f)
+            pickle.dump(
+                {"phase3": True, "master_bpm": True, "version": _running_version()}, f
+            )
         try:
             status = PipelineStatus()
             with self.assertLogs("vircampype.pipeline.status", "WARNING"):
@@ -86,12 +91,60 @@ class TestPipelineStatus(unittest.TestCase):
 
     def test_load_unknown_key_raises(self):
         with NamedTemporaryFile(delete=False) as f:
-            pickle.dump({"bogus": True}, f)
+            pickle.dump({"bogus": True, "version": _running_version()}, f)
         try:
             with self.assertRaises(ValueError):
                 PipelineStatus().load(f.name)
         finally:
             os.remove(f.name)
+
+    def test_save_records_version(self):
+        with NamedTemporaryFile(delete=False) as f:
+            PipelineStatus(master_bpm=True).save(f.name)
+        try:
+            with open(f.name, "rb") as stream:
+                self.assertEqual(pickle.load(stream)["version"], _running_version())
+            self.assertNotIn("version", PipelineStatus().dict)
+        finally:
+            os.remove(f.name)
+
+    def test_load_refuses_other_or_missing_version(self):
+        # A pre-3.3 pickle (plain flags, no version) and one from another release
+        for extra, started in (
+            ({}, "a version before 3.3"),
+            ({"version": "1.0"}, "v1.0"),
+        ):
+            with NamedTemporaryFile(delete=False) as f:
+                pickle.dump({"master_bpm": True, "photometry_tile": True, **extra}, f)
+            try:
+                with self.assertRaisesRegex(PipelineValueError, "--reset all") as ctx:
+                    PipelineStatus().load(f.name)
+                self.assertIn(f"run started with {started}", str(ctx.exception))
+            finally:
+                os.remove(f.name)
+
+    def test_reset_checks_version(self):
+        with NamedTemporaryFile(delete=False) as f:
+            pickle.dump({"master_bpm": True}, f)  # pre-3.3: no version
+        try:
+            with self.assertRaisesRegex(PipelineValueError, "--reset all"):
+                check_status_version(f.name)
+            PipelineStatus(master_bpm=True).save(f.name)
+            check_status_version(f.name)  # same version passes
+            with open(f.name, "wb") as stream:
+                stream.write(b"corrupt")
+            with self.assertLogs("vircampype.pipeline.status", "WARNING"):
+                check_status_version(f.name)  # unreadable: reset recovers
+        finally:
+            os.remove(f.name)
+        check_status_version(f.name)  # no status file
+
+    def test_major_minor(self):
+        import vircampype
+
+        self.assertEqual(
+            _running_version(), ".".join(vircampype.__version__.split(".")[:2])
+        )
 
     def test_reset_from_prefix(self):
         status = self._all_true()

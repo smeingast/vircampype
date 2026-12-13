@@ -16,7 +16,7 @@ from vircampype.fits.images.common import FitsImages
 from vircampype.pipeline.errors import PipelineFileNotFoundError, PipelineValueError
 from vircampype.pipeline.logsetup import configure_logging, get_logger
 from vircampype.pipeline.setup import Setup
-from vircampype.pipeline.status import PipelineStatus
+from vircampype.pipeline.status import PipelineStatus, check_status_version
 from vircampype.tools.astromatic import (
     check_ahead_gaia,
     verify_sextractor_multi_seeing,
@@ -139,6 +139,7 @@ class Pipeline:
         # corrupted pipeline_status.p never blocks recovery)
         self.path_status = os.path.join(self.setup.folders["temp"], "pipeline_status.p")
         if reset_status:
+            check_status_version(self.path_status)
             self.reset_status()
             self.log.info("Pipeline status has been reset.")
         else:
@@ -1230,6 +1231,8 @@ class Pipeline:
     @pipeline_step("photometry_pawprints", message="PAWPRINT PHOTOMETRY")
     def photometry_pawprints(self):
         """Extract and photometrically calibrate pawprint source catalogs."""
+        # FWHM catalogs give SEEING_FWHM of the full run (reused by the classification)
+        self.resampled.sextractor(preset="fwhm")
         self.resampled.sextractor(preset="full")
         self.sources_resampled_full.calibrate_photometry()
 
@@ -1240,6 +1243,8 @@ class Pipeline:
         Writes PHOTZP, PHOTZPER, PHOTSYS, ABMAGLIM, ABMAGSAT, PSF_FWHM and ELLIPTIC
         into every stack extension and FLUXCAL into the stack primaries.
         """
+        # FWHM catalogs give SEEING_FWHM of the full run (reused by the classification)
+        self.stacks.sextractor(preset="fwhm")
         self.stacks.sextractor(preset="full")
         self.sources_stacks_full.calibrate_photometry()
         self.sources_stacks_cal.write_photometric_cards(self.stacks)
@@ -1280,6 +1285,7 @@ class Pipeline:
 
         path_cat = self.tile.paths_source_tables(preset="full")[0]
         reuse = os.path.isfile(path_cat) and not self.setup.overwrite
+        self._check_tile_catalog_orphans()
         if reuse:
             capped = "WINPSMAP" in fits.getheader(path_cat, 0)
             if capped != self.setup.sex_winpos_cap:
@@ -1289,6 +1295,15 @@ class Pipeline:
                     "the products derived from it) or set overwrite",
                     logger=self.log,
                 )
+        # FWHM catalogs give SEEING_FWHM of the full run (reused by the classification)
+        # and the reference weight of the tile gain GAINREF; the tile's is always
+        # rebuilt so that R matches the current tile and settings
+        try:
+            os.remove(self.tile.paths_source_tables(preset="fwhm")[0])
+        except FileNotFoundError:
+            pass
+        self.tile.sextractor(preset="fwhm")
+        self._write_tile_gainref(path_reused=path_cat if reuse else None)
         if self.setup.sex_winpos_cap and not reuse:
             path_map = self._build_winsig_map()
             self.tile.sextractor(preset="full", winpos_sigmap=[path_map])
@@ -1301,6 +1316,132 @@ class Pipeline:
             self.tile.sextractor(preset="full")
         self.sources_tile_full.calibrate_photometry()
         self.sources_tile_cal.write_photometric_cards(self.tile)
+
+    def _check_tile_catalog_orphans(self):
+        """Without overwrite, products derived from an earlier full catalog would be
+        reused with a new one: raise if they exist while the full catalog is missing."""
+        path_cat = self.tile.paths_source_tables(preset="full")[0]
+        if os.path.isfile(path_cat) or self.setup.overwrite:
+            return
+        orphans = [p for p in self._tile_catalog_dependents() if os.path.isfile(p)]
+        if orphans:
+            raise PipelineValueError(
+                f"{path_cat} is missing but products derived from an earlier one exist: "
+                f"delete {', '.join(orphans)} and rerun",
+                logger=self.log,
+            )
+
+    def _tile_catalog_dependents(self) -> list[str]:
+        """Tile products derived from the full catalog (``<name>.full.fits.tab``)."""
+        base = self.setup.path_coadd.removesuffix(".fits")
+        return [
+            f"{base}.full.fits.ctab",
+            f"{base}.full.fits.ctab.stats",
+            f"{base}.cs.fits.tab",
+            self.setup.path_coadd_sources,
+        ]
+
+    def _write_tile_gainref(self, path_reused: str | None = None) -> float:
+        """Write GAINREF = K * R into the tile header (gain at SExtractor's reference
+        weight, used as GAIN_KEY by the tile full and class_star runs) and return it.
+
+        K is the gain per unit weight from the resampled pawprints, the exposure map
+        and the weight; R comes from the tile 'fwhm' catalog, whose background and
+        weight settings must equal those of the full run (MAP_WEIGHT, RESCALE_WEIGHTS
+        Y, WEIGHT_GAIN Y). SWarp's GAIN stays. A full catalog about to be reused
+        (``path_reused``) must have been extracted with this gain; otherwise it raises,
+        naming the catalog products to delete, and the tile stays untouched.
+        """
+        from vircampype.fits.images.sky import Tile
+        from vircampype.tools.gainref import (
+            GAINREF_COMMENT,
+            check_catalog_gain,
+            gain_per_second,
+            gain_per_weight,
+            positive_card,
+            reference_weight,
+            sextractor_options,
+        )
+        from vircampype.tools.productmeta import set_cards
+
+        if self.setup.sex_detection_image_path is not None:
+            raise PipelineValueError(
+                "The tile GAINREF does not support a SExtractor detection image "
+                "(sex_detection_image_path) in 3.3",
+                logger=self.log,
+            )
+        tile = self.tile
+        cmd_fwhm = tile.sextractor(preset="fwhm", return_cmds=True, silent=True)[0]
+        # The full command before GAINREF exists (only its other settings matter)
+        probe = Tile(setup=self.setup, file_paths=tile.paths_full)
+        probe.use_gainref = False
+        cmd_full = probe.sextractor(preset="full", return_cmds=True, silent=True)[0]
+        opts_fwhm, opts_full = (
+            sextractor_options(cmd_fwhm),
+            sextractor_options(cmd_full),
+        )
+        for key in (
+            "BACK_SIZE",
+            "BACK_FILTERSIZE",
+            "BACK_TYPE",
+            "WEIGHT_TYPE",
+            "RESCALE_WEIGHTS",
+            "WEIGHT_GAIN",
+            "WEIGHT_IMAGE",
+        ):
+            if opts_fwhm.get(key) is None or opts_fwhm.get(key) != opts_full.get(key):
+                raise PipelineValueError(
+                    f"{key} differs between the tile fwhm ({opts_fwhm.get(key)}) and "
+                    f"full ({opts_full.get(key)}) runs of {tile.paths_full[0]}",
+                    logger=self.log,
+                )
+        # GAINREF = K * R holds for MAP_WEIGHT with gain modulated by the weights
+        for key, value in (
+            ("WEIGHT_TYPE", "MAP_WEIGHT"),
+            ("RESCALE_WEIGHTS", "Y"),
+            ("WEIGHT_GAIN", "Y"),
+        ):
+            if opts_full.get(key) != value:
+                raise PipelineValueError(
+                    f"Tile GAINREF needs {key} {value}, the full run of "
+                    f"{tile.paths_full[0]} has {opts_full.get(key)}",
+                    logger=self.log,
+                )
+
+        resampled = self.resampled
+        kw = self.setup.keywords
+        rate = gain_per_second(
+            paths=resampled.paths_full,
+            headers_primary=resampled.headers_primary,
+            headers_data=resampled.headers_data,
+            key_gain=kw.gain,
+            key_dit=kw.dit,
+            key_ndit=kw.ndit,
+        )
+        k = gain_per_weight(
+            path_expmap=self.setup.path_coadd_expmap,
+            path_weight=tile.paths_weights[0],
+            rate=rate,
+        )
+        r = reference_weight(tile.paths_source_tables(preset="fwhm")[0])
+        gainref = k * r
+        if not (math.isfinite(gainref) and gainref > 0):
+            raise PipelineValueError(
+                f"Invalid GAINREF {gainref} for {tile.paths_full[0]}", logger=self.log
+            )
+        hdu = tile.iter_data_hdu[0][0]
+        gain_swarp = positive_card(tile.headers_data[0][0], kw.gain, tile.paths_full[0])
+        if path_reused is not None:
+            check_catalog_gain(
+                path_reused, gainref, dependents=self._tile_catalog_dependents()
+            )
+        set_cards(tile.paths_full[0], [("GAINREF", gainref, GAINREF_COMMENT)], hdu=hdu)
+        self.log.info(
+            f"Tile GAINREF {gainref:.3f} = K {k:.3f} x R {r:.6f} (gain per second "
+            f"{rate:.4f}); SWarp GAIN {gain_swarp:.3f}, GAIN/GAINREF "
+            f"{gain_swarp / gainref:.3f}"
+        )
+        return gainref
 
     def _build_winsig_map(self) -> str:
         """SExtractor map of the local stellar window sigma for the tile (WIN cap).

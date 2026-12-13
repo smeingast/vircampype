@@ -765,6 +765,8 @@ class TestSourceList(unittest.TestCase):
             os.remove(paths["sources"])
             path = os.path.join(folder, "tiny.sources.fits")
             tile_header = fits.getheader(paths["tile"], 0)
+            for key in ("SEXSHA", "SCAMPSHA", "SWARPSHA", "PSFEXSHA"):
+                tile_header.set(key, "0123456789abcdef" * 4, "")
             write_source_list(
                 _sources(),
                 path,
@@ -782,6 +784,8 @@ class TestSourceList(unittest.TestCase):
                 for key in ("EQUINOX", "RADESYS", "PROV1", "PHOTIERR"):
                     self.assertIn(key, primary)
                 self.assertEqual(primary["ASTREF"], "GAIA-DR4")
+                for key in ("SEXSHA", "SCAMPSHA", "SWARPSHA", "PSFEXSHA"):
+                    self.assertEqual(primary[key], "0123456789abcdef" * 4)
                 self.assertNotIn("HIERARCH ESO INS FILT1 NAME", primary)
                 self.assertEqual(primary["PROV1"], "tiny.fits")
                 for header in (primary, table):

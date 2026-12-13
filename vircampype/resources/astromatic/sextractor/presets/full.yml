@@ -7,7 +7,7 @@ PARAMETERS_NAME:  default.param  # name of the file containing catalog contents
 
 DETECT_TYPE:      CCD            # CCD (linear) or PHOTO (with gamma correction)
 DETECT_MINAREA:   3              # min. # of pixels above threshold
-DETECT_MAXAREA:   10000              # max. # of pixels above threshold (0=unlimited)
+DETECT_MAXAREA:   500000             # max. # of pixels above threshold (0=unlimited)
 THRESH_TYPE:      RELATIVE       # threshold type: RELATIVE (in sigmas)
                                  # or ABSOLUTE (in ADUs)
 DETECT_THRESH:    1.5            # <sigmas> or <threshold>,<ZP> in mag.arcsec-2
@@ -92,9 +92,9 @@ CHECKIMAGE_NAME:  check.fits     # Filename for the check-image
 
 #--------------------- Memory (change with caution!) -------------------------
 
-MEMORY_OBJSTACK:  3000           # number of objects in stack
-MEMORY_PIXSTACK:  300000         # number of pixels in stack
-MEMORY_BUFSIZE:   1024           # number of lines in buffer
+MEMORY_OBJSTACK:  20000          # number of objects in stack
+MEMORY_PIXSTACK:  2000000        # number of pixels in stack
+MEMORY_BUFSIZE:   2048           # number of lines in buffer
 
 #------------------------------- ASSOCiation ---------------------------------
 

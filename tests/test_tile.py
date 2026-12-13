@@ -12,9 +12,11 @@ from astropy.io import fits
 
 from tests.test_cube import make_test_setup
 from tests.test_sdpcheck import make_products
+from tests.test_sextractor_presets import _fwhm_table, _write_ldac
 from vircampype.fits.images.sky import SkyImagesResampled, Stacks, Tile
 from vircampype.pipeline.errors import PipelineFileNotFoundError, PipelineValueError
 from vircampype.tools.astromatic import AstromaticSetup
+from vircampype.tools.productmeta import set_cards
 
 
 class TestTile(unittest.TestCase):
@@ -59,6 +61,7 @@ class TestTile(unittest.TestCase):
     def test_tile_sextractor_command(self):
         tile = self._make_tile()
         path_map = self.path.removesuffix(".fits") + ".satmap.fits"
+        set_cards(self.path, [("GAINREF", 50.0, "Gain at R")])
         with patch.object(
             AstromaticSetup,
             "bin",
@@ -68,6 +71,7 @@ class TestTile(unittest.TestCase):
             with self.assertRaisesRegex(PipelineFileNotFoundError, "Saturation map"):
                 tile.sextractor(preset="full", return_cmds=True, silent=True)
         fits.PrimaryHDU(np.zeros((8, 8), np.uint8)).writeto(path_map)
+        _write_ldac(tile.paths_source_tables(preset="fwhm")[0], _fwhm_table([4.0], [0]))
         with patch.object(
             AstromaticSetup,
             "bin",

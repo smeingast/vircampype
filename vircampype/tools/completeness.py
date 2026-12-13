@@ -20,7 +20,6 @@ from vircampype.tools.astromatic import PSFExSetup, SextractorSetup, SkymakerSet
 from vircampype.tools.messaging import message_calibration, print_message
 from vircampype.tools.productmeta import Card, set_cards
 from vircampype.tools.systemtools import (
-    read_yml,
     remove_file,
     run_command_shell,
     run_commands_shell_parallel,
@@ -389,6 +388,38 @@ def _fit_completeness(
     return fit_params, comp90, comp50
 
 
+# Keys of the 'full' preset the completeness runs set themselves (on the command
+# line or as their own outputs); every other setting comes from 'full'
+_COMPLETENESS_SEX_SKIP = [
+    "catalog_name",
+    "weight_image",
+    "weight_type",
+    "gain_key",
+    "satur_key",
+    "starnnw_name",
+    "phot_apertures",
+]
+
+
+def completeness_sextractor_config(setup) -> str:
+    """SExtractor options of the completeness detection runs.
+
+    Detection, deblending, cleaning, background and memory settings are those of
+    the 'full' preset (the tile source catalog), with the same command-line
+    filter and background mesh; only the outputs differ.
+    """
+    sxs = SextractorSetup(setup=setup)
+    return yml2config(
+        path_yml=sxs.path_yml(preset="full"),
+        skip=_COMPLETENESS_SEX_SKIP,
+        filter_name=sxs.default_filter,
+        parameters_name=sxs.path_param(preset="completeness"),
+        back_size=setup.sex_back_size,
+        back_filtersize=setup.sex_back_filtersize,
+        verbose_type="QUIET",
+    )
+
+
 def measure_completeness(
     tile_info: dict,
     setup,
@@ -477,38 +508,8 @@ def measure_completeness(
     sxs = SextractorSetup(setup=setup)
     skm = SkymakerSetup(setup=setup)
 
-    # Read detection parameters from the 'full' preset so completeness
-    # uses the same thresholds as the tile source catalog.
-    _det_keys = [
-        "DETECT_THRESH",
-        "DETECT_MINAREA",
-        "DETECT_MAXAREA",
-        "ANALYSIS_THRESH",
-        "DEBLEND_NTHRESH",
-        "DEBLEND_MINCONT",
-    ]
-    full_cfg = read_yml(sxs.path_yml(preset="full"))
-    det_overrides = {
-        k.lower(): v for k, v in full_cfg.items() if k.upper() in _det_keys
-    }
-
     # SExtractor config for detection
-    sex_config = yml2config(
-        path_yml=sxs.path_yml(preset="completeness"),
-        skip=[
-            "catalog_name",
-            "weight_image",
-            "weight_type",
-            "gain_key",
-            "satur_key",
-            "starnnw_name",
-        ],
-        filter_name=sxs.default_filter,
-        parameters_name=sxs.path_param(preset="completeness"),
-        back_size=setup.sex_back_size,
-        back_filtersize=setup.sex_back_filtersize,
-        **det_overrides,
-    )
+    sex_config = completeness_sextractor_config(setup)
 
     # SkyMaker config
     sky_config = yml2config(

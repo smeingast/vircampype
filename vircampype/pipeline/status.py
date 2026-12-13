@@ -3,7 +3,44 @@ import logging
 import os
 import pickle
 
+from vircampype.pipeline.errors import PipelineValueError
+
 log = logging.getLogger(__name__)
+
+
+def _running_version() -> str:
+    """major.minor of the running vircampype (recorded in the saved status)."""
+    import vircampype
+
+    return ".".join(vircampype.__version__.split(".")[:2])
+
+
+def _check_version(path: str, version: str | None) -> None:
+    """Raise unless a status file's version is the running major.minor."""
+    if version != _running_version():
+        started = f"v{version}" if version else "a version before 3.3"
+        raise PipelineValueError(
+            f"{path}: run started with {started}; process with "
+            f"{_running_version()} only from a clean setup (--reset all)",
+            logger=log,
+        )
+
+
+def check_status_version(path: str) -> None:
+    """Version check of an existing status file before a progress reset, which would
+    otherwise reuse the products of another version. No file, or an unreadable one
+    (reset recovers from a corrupted status), passes."""
+    try:
+        with open(path, "rb") as f:
+            status = pickle.load(f)
+    except FileNotFoundError:
+        return
+    except (OSError, EOFError, pickle.UnpicklingError) as e:
+        log.warning(f"Unreadable pipeline status {path} ({e}); resetting it")
+        return
+    if isinstance(status, dict):
+        _check_version(path, status.get("version"))
+
 
 # Order follows Pipeline.process_science and must be kept in sync with it
 _SCIENCE_PREFIX = (
@@ -251,7 +288,8 @@ class PipelineStatus:
 
     def save(self, path: str):
         """
-        Saves the current instance's status dictionary to a file.
+        Saves the current instance's status dictionary, with the pipeline version
+        (major.minor) under the key ``version``, to a file.
 
         Parameters
         ----------
@@ -262,7 +300,9 @@ class PipelineStatus:
         part = f"{path}.{os.getpid()}.part"
         try:
             with open(part, "wb") as f:
-                pickle.dump(dataclasses.asdict(self), f)
+                pickle.dump(
+                    {**dataclasses.asdict(self), "version": _running_version()}, f
+                )
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(part, path)
@@ -281,12 +321,16 @@ class PipelineStatus:
 
         Raises
         ------
+        PipelineValueError
+            If the run was started with another pipeline version (major.minor), or
+            before versions were recorded (pre-3.3).
         ValueError
             If loaded file contains keys that are not in the dataclass fields.
 
         """
         with open(path, "rb") as f:
             status = pickle.load(f)
+        _check_version(path, status.pop("version", None))
         if "phase3" in status:
             log.warning("Dropping removed pipeline status key 'phase3'")
             del status["phase3"]

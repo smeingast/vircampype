@@ -153,3 +153,28 @@ class TestMoveFile(unittest.TestCase):
             with open(dst) as f:
                 self.assertEqual(f.read(), "data")
             self.assertTrue(os.path.exists(src))  # caller removes the temp file
+
+
+class TestYml2Config(unittest.TestCase):
+    """Empty YML values are left out (no literal "None"); the word NONE stays."""
+
+    def test_empty_values_dropped(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = os.path.join(temp_dir, "preset.yml")
+            with open(path, "w") as f:
+                f.write(
+                    "FILTER_THRESH:\n"
+                    'WEIGHT_THRESH: ""\n'
+                    "CHECKIMAGE_TYPE: NONE\n"
+                    "WEIGHT_IMAGE: None\n"
+                    "HEADER_NAME:\n"
+                    "DETECT_THRESH: 1.5\n"
+                )
+            self.assertEqual(
+                yml2config(path),
+                "-CHECKIMAGE_TYPE NONE -WEIGHT_IMAGE None -DETECT_THRESH 1.5 ",
+            )
+            # A kwargs override still sets an empty key
+            self.assertIn(
+                "-HEADER_NAME a.head ", yml2config(path, header_name="a.head")
+            )

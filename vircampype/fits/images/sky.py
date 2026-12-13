@@ -264,6 +264,9 @@ def _apply_illumcorr_one_file(idx_file, files, illumcor, sourcemasks):
 class SkyImages(FitsImages):
     """Base class for on-sky FITS images with WCS, footprint, and SExtractor support."""
 
+    # GAIN_KEY GAINREF for the full and class_star runs (tiles only)
+    use_gainref = False
+
     def __init__(self, setup, file_paths=None):
         super(SkyImages, self).__init__(setup=setup, file_paths=file_paths)
 
@@ -462,12 +465,28 @@ class SkyImages(FitsImages):
             f"({len(self) - len(indices_to_process)} skipped as existing)"
         )
 
-        # Set some common variables
+        # The tile's full and class_star runs use the gain at SExtractor's reference
+        # weight (GAINREF, written by Pipeline.photometry_tile); a missing, non-finite
+        # or non-positive card fails (SExtractor would silently use -GAIN 0)
+        use_gainref = self.use_gainref and preset in ("full", "class_star")
+        if use_gainref:
+            from vircampype.tools.gainref import positive_card
+
+            for i in indices_to_process:
+                hdu = self.iter_data_hdu[i][0]
+                positive_card(
+                    fits.getheader(self.paths_full[i], hdu),
+                    "GAINREF",
+                    f"{self.paths_full[i]} [HDU {hdu}]",
+                )
+
+        # Set some common variables; class_star runs with the 'full' settings and
+        # differs only in its outputs
         kwargs_yml = dict(
-            path_yml=sxs.path_yml(preset=preset),
+            path_yml=sxs.path_yml(preset="full" if preset == "class_star" else preset),
             filter_name=sxs.default_filter,
             parameters_name=sxs.path_param(preset=preset),
-            gain_key=self.setup.keywords.gain,
+            gain_key="GAINREF" if use_gainref else self.setup.keywords.gain,
             satur_key=self.setup.keywords.saturate,
             back_size=self.setup.sex_back_size,
             back_filtersize=self.setup.sex_back_filtersize,
@@ -497,10 +516,10 @@ class SkyImages(FitsImages):
         elif preset == "full":
             ss = yml2config(
                 phot_apertures=",".join([str(ap) for ap in self.setup.apertures]),
-                seeing_fwhm=2.5,
-                # FLAG_IMAGE/FLAG_TYPE come per image from the saturation map below
+                # FLAG_IMAGE/FLAG_TYPE (saturation map) and SEEING_FWHM (measured)
+                # come per image below
                 skip=["catalog_name", "weight_image", "starnnw_name"]
-                + ["flag_image", "flag_type"]
+                + ["flag_image", "flag_type", "seeing_fwhm"]
                 + list(kwargs.keys()),
                 **kwargs_yml,
             )
@@ -519,7 +538,8 @@ class SkyImages(FitsImages):
 
         # Construct commands for source extraction. 'full' catalogs flag saturated
         # sources from the saturation map of each image (IMAFLAGS_ISO = the largest
-        # number of saturated input exposures under a source)
+        # number of saturated input exposures under a source) and use the measured
+        # median FWHM of each image as SEEING_FWHM
         master_weight_paths = self.paths_sextractor_weights
         flag_args = {i: "" for i in indices_to_process}
         if preset == "full":
@@ -529,7 +549,10 @@ class SkyImages(FitsImages):
                     raise PipelineFileNotFoundError(
                         f"Saturation map not found: {path_map}", logger=log
                     )
-                flag_args[i] = f"-FLAG_IMAGE {path_map} -FLAG_TYPE MAX "
+                flag_args[i] = (
+                    f"-FLAG_IMAGE {path_map} -FLAG_TYPE MAX "
+                    f"-SEEING_FWHM {self._median_fwhm_arcsec(i):.3f} "
+                )
         cmds = [
             (
                 f"{sxs.bin} -c {sxs.default_config} {self.paths_sextractor[i]} "
@@ -600,6 +623,17 @@ class SkyImages(FitsImages):
             for temp_path in paths_tables_sex:
                 remove_file(temp_path)
 
+        # Report SExtractor memory overflows in the new 'full' catalogs
+        if preset == "full":
+            for path_cat in path_tables_clean:
+                n_deblend, n_extract = count_overflow_flags(path_cat)
+                if n_deblend > 0 or n_extract > 0:
+                    log.warning(
+                        f"SExtractor memory overflow in {path_cat}: {n_deblend} "
+                        f"sources with FLAGS & 64 (deblending), {n_extract} with "
+                        f"FLAGS & 128 (extraction)"
+                    )
+
         # Print time
         if not silent:
             elapsed = time.time() - tstart
@@ -627,6 +661,35 @@ class SkyImages(FitsImages):
 
         # Return Table instance
         return cls(setup=self.setup, file_paths=self.paths_source_tables(preset=preset))
+
+    def _median_fwhm_arcsec(self, idx_file) -> float:
+        """Median stellar FWHM (arcsec) of an image from its 'fwhm' preset catalog.
+
+        Median FWHM_IMAGE of the cleaned sources (as in
+        ``build_class_star_library``) times the pixel scale from the WCS of the
+        image's first data HDU (mean of both axes). Raises if the catalog is missing
+        or has no clean sources.
+        """
+        from astropy.wcs.utils import proj_plane_pixel_scales
+
+        from vircampype.fits.tables.sextractor import SextractorCatalogs
+
+        path_cat = self.paths_source_tables(preset="fwhm")[idx_file]
+        if not os.path.isfile(path_cat):
+            raise PipelineFileNotFoundError(f"FWHM catalog not found: {path_cat}")
+        tables = SextractorCatalogs(setup=self.setup, file_paths=[path_cat])
+        fwhms = np.array(
+            flat_list(
+                [clean_source_table(t)["FWHM_IMAGE"] for t in tables.file2table(0)]
+            )
+        )
+        if fwhms.size == 0:
+            raise PipelineValueError(f"No clean sources in FWHM catalog {path_cat}")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", FITSFixedWarning)
+            wcs = WCS(self.headers_data[idx_file][0])
+        pixel_scale = float(np.mean(proj_plane_pixel_scales(wcs))) * 3600
+        return float(np.median(fwhms)) * pixel_scale
 
     def _winpos_sigmap_option(self, idx_file) -> str:
         """SExtractor option for the WIN window cap of a class_star run ("" = none).
@@ -723,7 +786,7 @@ class SkyImages(FitsImages):
             fwhm_str = ",".join(f"{f:0.3f}" for f in fwhm_range)
 
             # Get SExtractor command for this file (no seeing_fwhm kwarg — it's
-            # skipped from the class_star YAML preset, so we append it manually.
+            # skipped for the class_star run, so we append it manually.
             # We can't use kwargs because strings support indexing without raising
             # IndexError, breaking the try/except pattern in sextractor().)
             cmd = self.sextractor(
@@ -2960,10 +3023,13 @@ class SkyImagesResampled(SkyImagesProcessed):
                 )
 
                 # Run Swarp in bash (only bash understand the [ext] options,
-                # zsh does not)
-                run_command_shell(
-                    cmd=cmd, shell="bash", silent=True, raise_on_error=True
-                )
+                # zsh does not); SWarp empties its swap dir, we remove it
+                try:
+                    run_command_shell(
+                        cmd=cmd, shell="bash", silent=True, raise_on_error=True
+                    )
+                finally:
+                    shutil.rmtree(swap_dir, ignore_errors=True)
 
                 # Modify FITS header of combined image
                 with fits.open(paths_temp_stacks[-1], mode="update") as hdul:
@@ -3959,10 +4025,14 @@ class SkyImagesResampled(SkyImagesProcessed):
                     f"-c {sws.default_config} {ss}"
                 )
 
-                # Run Swarp in bash (zsh does not understand the [ext] options)
-                run_command_shell(
-                    cmd=cmd, shell="bash", silent=True, raise_on_error=True
-                )
+                # Run Swarp in bash (zsh does not understand the [ext] options);
+                # SWarp empties its swap dir, we remove it
+                try:
+                    run_command_shell(
+                        cmd=cmd, shell="bash", silent=True, raise_on_error=True
+                    )
+                finally:
+                    shutil.rmtree(swap_dir, ignore_errors=True)
 
             # Create MEF image. paths_temp_stacks is already in detector order;
             # do NOT sort it -- the temp names are random UUIDs, so sorting would
@@ -4070,14 +4140,20 @@ class SkyImagesResampled(SkyImagesProcessed):
         # Construct commands for source extraction
         cmd = f"{sws.bin} @{path_temp_images} -c {sws.default_config} {ss}"
 
-        # Run Swarp (percentage bar from the growing output files)
-        run_command_shell(
-            cmd=cmd,
-            silent=True,
-            label=f"Coadding {os.path.basename(outpath_final)}",
-            raise_on_error=True,
-            **_swarp_progress_kwargs(self.setup, [outpath_temp, outpath_temp_weight]),
-        )
+        # Run Swarp (percentage bar from the growing output files); SWarp empties
+        # its swap dir, we remove it
+        try:
+            run_command_shell(
+                cmd=cmd,
+                silent=True,
+                label=f"Coadding {os.path.basename(outpath_final)}",
+                raise_on_error=True,
+                **_swarp_progress_kwargs(
+                    self.setup, [outpath_temp, outpath_temp_weight]
+                ),
+            )
+        finally:
+            shutil.rmtree(swap_dir, ignore_errors=True)
 
         # Move temp to final
         shutil.move(outpath_temp, outpath_final)
@@ -4124,6 +4200,8 @@ class Pawprints(SkyImages):
 
 class Tile(SkyImages):
     """Deep coadd tile combining all offset positions."""
+
+    use_gainref = True
 
     def __init__(self, setup, file_paths=None):
         super(Tile, self).__init__(setup=setup, file_paths=file_paths)

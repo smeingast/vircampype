@@ -183,6 +183,7 @@ def _run_pipeline(
 ) -> None:
     from vircampype.pipeline.main import Pipeline
     from vircampype.pipeline.setup import Setup
+    from vircampype.pipeline.status import check_status_version
     from vircampype.tools.systemtools import remove_directory, remove_file
 
     log = logging.getLogger(__name__)
@@ -237,6 +238,8 @@ def _run_pipeline(
 
         if reset == "progress":
             temp_dir = _validate_reset_temp_dir(cfg)
+            # Resetting would reuse the products of another version on disk
+            check_status_version(str(temp_dir / "pipeline_status.p"))
             paths_remove = (
                 [
                     entry

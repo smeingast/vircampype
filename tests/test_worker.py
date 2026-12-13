@@ -69,5 +69,52 @@ class TestTopLevelHandler(unittest.TestCase):
             self.assertEqual(worker.main(["--sort", "foo.fits"]), 0)
 
 
+class TestResetProgressVersion(unittest.TestCase):
+    """The CLI progress reset refuses a run of another version (and keeps its files)."""
+
+    def setUp(self):
+        import os
+        import tempfile
+
+        from tests.test_cube import make_test_setup
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.setup = make_test_setup(self._tmp.name)
+        os.makedirs(self.setup.folders["temp"], exist_ok=True)
+        self.path_status = os.path.join(self.setup.folders["temp"], "pipeline_status.p")
+
+    def _reset(self):
+        with mock.patch(
+            "vircampype.pipeline.setup.Setup.load_pipeline_setup",
+            return_value=self.setup,
+        ):
+            return worker.main(["--setup", "setup.yml", "--reset", "progress"])
+
+    def test_old_status_refused(self):
+        import os
+        import pickle
+
+        from vircampype.pipeline.errors import PipelineValueError
+
+        with open(self.path_status, "wb") as f:
+            pickle.dump({"master_bpm": True}, f)  # pre-3.3: no version
+        with (
+            mock.patch("logging.Logger.critical"),
+            self.assertRaisesRegex(PipelineValueError, "--reset all"),
+        ):
+            self._reset()
+        self.assertTrue(os.path.isfile(self.path_status))
+
+    def test_same_version_resets(self):
+        import os
+
+        from vircampype.pipeline.status import PipelineStatus
+
+        PipelineStatus(master_bpm=True).save(self.path_status)
+        self.assertEqual(self._reset(), 0)
+        self.assertFalse(os.path.isfile(self.path_status))
+
+
 if __name__ == "__main__":
     unittest.main()

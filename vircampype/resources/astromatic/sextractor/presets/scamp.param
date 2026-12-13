@@ -11,6 +11,7 @@ SNR_WIN                  # Gaussian-weighted SNR
 FLUX_RADIUS              # Fraction-of-light radii                                   [pixel]
 FWHM_IMAGE               # FWHM assuming a gaussian core                             [pixel]
 ELLIPTICITY              # 1 - B_IMAGE/A_IMAGE                                      
+ELONGATION               # A_IMAGE/B_IMAGE (SCAMP's ELLIPTICITY_MAX cut reads this)
 ISOAREA_IMAGE            # Isophotal area above Analysis threshold                   [pixel**2]
 FLAGS                    # Extraction flags                                         
 FLAGS_WEIGHT             # Weighted extraction flags                                

@@ -12,11 +12,13 @@ checksums last.
 
 import datetime
 import functools
+import hashlib
 import logging
 import math
 import numbers
 import os
 import re
+import shutil
 import subprocess
 
 from astropy.io import fits
@@ -70,6 +72,21 @@ def tool_version(binary: str) -> str:
         return "unknown"
     match = re.search(r"version\s+(\S+(?:\s+\([^)]*\))?)", out.stdout + out.stderr)
     return match.group(1) if match else "unknown"
+
+
+@functools.cache
+def tool_sha256(binary: str) -> str:
+    """SHA-256 hex digest of the resolved executable of a tool, or "unknown"."""
+    path = shutil.which(binary)
+    if path is None:
+        log.warning(f"Cannot resolve executable '{binary}'; its SHA-256 is unknown")
+        return "unknown"
+    try:
+        with open(path, "rb") as f:
+            return hashlib.file_digest(f, "sha256").hexdigest()
+    except OSError as e:
+        log.warning(f"Cannot read executable {path} ({e}); its SHA-256 is unknown")
+        return "unknown"
 
 
 def _unique_or_multi(
@@ -147,13 +164,22 @@ def obs_cards(headers: list[fits.Header], setup) -> list[Card]:
 
 
 def provenance_cards(setup) -> list[Card]:
-    """Provenance: vircampype commit, Astromatic versions, astrometric reference."""
+    """Provenance: vircampype commit, Astromatic versions and executable SHA-256
+    digests, astrometric reference.
+
+    A quoted 64-character digest leaves no room for a comment in an 80-character
+    card, so the SHA cards have none (the keyword names the tool).
+    """
     return [
         ("PROCCOMM", vircampype_commit(), "vircampype git commit"),
         ("SEXVERS", tool_version(setup.bin_sex), "SExtractor version"),
         ("SCAMPVER", tool_version(setup.bin_scamp), "SCAMP version"),
         ("SWARPVER", tool_version(setup.bin_swarp), "SWarp version"),
         ("PSFEXVER", tool_version(setup.bin_psfex), "PSFEx version"),
+        ("SEXSHA", tool_sha256(setup.bin_sex), ""),
+        ("SCAMPSHA", tool_sha256(setup.bin_scamp), ""),
+        ("SWARPSHA", tool_sha256(setup.bin_swarp), ""),
+        ("PSFEXSHA", tool_sha256(setup.bin_psfex), ""),
         ("ASTREF", f"GAIA-{GAIA_RELEASE}", "Astrometric reference catalog"),
     ]
 

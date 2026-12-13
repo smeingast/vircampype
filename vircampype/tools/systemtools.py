@@ -189,7 +189,8 @@ def yml2config(path_yml: str, skip=None, **kwargs) -> str:
     Returns
     -------
     str
-        Full string constructed from YML setup.
+        Full string constructed from YML setup. Keys with an empty YML value (None
+        or "") and no kwargs override are left out, so the tool uses its default.
 
     """
 
@@ -211,10 +212,10 @@ def yml2config(path_yml: str, skip=None, **kwargs) -> str:
         if isinstance(val, str):
             val = val.replace(" ", "")
 
-        # Overwrite with kwargs
+        # Overwrite with kwargs; leave out empty values (no literal "None")
         if key in kwargs:
             s += f"-{key.upper()} {kwargs[key]} "
-        else:
+        elif val is not None and val != "":
             s += f"-{key.upper()} {val} "
 
     return s

@@ -22,6 +22,7 @@ __all__ = [
     "best_aperture_index",
     "best_aperture_magnitude",
     "clean_source_table",
+    "count_overflow_flags",
     "table2bintablehdu",
     "interpolate_classification",
     "remove_duplicates_wcs",
@@ -178,6 +179,10 @@ SOURCES_PRIMARY_KEYS = (
     "SCAMPVER",
     "SWARPVER",
     "PSFEXVER",
+    "SEXSHA",
+    "SCAMPSHA",
+    "SWARPSHA",
+    "PSFEXSHA",
     "ASTREF",
     "REFERENC",
     "SKYSQDEG",
@@ -1619,6 +1624,30 @@ def write_source_list(
         for _ in range(36):
             hdu.header.append(fits.Card(), end=True)
     hdul.writeto(path_out)
+
+
+def count_overflow_flags(path_catalog: str) -> tuple[int, int]:
+    """
+    Count sources with SExtractor memory-overflow flags in an LDAC catalog.
+
+    Parameters
+    ----------
+    path_catalog : str
+        Path to a SExtractor FITS_LDAC catalog (object tables in HDUs 2, 4, ...).
+
+    Returns
+    -------
+    tuple[int, int]
+        Number of sources with FLAGS & 64 (overflow during deblending) and with
+        FLAGS & 128 (overflow during extraction), summed over all HDUs.
+    """
+    n_deblend, n_extract = 0, 0
+    with fits.open(path_catalog) as hdul:
+        for hdu_idx in range(2, len(hdul), 2):
+            flags = np.asarray(hdul[hdu_idx].data["FLAGS"], dtype=np.int64)
+            n_deblend += int(np.count_nonzero(flags & 64))
+            n_extract += int(np.count_nonzero(flags & 128))
+    return n_deblend, n_extract
 
 
 def sextractor_nanify_bad_values(table: Table) -> None:
