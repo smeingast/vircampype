@@ -320,9 +320,12 @@ class SextractorCatalogs(SourceCatalogs):
         # Add scamp command to log
         log.info(f"Scamp command: {cmd}")
 
-        # At most two SCAMP runs per machine (parallel tiles queue here)
-        log.info("Waiting for a free scamp slot (max 2 running)...")
-        wait_for_process_slot(executable="scamp", max_running=2, timeout_s=7200)
+        # Limit concurrent SCAMP runs per machine (parallel tiles queue here)
+        max_running = self.setup.max_scamp_running
+        log.info(f"Waiting for a free scamp slot (max {max_running} running)...")
+        wait_for_process_slot(
+            executable="scamp", max_running=max_running, timeout_s=7200
+        )
 
         # Backup any previously-accepted .ahead files so a failed run restores
         # them rather than deleting accepted solutions or leaving unstamped ones.

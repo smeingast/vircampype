@@ -224,6 +224,14 @@ class TestSetupStatusWorkerAndPipeline(unittest.TestCase):
         with self.assertRaises(ValueError):
             make_test_setup(self._tmp.name, n_jobs_basic=0)
 
+        self.assertEqual(make_test_setup(self._tmp.name).max_scamp_running, 2)
+        self.assertEqual(
+            make_test_setup(self._tmp.name, max_scamp_running=4).max_scamp_running, 4
+        )
+        for bad in (0, -1, 1.5, True, "2"):
+            with self.assertRaises(ValueError):
+                make_test_setup(self._tmp.name, max_scamp_running=bad)
+
         merged = Setup.load_pipeline_setup(
             {
                 "name": "FieldA",

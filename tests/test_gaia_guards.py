@@ -623,7 +623,7 @@ class TestScampStamping(AheadCase):
         with (
             mock.patch.object(sextractor, "ScampSetup"),
             mock.patch.object(sextractor, "yml2config", return_value=""),
-            mock.patch.object(sextractor, "wait_for_process_slot"),
+            mock.patch.object(sextractor, "wait_for_process_slot") as self.slot,
             mock.patch.object(sextractor, "run_command_shell", side_effect=fake_scamp),
             mock.patch.object(sextractor.Table, "read", side_effect=read),
             mock.patch.object(
@@ -637,6 +637,9 @@ class TestScampStamping(AheadCase):
 
     def test_headers_stamped_and_cached(self):
         self.run_scamp(dict.fromkeys(self.aheads, 2))
+        self.slot.assert_called_once_with(
+            executable="scamp", max_running=self.setup.max_scamp_running, timeout_s=7200
+        )
         for path in self.aheads + [self.cached(p) for p in self.aheads]:
             headers = read_aheaders(path)
             self.assertEqual(len(headers), 2)

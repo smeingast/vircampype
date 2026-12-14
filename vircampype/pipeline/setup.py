@@ -39,6 +39,7 @@ class Setup:
     n_jobs_sex: int = 5  # Parallel jobs for SExtractor runs
     n_jobs_scamp: int | None = None  # Parallel jobs for SCAMP (None = n_jobs)
     n_jobs_swarp: int | None = None  # Parallel jobs for SWarp (None = n_jobs)
+    max_scamp_running: int = 2  # SCAMP processes allowed at once on this machine
     silent: bool = False  # Suppress terminal progress messages
     overwrite: bool = False  # Overwrite existing output files
     qc_plots: bool = True  # Generate quality control plots
@@ -457,6 +458,15 @@ class Setup:
                         f"{attr} must be a positive integer (got {val!r})"
                     )
                 setattr(self, attr, min(val, self.n_jobs))
+        if (
+            not isinstance(self.max_scamp_running, int)
+            or isinstance(self.max_scamp_running, bool)
+            or self.max_scamp_running < 1
+        ):
+            raise PipelineValueError(
+                "max_scamp_running must be a positive integer "
+                f"(got {self.max_scamp_running!r})"
+            )
 
         # Validate saturation overrides (detector number 1-16 -> positive ADU)
         if self.saturation_override is not None:
