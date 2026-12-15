@@ -189,7 +189,11 @@ class TestObsoleteKeys(unittest.TestCase):
         self.assertEqual(setup.name, "TestSetup")
 
 
+LEGACY_CONSTRUCTOR_ARGS = dict(
+    no_color=True, force_terminal=False, subprocess_strict=True
+)
 DEPRECATED = dict(
+    **LEGACY_CONSTRUCTOR_ARGS,
     build_phase3=False,
     compress_phase3=True,
     build_tile_only=True,
@@ -246,13 +250,24 @@ class TestDeprecatedKeys(unittest.TestCase):
 
     def test_removed_keys_are_not_attributes(self):
         setup = make_test_setup(self._tmp.name)
-        for key in (
-            "build_tile_only",
-            "build_public_catalog",
-            "source_classification",
-            "calibrate_pawprints",
-        ):
+        for key in DEPRECATED.keys() - LEGACY_CONSTRUCTOR_ARGS.keys():
             self.assertFalse(hasattr(setup, key), key)
+
+    def test_legacy_constructor_arguments_warn_but_are_not_recorded(self):
+        with self.assertLogs("vircampype.pipeline.setup", "WARNING") as ctx:
+            setup = Setup(**self.params, **LEGACY_CONSTRUCTOR_ARGS, file_log=False)
+        self.assertFalse(setup.file_log)
+        self.assertEqual(len(ctx.output), len(LEGACY_CONSTRUCTOR_ARGS))
+        for key in LEGACY_CONSTRUCTOR_ARGS:
+            self.assertNotIn(key, vars(setup))
+            self.assertNotIn(key, setup.to_dict)
+            self.assertTrue(any(f"'{key}' was removed" in m for m in ctx.output))
+
+    def test_clean_setup_loads_without_warnings(self):
+        with self.assertNoLogs("vircampype.pipeline.setup", "WARNING"):
+            direct = Setup.load_pipeline_setup(self.params)
+            loaded = Setup.load_pipeline_setup(self._write_yml(self.params))
+        self.assertEqual(direct.to_dict, loaded.to_dict)
 
     def test_build_phase3_true_raises(self):
         with self.assertRaises(PipelineValueError):
