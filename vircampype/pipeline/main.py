@@ -1715,7 +1715,7 @@ class Pipeline:
         photometric cards are recomputed from the existing calibrated catalogs and
         written into the images; every card but PHOTZPER must keep its value. Then
         the source lists (PHOTIERR, MAGERR, QFLG), the ZP QC plots and the QC
-        summary are rebuilt and all products are sealed again (PROCSOFT/PROCCOMM of
+        summary are deleted and built again, and all products are sealed again (PROCSOFT/PROCCOMM of
         this version, the original ones kept in ORIGSOFT/ORIGCOMM). The status,
         SExtractor, the calibrated tables, completeness, statistics and
         classification are not touched, and no pixel data are written. Safe to run
@@ -1751,30 +1751,35 @@ class Pipeline:
             f"{self.setup.photometric_error_floor}"
         )
 
+        # Photometric cards first: the source lists copy them from the images
         unchanged = ("PHOTZP", "PHOTSYS", "ABMAGLIM", "ABMAGSAT", "PSF_FWHM")
         unchanged += ("ELLIPTIC",)
+        built = []  # (catalogs, images, ZP plot)
+        if self.setup.build_pawprints:
+            built.append((self.sources_resampled_cal, self.pawprints, False))
+        if self.setup.build_stacks:
+            built.append((self.sources_stacks_cal, self.stacks, True))
+        if self.setup.build_tile:
+            built.append((self.sources_tile_cal, self.tile, True))
+        for catalogs, images, _ in built:
+            catalogs.write_photometric_cards(images, unchanged=unchanged)
+
+        # Delete what is regenerated, then build it again (a failure leaves it missing)
+        paths = [os.path.join(self.setup.folders["qc"], "qc_summary.ecsv")]
+        for catalogs, images, zp_plot in built:
+            paths += [p.replace(".fits", ".sources.fits") for p in images.paths_full]
+            if zp_plot:
+                paths += catalogs.paths_qc_plots(paths=None, prefix="zp")
+        for path in paths:
+            if os.path.isfile(path):
+                os.remove(path)
         floor = self.setup.photometric_error_floor
-        overwrite = self.setup.overwrite
-        self.setup.overwrite = True  # source lists and plots, replaced atomically
-        try:
-            if self.setup.build_pawprints:
-                catalogs, images = self.sources_resampled_cal, self.pawprints
-                catalogs.write_photometric_cards(images, unchanged=unchanged)
-                catalogs.build_public_catalog(
-                    photerr_internal=floor, paths_images=images.paths_full
-                )
-            if self.setup.build_stacks:
-                catalogs = self.sources_stacks_cal
-                catalogs.write_photometric_cards(self.stacks, unchanged=unchanged)
+        for catalogs, images, zp_plot in built:
+            if zp_plot:
                 catalogs.plot_qc_phot_zp(axis_size=5)
-                catalogs.build_public_catalog(photerr_internal=floor)
-            if self.setup.build_tile:
-                catalogs = self.sources_tile_cal
-                catalogs.write_photometric_cards(self.tile, unchanged=unchanged)
-                catalogs.plot_qc_phot_zp(axis_size=5)
-                catalogs.build_public_catalog(photerr_internal=floor)
-        finally:
-            self.setup.overwrite = overwrite
+            catalogs.build_public_catalog(
+                photerr_internal=floor, paths_images=images.paths_full
+            )
 
         self.build_qc_summary(force=True)
         self.finalize_products()

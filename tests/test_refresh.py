@@ -255,54 +255,69 @@ class TestWritePhotometricCards(unittest.TestCase):
 
 
 class TestRefreshPhotometry(unittest.TestCase):
-    def _pipeline(self, **status):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = tmp.name + "/"
+
+    def _pipeline(self):
+        folder = self.folder
         setup = types.SimpleNamespace(
             build_pawprints=False,
             build_stacks=False,
             build_tile=True,
             photometric_error_floor=FLOOR_NEW,
-            overwrite=False,
+            folders={"qc": folder},
         )
+        self.old = [
+            f"{folder}tile.sources.fits",
+            f"{folder}tile.zp.pdf",
+            f"{folder}qc_summary.ecsv",
+        ]
+        for path in self.old:
+            open(path, "w").close()
         catalogs = unittest.mock.Mock()
-        overwrite_seen = []
-        catalogs.build_public_catalog.side_effect = lambda **_: overwrite_seen.append(
-            setup.overwrite
+        catalogs.paths_qc_plots.return_value = [f"{folder}tile.zp.pdf"]
+        # Regenerated files must be gone when they are built again
+        catalogs.build_public_catalog.side_effect = lambda **_: self.assertFalse(
+            os.path.exists(self.old[0])
         )
         pipeline = types.SimpleNamespace(
             setup=setup,
-            status=types.SimpleNamespace(public_catalog=True, **status),
+            status=types.SimpleNamespace(public_catalog=True),
             sources_tile_cal=catalogs,
-            tile="TILE",
+            tile=types.SimpleNamespace(paths_full=[f"{folder}tile.fits"]),
             build_qc_summary=unittest.mock.Mock(),
             finalize_products=unittest.mock.Mock(),
         )
-        return pipeline, catalogs, overwrite_seen
+        return pipeline, catalogs
 
     def test_refreshes_tile(self):
-        pipeline, catalogs, overwrite_seen = self._pipeline()
+        pipeline, catalogs = self._pipeline()
         Pipeline.refresh_photometry(pipeline)
         args, kwargs = catalogs.write_photometric_cards.call_args
-        self.assertEqual(args, ("TILE",))
+        self.assertIs(args[0], pipeline.tile)
         self.assertIn("PHOTZP", kwargs["unchanged"])
         self.assertNotIn("PHOTZPER", kwargs["unchanged"])
+        for path in self.old:
+            self.assertFalse(os.path.exists(path), path)
         catalogs.plot_qc_phot_zp.assert_called_once()
         catalogs.build_public_catalog.assert_called_once_with(
-            photerr_internal=FLOOR_NEW
+            photerr_internal=FLOOR_NEW, paths_images=pipeline.tile.paths_full
         )
-        self.assertEqual(overwrite_seen, [True])
-        self.assertFalse(pipeline.setup.overwrite)
         pipeline.build_qc_summary.assert_called_once_with(force=True)
         pipeline.finalize_products.assert_called_once()
 
     def test_unfinished_run_refused(self):
-        pipeline, catalogs, _ = self._pipeline()
+        pipeline, catalogs = self._pipeline()
         pipeline.status.public_catalog = False
         with self.assertRaisesRegex(PipelineValueError, "Run not finished"):
             Pipeline.refresh_photometry(pipeline)
         catalogs.write_photometric_cards.assert_not_called()
+        self.assertTrue(all(os.path.exists(p) for p in self.old))
 
     def test_nothing_built_refused(self):
-        pipeline, _, _ = self._pipeline()
+        pipeline, _ = self._pipeline()
         pipeline.setup.build_tile = False
         with self.assertRaisesRegex(PipelineValueError, "no products"):
             Pipeline.refresh_photometry(pipeline)
