@@ -150,6 +150,20 @@ SOURCE_COLUMNS = (
     ("SURVEY", "10A", "", "meta.dataset", "Survey of the observations", None),
 )
 
+# QFLG grades of usable sources by MAGERR (S/N 10, 7, 5), best grade first
+QFLG_MAGERR_LIMITS = (("A", 0.10857), ("B", 0.15510), ("C", 0.21714))
+
+
+def quality_grade(magerr, cflg) -> np.ndarray:
+    """QFLG: 'X' for unusable measurements (CFLG), else A-D by MAGERR."""
+    magerr, cflg = np.asarray(magerr), np.asarray(cflg, dtype=bool)
+    qflg = np.full(len(magerr), fill_value="X", dtype=str)
+    qflg[~cflg] = "D"
+    for grade, limit in reversed(QFLG_MAGERR_LIMITS):
+        qflg[(magerr < limit) & ~cflg] = grade
+    return qflg
+
+
 # UCD band of the MAG/MAGERR columns, keyed by passband.upper(); em.IR.Ks is not in
 # the UCD vocabulary
 UCD_BAND = {"J": "J", "H": "H", "KS": "K"}
@@ -175,6 +189,8 @@ SOURCES_PRIMARY_KEYS = (
     "OBSTECH",
     "PROCSOFT",
     "PROCCOMM",
+    "ORIGSOFT",
+    "ORIGCOMM",
     "SEXVERS",
     "SCAMPVER",
     "SWARPVER",
@@ -1357,11 +1373,7 @@ def detections_to_sources(
     cflg = cflg_reason > 0
 
     # Construct quality flag (fatal SExtractor flags are part of CFLG)
-    qflg = np.full(len(table), fill_value="X", dtype=str)
-    qflg[~cflg] = "D"
-    qflg[(magerr_best < 0.21714) & ~cflg] = "C"
-    qflg[(magerr_best < 0.15510) & ~cflg] = "B"
-    qflg[(magerr_best < 0.10857) & ~cflg] = "A"
+    qflg = quality_grade(magerr_best, cflg)
 
     # Final cleaning to kick out useless rows
     idx_final = np.where(

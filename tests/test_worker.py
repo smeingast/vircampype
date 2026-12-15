@@ -116,5 +116,25 @@ class TestResetProgressVersion(unittest.TestCase):
         self.assertFalse(os.path.isfile(self.path_status))
 
 
+class TestRefreshArguments(unittest.TestCase):
+    def test_refresh_dispatch_and_conflicts(self):
+        with mock.patch.object(worker, "_run_pipeline", return_value=1) as run:
+            status = worker.main(
+                ["--check-refresh", "/old/x", "--setup", "s.yml", "--path_pype", "/p"]
+            )
+        self.assertEqual(status, 1)
+        kwargs = run.call_args.kwargs
+        self.assertEqual(kwargs["check_refresh"], "/old/x")
+        self.assertFalse(kwargs["refresh"])
+        self.assertEqual(kwargs["path_pype"], "/p")
+
+        for argv in (
+            ["--refresh-photometry", "--check-refresh", "/old/x", "--setup", "s.yml"],
+            ["--refresh-photometry", "--reset", "all", "--setup", "s.yml"],
+        ):
+            with self.assertRaises(SystemExit):
+                worker.main(argv)
+
+
 if __name__ == "__main__":
     unittest.main()

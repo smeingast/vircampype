@@ -613,7 +613,13 @@ def saturation_magnitude_peak(saturate: float, fwhm_pix: float, zp: float) -> fl
 
 
 def matched_aperture_zp(catalog_header, setup) -> tuple[float, float]:
-    """Mean matched-aperture zero point (PHOTZP) and combined uncertainty (PHOTZPER)."""
+    """Mean matched-aperture zero point (PHOTZP) and its uncertainty (PHOTZPER).
+
+    PHOTZPER is the formal calibration uncertainty: the median per-aperture ZP error
+    and the ZP scatter over the apertures in quadrature. It excludes systematics
+    shared by all sources (reference catalog, passband transformation) and the
+    internal repeatability floor of the source lists (PHOTIERR).
+    """
     zps, zperrs = [], []
     for i in range(len(setup.apertures)):
         for key, values in (
@@ -624,9 +630,7 @@ def matched_aperture_zp(catalog_header, setup) -> tuple[float, float]:
                 raise PipelineValueError(f"Catalog header lacks '{key}'")
             values.append(float(catalog_header[key]))
     photzp = float(np.mean(zps))
-    photzper = math.sqrt(
-        np.median(zperrs) ** 2 + np.std(zps) ** 2 + setup.photometric_error_floor**2
-    )
+    photzper = math.sqrt(np.median(zperrs) ** 2 + np.std(zps) ** 2)
     return photzp, photzper
 
 
@@ -637,8 +641,8 @@ def photometric_cards(
     The seven Phase 3 photometric cards of one image HDU.
 
     PHOTZP is the mean aperture-matched zero point (the same the completeness
-    analysis uses). PHOTZPER combines the median per-aperture ZP error, the ZP
-    scatter over the apertures and the internal error floor in quadrature.
+    analysis uses). PHOTZPER combines the median per-aperture ZP error and the ZP
+    scatter over the apertures in quadrature (see ``matched_aperture_zp``).
     ABMAGLIM is the aperture-depth estimator of ``limiting_magnitude`` converted
     to AB (Vega + 0.91/1.39/1.85 for J/H/Ks). ABMAGSAT is the AB magnitude of a
     point source whose central pixel saturates. PSF_FWHM and ELLIPTIC come from

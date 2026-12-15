@@ -1549,10 +1549,11 @@ class Pipeline:
 
     # =========================================================================== #
     # QC summary
-    def build_qc_summary(self):
-        """Build the QC summary table from stacks, tile and pawprints."""
+    def build_qc_summary(self, force: bool = False):
+        """Build the QC summary table from stacks, tile and pawprints (``force``:
+        also when the status marks it complete)."""
 
-        if self.status.qc_summary:
+        if self.status.qc_summary and not force:
             # Routine checkpoint skip: INFO + console line, not a warning.
             logging.getLogger(__name__).info(
                 "Skipping QC SUMMARY TABLE: already complete"
@@ -1600,6 +1601,81 @@ class Pipeline:
 
         logging.getLogger(__name__).info("Finalizing Phase 3 products")
         finalize_products(self)
+
+    # =========================================================================== #
+    # Photometry refresh of a finished run
+    def refresh_photometry(self):
+        """Bring the photometric error model of a finished run up to date in place.
+
+        For a new ``photometric_error_floor`` (or PHOTZPER formula) only: for every
+        delivered product family (pawprints, stacks, tile, as built) the
+        photometric cards are recomputed from the existing calibrated catalogs and
+        written into the images; every card but PHOTZPER must keep its value. Then
+        the source lists (PHOTIERR, MAGERR, QFLG), the ZP QC plots and the QC
+        summary are rebuilt and all products are sealed again (PROCSOFT/PROCCOMM of
+        this version, the original ones kept in ORIGSOFT/ORIGCOMM). The status,
+        SExtractor, the calibrated tables, completeness, statistics and
+        classification are not touched, and no pixel data are written. Safe to run
+        again after an interruption.
+
+        Raises
+        ------
+        PipelineValueError
+            If the run builds no products or has not finished them, or a
+            photometric card other than PHOTZPER would change.
+        """
+        log = logging.getLogger(__name__)
+        families = [
+            (flag, step)
+            for flag, step in (
+                (self.setup.build_pawprints, "public_catalog_pawprints"),
+                (self.setup.build_stacks, "public_catalog_stacks"),
+                (self.setup.build_tile, "public_catalog"),
+            )
+            if flag
+        ]
+        if not families:
+            raise PipelineValueError("Setup builds no products to refresh", logger=log)
+        unfinished = [step for _, step in families if not getattr(self.status, step)]
+        if unfinished:
+            raise PipelineValueError(
+                f"Run not finished ({', '.join(unfinished)} not complete); "
+                "refresh only finished runs",
+                logger=log,
+            )
+        log.info(
+            "Refreshing photometry with photometric_error_floor="
+            f"{self.setup.photometric_error_floor}"
+        )
+
+        unchanged = ("PHOTZP", "PHOTSYS", "ABMAGLIM", "ABMAGSAT", "PSF_FWHM")
+        unchanged += ("ELLIPTIC",)
+        floor = self.setup.photometric_error_floor
+        overwrite = self.setup.overwrite
+        self.setup.overwrite = True  # source lists and plots, replaced atomically
+        try:
+            if self.setup.build_pawprints:
+                catalogs, images = self.sources_resampled_cal, self.pawprints
+                catalogs.write_photometric_cards(images, unchanged=unchanged)
+                catalogs.build_public_catalog(
+                    photerr_internal=floor, paths_images=images.paths_full
+                )
+            if self.setup.build_stacks:
+                catalogs = self.sources_stacks_cal
+                catalogs.write_photometric_cards(self.stacks, unchanged=unchanged)
+                catalogs.plot_qc_phot_zp(axis_size=5)
+                catalogs.build_public_catalog(photerr_internal=floor)
+            if self.setup.build_tile:
+                catalogs = self.sources_tile_cal
+                catalogs.write_photometric_cards(self.tile, unchanged=unchanged)
+                catalogs.plot_qc_phot_zp(axis_size=5)
+                catalogs.build_public_catalog(photerr_internal=floor)
+        finally:
+            self.setup.overwrite = overwrite
+
+        self.build_qc_summary(force=True)
+        self.finalize_products()
+        log.info("Photometry refresh complete")
 
     # =========================================================================== #
     @pipeline_step("public_catalog_pawprints", message="PAWPRINTS SOURCE LISTS")
