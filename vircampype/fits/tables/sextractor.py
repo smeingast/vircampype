@@ -2063,7 +2063,7 @@ class PhotometricCalibratedSextractorCatalogs(AstrometricCalibratedSextractorCat
             file_paths=file_paths, setup=setup
         )
 
-    def write_photometric_cards(self, images) -> None:
+    def write_photometric_cards(self, images, unchanged: tuple[str, ...] = ()) -> None:
         """
         Write the Phase 3 photometric cards into the images these catalogs were
         extracted from (tile image or every stack detector).
@@ -2076,15 +2076,21 @@ class PhotometricCalibratedSextractorCatalogs(AstrometricCalibratedSextractorCat
         ----------
         images : SkyImages
             Images matching these catalogs file by file.
+        unchanged : tuple[str, ...], optional
+            Cards that must keep their present value in every data HDU (refresh of
+            a finished run); all cards of all images are checked before any is
+            written.
 
         Raises
         ------
         PipelineValueError
-            If an image and its catalog have a different number of data HDUs, or a
-            card cannot be determined.
+            If an image and its catalog have a different number of data HDUs, a
+            card cannot be determined, or a card in ``unchanged`` would change.
         """
         log = logging.getLogger(__name__)
 
+        # All cards first, so that a failed check leaves every image untouched
+        writes = []
         for idx, path in enumerate(self.paths_full):
             hdus_img = list(images.iter_data_hdu[idx])
             hdus_cat = list(self.iter_data_hdu[idx])
@@ -2108,15 +2114,32 @@ class PhotometricCalibratedSextractorCatalogs(AstrometricCalibratedSextractorCat
                     raise PipelineValueError(
                         f"{images.paths_full[idx]} [HDU {hdu_img}]: {e}"
                     ) from e
-                set_cards(images.paths_full[idx], cards, hdu=hdu_img)
                 values = {key: value for key, value, _ in cards}
-                log.info(
-                    f"Photometric cards {images.paths_full[idx]} [HDU {hdu_img}]: "
-                    f"PHOTZP={values['PHOTZP']}, ABMAGLIM={values['ABMAGLIM']}, "
-                    f"PSF_FWHM={values['PSF_FWHM']}"
+                header = images.headers_data[idx][k]
+                for key in unchanged:
+                    if header.get(key) != values[key]:
+                        raise PipelineValueError(
+                            f"{images.paths_full[idx]} [HDU {hdu_img}]: {key} would "
+                            f"change from {header.get(key)} to {values[key]}"
+                        )
+                writes.append((images.paths_full[idx], hdu_img, cards))
+            writes.append(
+                (
+                    images.paths_full[idx],
+                    0,
+                    [("FLUXCAL", "ABSOLUTE", "Flux calibration")],
                 )
-            primary = [("FLUXCAL", "ABSOLUTE", "Flux calibration")]
-            set_cards(images.paths_full[idx], primary, hdu=0)
+            )
+
+        for path_image, hdu, cards in writes:
+            set_cards(path_image, cards, hdu=hdu)
+            values = {key: value for key, value, _ in cards}
+            if "PHOTZP" in values:
+                log.info(
+                    f"Photometric cards {path_image} [HDU {hdu}]: "
+                    f"PHOTZP={values['PHOTZP']}, PHOTZPER={values['PHOTZPER']}, "
+                    f"ABMAGLIM={values['ABMAGLIM']}, PSF_FWHM={values['PSF_FWHM']}"
+                )
 
     def _merged_table(self, clean=True):
         # Import

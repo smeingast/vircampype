@@ -8,6 +8,8 @@ Usage examples:
     python vircam_worker.py --reset cache --setup /path/to/setup.yml
     python vircam_worker.py --reset all --setup /path/to/setup.yml
     python vircam_worker.py --sort /path/to/files/*fits
+    python vircam_worker.py --refresh-photometry --setup /path/to/setup.yml
+    python vircam_worker.py --check-refresh /old/path_pype/name --setup /path/to/setup.yml
 
 Tip (dev install):
     Either install `vircampype` or add the project root to PYTHONPATH, e.g.
@@ -67,6 +69,23 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         choices=["progress", "cache", "all"],
         default=None,
         metavar="{progress,cache,all}",
+    )
+    parser.add_argument(
+        "--refresh-photometry",
+        help=(
+            "Refresh a finished run for a new photometric error model: photometric "
+            "cards, source lists, ZP QC plots and QC summary, then reseal products."
+        ),
+        action="store_true",
+    )
+    parser.add_argument(
+        "--check-refresh",
+        help=(
+            "Compare the refreshed products with their copies before the refresh "
+            "(object folder path_pype/<name> of the copy); exit 1 on any deviation."
+        ),
+        default=None,
+        metavar="REFERENCE",
     )
     parser.add_argument(
         "--dry-run",
@@ -179,8 +198,10 @@ def _run_pipeline(
     setup: str | None,
     reset: str | None,
     dry_run: bool = False,
+    refresh: bool = False,
+    check_refresh: str | None = None,
     **setup_overrides,
-) -> None:
+) -> int:
     from vircampype.pipeline.main import Pipeline
     from vircampype.pipeline.setup import Setup
     from vircampype.pipeline.status import check_status_version
@@ -259,19 +280,37 @@ def _run_pipeline(
                     entry.unlink()
                 except FileNotFoundError:
                     pass
-            return
+            return 0
 
     pipeline = Pipeline(setup=setup, **setup_overrides)
     _set_console_title(pipeline.setup.name)
 
     if dry_run:
         print(f"Setup '{pipeline.setup.name}' validated successfully.")
-        return
+        return 0
+
+    if refresh:
+        pipeline.refresh_photometry()
+        return 0
+
+    if check_refresh:
+        from vircampype.tools.refreshcheck import check_refresh as compare
+
+        problems = compare(pipeline, reference=check_refresh)
+        for problem in problems:
+            log.error(problem)
+            print(problem)
+        print(
+            f"Refresh check {pipeline.setup.name}: "
+            + (f"{len(problems)} deviation(s)" if problems else "OK")
+        )
+        return 1 if problems else 0
 
     if "calibration" in pipeline.setup.name.lower():
         pipeline.process_calibration()
     else:
         pipeline.process_science()
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -282,13 +321,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             _run_sort(args.sort)
             return 0
 
-        _run_pipeline(
+        if args.reset and (args.refresh_photometry or args.check_refresh):
+            raise SystemExit("--reset cannot be combined with a photometry refresh")
+        if args.refresh_photometry and args.check_refresh:
+            raise SystemExit("Run --refresh-photometry and --check-refresh separately")
+        status = _run_pipeline(
             setup=args.setup,
             reset=args.reset,
             dry_run=args.dry_run,
+            refresh=args.refresh_photometry,
+            check_refresh=args.check_refresh,
             **_parse_setup_overrides(extra),
         )
-        return 0
+        return status or 0
     except Exception:
         # Stop the progress bar for a clean traceback, log once at CRITICAL,
         # then re-raise to keep the non-zero exit the cluster contract needs.

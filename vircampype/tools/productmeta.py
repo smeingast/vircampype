@@ -306,6 +306,31 @@ def expected_products(pipeline) -> list[tuple[str, str, tuple[str, ...]]]:
     return products
 
 
+# Products whose PROCSOFT/PROCCOMM name the vircampype version that sealed them
+_SOFTWARE_STAMPED = ("SCIENCE.IMAGE", "SCIENCE.MEFIMAGE", "SCIENCE.SRCTBL")
+
+
+def software_cards(primary: fits.Header) -> list[Card]:
+    """PROCSOFT and PROCCOMM of the running vircampype, which edits the product.
+
+    When a later version edits a product (e.g. a photometry refresh), the version
+    and commit that first reduced it are kept once in ORIGSOFT/ORIGCOMM.
+    """
+    procsoft = f"vircampype v{vircampype.__version__}"
+    proccomm = vircampype_commit()
+    cards = [
+        ("PROCSOFT", procsoft, "Reduction software"),
+        ("PROCCOMM", proccomm, "vircampype git commit"),
+    ]
+    old = (primary.get("PROCSOFT"), primary.get("PROCCOMM"))
+    if "ORIGSOFT" not in primary and old != (procsoft, proccomm):
+        cards += [
+            ("ORIGSOFT", old[0] or "", "Software of the original reduction"),
+            ("ORIGCOMM", old[1] or "", "vircampype commit of the original reduction"),
+        ]
+    return cards
+
+
 def finalize_products(pipeline) -> None:
     """Write identity and checksums to every product of the pipeline run, and the
     setup record of the run (qc/<name>.setup.yml)."""
@@ -351,6 +376,8 @@ def finalize_files(products: list[tuple[str, str, tuple[str, ...]]]) -> None:
             (f"ASSON{i}", name, "Associated file") for i, name in enumerate(asson, 1)
         ]
         cards += [("DATE", date, "Date the file was written (UTC)")]
+        if prodcatg in _SOFTWARE_STAMPED:
+            cards += software_cards(fits.getheader(path, 0))
         for card in cards:
             _check_card(*card)
         identity[path] = cards
