@@ -22,6 +22,8 @@ __all__ = [
     "statistics_grid",
     "integer_wcs_offset",
     "astrometric_residual_rms",
+    "median_sigma_mad",
+    "gaia_refscatter",
     "pixelscale_from_header",
     "rotationangle_from_header",
     "get_airmass_from_header",
@@ -484,6 +486,121 @@ def astrometric_residual_rms(
         x = x[np.isfinite(x)]
         rms.append(float(np.std(x)))  # random part: scatter about the mean offset
     return rms[0], rms[1]
+
+
+def median_sigma_mad(values: np.ndarray) -> tuple[float, float]:
+    """Median and scaled MAD (1.4826 * MAD) of ``values``; NaN for an empty array."""
+    values = np.asarray(values, dtype=float)
+    if len(values) == 0:
+        return np.nan, np.nan
+    median = float(np.median(values))
+    return median, 1.4826 * float(np.median(np.abs(values - median)))
+
+
+def gaia_refscatter(
+    ra: np.ndarray,
+    dec: np.ndarray,
+    mjd: np.ndarray,
+    cflg: np.ndarray,
+    magerr: np.ndarray,
+    reference: SkyCoord,
+    max_sep: float = 0.5,
+    magerr_max: float = 0.021714,
+) -> dict:
+    """
+    Catalog-minus-Gaia offsets of the usable sources of a source list (mas).
+
+    Usable sources have finite coordinates, a finite positive MJD and CFLG False.
+    Reference rows without finite coordinates or proper motions are dropped. The
+    reference is matched at the median MJD of the usable sources within ``max_sep``,
+    each matched reference star is propagated to the MJD of its source and the match
+    rechecked against ``max_sep``; a reference star matched more than once keeps its
+    closest source.
+
+    Parameters
+    ----------
+    ra, dec : np.ndarray
+        Source coordinates (deg, ICRS).
+    mjd : np.ndarray
+        Epoch of each source (MJD).
+    cflg : np.ndarray
+        Unusable-measurement flag of each source.
+    magerr : np.ndarray
+        Magnitude error of each source (mag); high S/N: 0 < MAGERR < ``magerr_max``
+        (S/N > 50).
+    reference : SkyCoord
+        Reference catalog with proper motions and its obstime (Gaia master).
+    max_sep : float, optional
+        Match radius (arcsec).
+    magerr_max : float, optional
+        Upper MAGERR limit of the high-S/N sample.
+
+    Returns
+    -------
+    dict
+        ``rows`` (index of each accepted source in the input), ``dx`` and ``dy``
+        (offsets in RA * cos(Dec) and Dec, mas), ``hisnr`` (high-S/N mask), and
+        ``stats``: per sample (``all``, ``hisnr``) the tuple (N, median dx, median dy,
+        sigma dx, sigma dy) with sigma the scaled MAD (mas).
+    """
+
+    def _float(x):
+        return np.ma.filled(np.ma.asarray(x, dtype=float), np.nan)
+
+    ra, dec, mjd, magerr = _float(ra), _float(dec), _float(mjd), _float(magerr)
+    cflg = np.ma.filled(np.ma.asarray(cflg, dtype=bool), True)
+    rows = np.flatnonzero(
+        np.isfinite(ra) & np.isfinite(dec) & np.isfinite(mjd) & (mjd > 0) & ~cflg
+    )
+    reference = reference[
+        np.isfinite(reference.ra.deg)
+        & np.isfinite(reference.dec.deg)
+        & np.isfinite(reference.pm_ra_cosdec.value)
+        & np.isfinite(reference.pm_dec.value)
+    ]
+    if len(reference) == 0:
+        rows = rows[:0]
+
+    dx = dy = np.array([], dtype=float)
+    if len(rows) > 0:
+        # Match at the median epoch
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore")
+            ref_median = reference.apply_space_motion(
+                new_obstime=Time(np.median(mjd[rows]), format="mjd")
+            )
+        ref_median = SkyCoord(ra=ref_median.ra, dec=ref_median.dec, frame="icrs")
+        sc = SkyCoord(ra=ra[rows], dec=dec[rows], unit="deg", frame="icrs")
+        idx, sep, _ = sc.match_to_catalog_sky(ref_median)
+        ok = sep.arcsec <= max_sep
+        rows, idx = rows[ok], idx[ok]
+
+    if len(rows) > 0:
+        # Matched reference stars at the epoch of their sources
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore")
+            matched = reference[idx].apply_space_motion(
+                new_obstime=Time(mjd[rows], format="mjd")
+            )
+        matched = SkyCoord(ra=matched.ra, dec=matched.dec, frame="icrs")
+        sc = SkyCoord(ra=ra[rows], dec=dec[rows], unit="deg", frame="icrs")
+        sep = matched.separation(sc).arcsec
+        # One-to-one: the closest source of each reference star
+        order = np.flatnonzero(sep <= max_sep)
+        order = order[np.argsort(sep[order], kind="stable")]
+        _, first = np.unique(idx[order], return_index=True)
+        keep = np.sort(order[first])
+        rows = rows[keep]
+        dra, ddec = matched[keep].spherical_offsets_to(sc[keep])
+        dx, dy = dra.to_value("mas"), ddec.to_value("mas")
+
+    hisnr = (magerr[rows] > 0) & (magerr[rows] < magerr_max)
+    stats = {}
+    for key, sel in (("all", np.ones(len(rows), dtype=bool)), ("hisnr", hisnr)):
+        mx, sx = median_sigma_mad(dx[sel])
+        my, sy = median_sigma_mad(dy[sel])
+        stats[key] = (int(sel.sum()), mx, my, sx, sy)
+    return dict(rows=rows, dx=dx, dy=dy, hisnr=hisnr, stats=stats)
 
 
 def pixelscale_from_header(header: fits.Header) -> float:

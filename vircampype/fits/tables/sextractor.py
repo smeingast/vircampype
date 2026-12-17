@@ -37,7 +37,7 @@ from vircampype.tools.plottools import *
 from vircampype.tools.productmeta import set_cards
 from vircampype.tools.systemtools import *
 from vircampype.tools.tabletools import *
-from vircampype.tools.wcstools import astrometric_residual_rms
+from vircampype.tools.wcstools import astrometric_residual_rms, gaia_refscatter
 
 
 def _sample_statistics_grid(
@@ -83,6 +83,98 @@ def _strip_flxscale_from_ahead(path_ahead: str) -> None:
     for hdr in headers:
         hdr.remove("FLXSCALE", ignore_missing=True, remove_all=True)
     write_aheaders(headers, path_ahead)
+
+
+def plot_sources_refscatter(
+    path_sources: str,
+    reference: SkyCoord,
+    path_out: str,
+    axis_size: float = 5,
+    dpi: int = 300,
+) -> dict | None:
+    """
+    Plot the catalog-minus-Gaia offsets of a source list ``<name>.sources.fits``.
+
+    All table HDUs (tile: one, stack: 16) are pooled. Fewer than 10 matches: warning,
+    no plot.
+
+    Parameters
+    ----------
+    path_sources : str
+        Source list with RA_ICRS, DEC_ICRS, MJD, CFLG and MAGERR.
+    reference : SkyCoord
+        Gaia master with proper motions (``get_master_astrometry``).
+    path_out : str
+        Output PDF.
+    axis_size : float, optional
+        The figure is 4 * axis_size cm wide and high.
+    dpi : int, optional
+        Resolution of the rasterized layers.
+
+    Returns
+    -------
+    dict | None
+        The ``gaia_refscatter`` result, None if too few matches to plot.
+
+    Raises
+    ------
+    PipelineFileNotFoundError
+        If the source list does not exist.
+    PipelineValueError
+        If a table lacks a required column.
+    """
+    import matplotlib.pyplot as plt
+
+    log = logging.getLogger(__name__)
+    if not os.path.exists(path_sources):
+        raise PipelineFileNotFoundError(f"Source list not found: {path_sources}")
+
+    keys = ("RA_ICRS", "DEC_ICRS", "MJD", "CFLG", "MAGERR")
+    columns = {key: [] for key in keys}
+    with fits.open(path_sources, memmap=True) as hdul:
+        for hdu in hdul:
+            if not isinstance(hdu, fits.BinTableHDU):
+                continue
+            missing = [key for key in keys if key not in hdu.columns.names]
+            if missing:
+                raise PipelineValueError(
+                    f"{path_sources} [HDU {hdu.name}]: missing columns {missing}",
+                    logger=log,
+                )
+            for key in keys:
+                columns[key].append(np.array(hdu.data[key]))
+    columns = {key: np.concatenate(values) for key, values in columns.items()}
+
+    result = gaia_refscatter(
+        ra=columns["RA_ICRS"],
+        dec=columns["DEC_ICRS"],
+        mjd=columns["MJD"],
+        cflg=columns["CFLG"],
+        magerr=columns["MAGERR"],
+        reference=reference,
+    )
+    n_all = result["stats"]["all"][0]
+    if n_all < 10:
+        log.warning(
+            f"Astrometry scatter: {n_all} Gaia matches in {path_sources}; "
+            f"fewer than 10, no plot"
+        )
+        return None
+
+    fig, ax = get_plotgrid(layout=(1, 1), xsize=4 * axis_size, ysize=4 * axis_size)
+    draw_astr_refscatter(ax, result)
+    name = os.path.basename(path_sources).removesuffix(".sources.fits")
+    ax.set_title(
+        f"{name}\nAstrometric residuals against Gaia (catalog - Gaia)", fontsize=16
+    )
+    fig.savefig(path_out, bbox_inches="tight", dpi=dpi)
+    plt.close(fig)
+    n, mx, my, sx, sy = result["stats"]["all"]
+    log.info(
+        f"Written: {path_out} (N={n}, median {mx:+.1f}/{my:+.1f} mas, "
+        f"sigma {sx:.1f}/{sy:.1f} mas)"
+    )
+    return result
 
 
 def _neighbor_chunks(
@@ -3972,6 +4064,47 @@ class PhotometricCalibratedSextractorCatalogs(AstrometricCalibratedSextractorCat
         elapsed = time.time() - tstart
         print_message(
             message=f"\n-> Elapsed time: {elapsed:.2f}s",
+            kind="okblue",
+            end="\n",
+            logger=log,
+        )
+
+    def plot_qc_astrometry_scatter(self, axis_size=5):
+        """
+        Plot the offsets of each source list ``<name>.sources.fits`` (written next to
+        the image by ``build_public_catalog``) against Gaia, in the SCAMP
+        ASTR_REFERROR2D style, to ``<name>.sources.fits_astr_refscatter.pdf`` in the
+        astrometry QC folder (``plot_sources_refscatter``).
+        """
+        log = logging.getLogger(__name__)
+        print_header(header="QC ASTROMETRY SCATTER", silent=self.setup.silent)
+        tstart = time.time()
+
+        reference = None
+        for path in self.paths_full:
+            path_sources = path.replace(".full.fits.ctab", ".sources.fits")
+            path_out = (
+                f"{self.setup.folders['qc_astrometry']}"
+                f"{os.path.basename(path_sources)}_astr_refscatter.pdf"
+            )
+            if (
+                check_file_exists(file_path=path_out, silent=self.setup.silent)
+                and not self.setup.overwrite
+            ):
+                log.info(f"File already exists, skipping: {path_out}")
+                continue
+            if reference is None:
+                reference = self.get_master_astrometry().skycoord[0][0]
+            plot_sources_refscatter(
+                path_sources=path_sources,
+                reference=reference,
+                path_out=path_out,
+                axis_size=axis_size,
+                dpi=self.setup.qc_plot_dpi,
+            )
+
+        print_message(
+            message=f"\n-> Elapsed time: {time.time() - tstart:.2f}s",
             kind="okblue",
             end="\n",
             logger=log,

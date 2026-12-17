@@ -2,7 +2,7 @@ import warnings
 
 import matplotlib
 import numpy as np
-from matplotlib.colors import ListedColormap
+from matplotlib.colors import LinearSegmentedColormap, ListedColormap, LogNorm
 from matplotlib.ticker import AutoMinorLocator, MaxNLocator, MultipleLocator
 from sklearn.neighbors import KernelDensity
 
@@ -11,6 +11,7 @@ __all__ = [
     "get_plotgrid",
     "point_density",
     "draw_phot_reference",
+    "draw_astr_refscatter",
 ]
 
 # Reference photometry QC: fixed scales, so that frames of different products and
@@ -23,6 +24,14 @@ PHOT_DENSITY_CMAP = ListedColormap(
 PHOT_DENSITY_VMAX = 1.5  # log10 stars per cell (real tiles reach 1.1 to 1.3)
 PHOT_KDE_BANDWIDTH = 0.1
 PHOT_KDE_PEAK = 4.0
+
+# Astrometric residual scatter QC (SCAMP ASTR_REFERROR2D look): fixed frame, pale red
+# log density under black dots, grey (all) and red (high S/N) marginals
+ASTR_SCATTER_CMAP = LinearSegmentedColormap.from_list(
+    "astr_scatter", ["#ffffff", "#f7d4d4", "#d98c8c"]
+)
+ASTR_SCATTER_GREY = "0.45"
+ASTR_SCATTER_RED = "#d62728"
 
 
 def plot_value_detector(
@@ -341,3 +350,131 @@ def draw_phot_reference(
     ax.set_ylim(*ylim)
     ax_kde.set_ylim(*ylim)
     return ax_kde
+
+
+def draw_astr_refscatter(
+    ax,
+    result: dict,
+    half_range: float = 100.0,
+    min_sources: int = 10,
+    fontsize: float = 14,
+) -> list[str]:
+    """
+    Draw the catalog-minus-Gaia offsets of ``gaia_refscatter`` on a fixed square
+    frame of +-``half_range`` mas.
+
+    Layers: a 150 x 150 log density (pale red), the offsets as small black dots,
+    dashed zero lines, and the marginal distributions (100 bins, each normalized to
+    its own peak, at most 22 % of the frame) drawn inward from the bottom (RA) and
+    left (Dec) axes: grey for all matches, red for the high-S/N sample if it has at
+    least ``min_sources`` stars. A box gives N, median and scaled MAD per axis of
+    each sample (statistics of all matches, inside and outside the frame) and the
+    number outside the frame.
+
+    Returns
+    -------
+    list[str]
+        Rows of the statistics box (the high-S/N row only with ``min_sources``).
+    """
+    from matplotlib.offsetbox import AnchoredOffsetbox, TextArea, VPacker
+
+    dx, dy, hisnr = result["dx"], result["dy"], result["hisnr"]
+    lim = (-half_range, half_range)
+    inside = (np.abs(dx) <= half_range) & (np.abs(dy) <= half_range)
+
+    # Density (empty bins white) and points
+    counts, _, _ = np.histogram2d(dx[inside], dy[inside], bins=150, range=(lim, lim))
+    if counts.max() > 0:
+        ax.imshow(
+            np.ma.masked_equal(counts.T, 0),
+            origin="lower",
+            extent=(*lim, *lim),
+            cmap=ASTR_SCATTER_CMAP,
+            norm=LogNorm(vmin=1, vmax=max(counts.max(), 2)),
+            interpolation="nearest",
+            zorder=0,
+            rasterized=True,
+        )
+    ax.scatter(
+        dx[inside],
+        dy[inside],
+        s=0.5,
+        c="black",
+        alpha=0.25,
+        lw=0,
+        zorder=1,
+        rasterized=True,
+    )
+    ax.axhline(0, c="0.5", ls="--", lw=0.6, zorder=2)
+    ax.axvline(0, c="0.5", ls="--", lw=0.6, zorder=2)
+
+    # Marginals, inward from the bottom and left axes
+    edges = np.linspace(*lim, 101)
+    centers = 0.5 * (edges[1:] + edges[:-1])
+    height = 0.22 * 2 * half_range
+    samples = [(np.ones(len(dx), dtype=bool), ASTR_SCATTER_GREY)]
+    if hisnr.sum() >= min_sources:
+        samples.append((hisnr, ASTR_SCATTER_RED))
+    for sel, color in samples:
+        hx = np.histogram(dx[sel], bins=edges)[0].astype(float)
+        hy = np.histogram(dy[sel], bins=edges)[0].astype(float)
+        if hx.max() > 0:
+            ax.plot(
+                centers, -half_range + height * hx / hx.max(), c=color, lw=1.2, zorder=3
+            )
+        if hy.max() > 0:
+            ax.plot(
+                -half_range + height * hy / hy.max(), centers, c=color, lw=1.2, zorder=3
+            )
+
+    # Statistics box
+    stat_rows = [(f"{'':<9}{'N':>8}{'median (mas)':>16}{'sigma (mas)':>15}", "black")]
+    labels = [("all", "All", ASTR_SCATTER_GREY)]
+    if hisnr.sum() >= min_sources:
+        labels.append(("hisnr", "High S/N", ASTR_SCATTER_RED))
+    for key, label, color in labels:
+        n, mx, my, sx, sy = result["stats"][key]
+        median, sigma = f"({mx:+.1f}, {my:+.1f})", f"({sx:.1f}, {sy:.1f})"
+        stat_rows.append((f"{label:<9}{n:>8,d}{median:>16}{sigma:>15}", color))
+    n_out = int((~inside).sum())
+    frac = 100 * n_out / len(dx) if len(dx) else 0.0
+    stat_rows.append((f"Outside frame: {n_out:,d} ({frac:.1f}%)", "black"))
+    stat_rows.append(("(x, y) = (RA cos Dec, Dec); sigma = 1.4826 MAD", "black"))
+    if len(labels) > 1:
+        stat_rows.append(("High S/N: 0 < MAGERR < 0.0217 mag", "black"))
+    box = AnchoredOffsetbox(
+        loc="upper right",
+        child=VPacker(
+            children=[
+                TextArea(
+                    text,
+                    textprops=dict(color=color, family="monospace", fontsize=fontsize),
+                )
+                for text, color in stat_rows
+            ],
+            align="left",
+            pad=0,
+            sep=2,
+        ),
+        pad=0.4,
+        borderpad=0.6,
+        frameon=True,
+    )
+    box.patch.set(facecolor="white", edgecolor="0.7", alpha=0.85)
+    box.patch.set_boxstyle("round,pad=0.3")
+    box.set_zorder(4)
+    ax.add_artist(box)
+
+    # Axes
+    ax.set_xlim(*lim)
+    ax.set_ylim(*lim)
+    ax.set_aspect("equal")
+    for axis in (ax.xaxis, ax.yaxis):
+        axis.set_major_locator(MultipleLocator(50))
+        axis.set_minor_locator(MultipleLocator(10))
+    ax.tick_params(which="both", direction="in", top=True, right=True)
+    ax.tick_params(which="major", length=8, labelsize=fontsize)
+    ax.tick_params(which="minor", length=4)
+    ax.set_xlabel(r"$\Delta\alpha\cos\delta$ (mas)", fontsize=fontsize)
+    ax.set_ylabel(r"$\Delta\delta$ (mas)", fontsize=fontsize)
+    return [text for text, _ in stat_rows]

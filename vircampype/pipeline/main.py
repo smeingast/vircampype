@@ -1715,17 +1715,23 @@ class Pipeline:
 
     @pipeline_step("public_catalog_stacks", message="STACKS SOURCE LISTS")
     def build_public_catalog_stacks(self):
-        """Write the source list of every stack (one table per detector)."""
+        """Write the source list of every stack (one table per detector) and plot its
+        offsets against Gaia."""
         self.sources_stacks_cal.build_public_catalog(
             photerr_internal=self.setup.photometric_error_floor,
         )
+        if self.setup.qc_plots:
+            self.sources_stacks_cal.plot_qc_astrometry_scatter()
 
     @pipeline_step("public_catalog", message="PUBLIC CATALOG")
     def build_public_catalog(self):
-        """Build the public release source catalog from the tile."""
+        """Build the public release source catalog from the tile and plot its offsets
+        against Gaia."""
         self.sources_tile_cal.build_public_catalog(
             photerr_internal=self.setup.photometric_error_floor,
         )
+        if self.setup.qc_plots:
+            self.sources_tile_cal.plot_qc_astrometry_scatter()
 
     # =========================================================================== #
     # Cleaning/archiving
