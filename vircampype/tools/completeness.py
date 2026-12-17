@@ -15,8 +15,18 @@ from scipy.ndimage import map_coordinates
 from scipy.optimize import curve_fit
 from scipy.spatial import cKDTree
 
-from vircampype.pipeline.errors import PipelineError
+from vircampype.pipeline.errors import (
+    PipelineError,
+    PipelineFileNotFoundError,
+    PipelineValueError,
+)
 from vircampype.tools.astromatic import PSFExSetup, SextractorSetup, SkymakerSetup
+from vircampype.tools.detection import (
+    detection_arrays,
+    dual_options,
+    model_cutout,
+    read_background,
+)
 from vircampype.tools.messaging import message_calibration, print_message
 from vircampype.tools.productmeta import Card, set_cards
 from vircampype.tools.systemtools import (
@@ -428,6 +438,7 @@ def measure_completeness(
     mag_bin: float = 0.25,
     n_stars: int = 200,
     zp: float | None = None,
+    background_path: str | None = None,
 ) -> list[dict] | None:
     """
     Measure source-detection completeness for a single sub-tile.
@@ -437,6 +448,13 @@ def measure_completeness(
     by magnitude and by spatial sub-region, averaged over iterations, and
     fitted with a logistic curve.
 
+    Detection is dual-image as for the tile catalog: on D = image - M with the
+    RMS map sigma_W * q_det, M and q_det cut from the tile's detection background
+    (``background_path``) at the sub-tile origin (TIL_X0, TIL_Y0) and frozen (the
+    injected stars enter D and the image alike). Unlike the tile catalog, these
+    runs use the SWarp GAIN (not GAINREF) and no WIN window cap; both affect only
+    measurements, not the detection.
+
     The tile is subdivided into a grid of sub-regions whose size is set by
     ``setup.completeness_resolution_arcmin``.  Each sub-region produces its
     own completeness curve.  The star lists are deterministic per sub-tile
@@ -445,7 +463,7 @@ def measure_completeness(
     Parameters
     ----------
     tile_info : dict
-        Sub-tile dict with keys ``"image"``, ``"weight"`` (optional),
+        Sub-tile dict with keys ``"image"``, ``"weight"`` (required),
         ``"psf_model"``, ``"grid_index"``.
     setup
         Pipeline Setup instance.
@@ -457,6 +475,8 @@ def measure_completeness(
         Magnitude bin width.
     n_stars : int
         Number of artificial stars per iteration.
+    background_path : str
+        Detection background of the tile (``<tile>.background.fits``).
 
     Returns
     -------
@@ -479,25 +499,33 @@ def measure_completeness(
 
     image_path = tile_info["image"]
     weight_path = tile_info.get("weight")
+    if weight_path is None:
+        raise PipelineValueError(f"Completeness: no weight for {image_path}")
+    if background_path is None:
+        raise PipelineValueError("Completeness: no detection background given")
     psf_path = _psfex_to_fits(tile_info["psf_model"])
 
-    # Read the real image
+    # Read the real image and its weight
     with fits.open(image_path) as hdul:
         real_data = hdul[0].data.astype(np.float32)
         header = hdul[0].header
+    with fits.open(weight_path) as whdul:
+        weight_data = whdul[0].data.astype(np.float32)
     image_shape = real_data.shape
 
-    # Build validity mask from weight map (or from image where data != 0)
-    if weight_path is not None:
-        with fits.open(weight_path) as whdul:
-            valid_mask = whdul[0].data > 0
-    else:
-        valid_mask = real_data != 0
+    # Valid pixels as for the detection images (finite positive weight, finite data)
+    valid_mask = np.isfinite(weight_data) & (weight_data > 0) & np.isfinite(real_data)
 
     # Skip tiles with too few valid pixels
     valid_fraction = valid_mask.sum() / valid_mask.size
     if valid_fraction < 0.5:
         return None
+
+    # Frozen detection background and noise factor of the tile at this sub-tile
+    model, qfac = model_cutout(
+        background_path, image_shape, x0=header["TIL_X0"], y0=header["TIL_Y0"]
+    )
+    sigfac = float(fits.getval(background_path, "SIGFAC", 0))
 
     # Zero point for the injected stars (the tile catalogue ZP, see
     # qc_completeness_tile)
@@ -548,178 +576,199 @@ def measure_completeness(
     sky_image_path = base + ".sky.fits"
     combined_path = base + ".combined.fits"
     det_cat_path = base + ".det.cat"
+    det_image_path = base + ".det.fits"
+    det_rms_path = base + ".det.rms.fits"
 
     # Catalog of real sources in the original (uninjected) image, used below to
     # reject false matches (detections that pre-existed near injected positions).
     orig_cat_path = base + ".orig.cat"
-    try:
-        os.remove(orig_cat_path)
-    except FileNotFoundError:
-        pass
-    weight_arg_orig = (
-        f"-WEIGHT_TYPE MAP_WEIGHT -WEIGHT_IMAGE {weight_path}"
-        if weight_path is not None
-        else "-WEIGHT_TYPE NONE"
+    temp_paths = (
+        orig_cat_path,
+        starlist_path,
+        sky_image_path,
+        base + ".sky.list",  # SkyMaker's output list
+        combined_path,
+        det_cat_path,
+        det_image_path,
+        det_rms_path,
     )
-    orig_cmd = (
-        f"{sxs.bin} -c {sxs.default_config} {image_path} "
-        f"-STARNNW_NAME {sxs.default_nnw} "
-        f"-CATALOG_NAME {orig_cat_path} "
-        f"-GAIN_KEY {setup.keywords.gain} "
-        f"-SATUR_KEY {setup.keywords.saturate} "
-        f"{weight_arg_orig} {sex_config}"
-    )
-    run_command_shell(cmd=orig_cmd, silent=True, raise_on_error=True)
+    for tmp_path in temp_paths:
+        remove_file(tmp_path)
 
-    try:
-        with fits.open(orig_cat_path) as cat_hdul:
-            orig_data = cat_hdul[2].data
-        orig_coords = np.column_stack(
-            [
-                np.asarray(orig_data["XWIN_IMAGE"], dtype=float),
-                np.asarray(orig_data["YWIN_IMAGE"], dtype=float),
-            ]
-        )
-        orig_coords = orig_coords[np.all(np.isfinite(orig_coords), axis=1)]
-        orig_tree = cKDTree(orig_coords) if len(orig_coords) > 0 else None
-    except (OSError, IndexError, KeyError) as e:
-        logging.getLogger(__name__).warning(
-            f"Completeness: could not read original-image catalog ({e}); "
-            f"false-match filtering disabled for this sub-tile"
-        )
-        orig_tree = None
-
-    # all_completeness[si][sj] is a list of per-iteration completeness arrays
-    all_completeness = [[[] for _ in range(n_sub_y)] for _ in range(n_sub_x)]
-
-    grid_i, grid_j = tile_info.get("grid_index", (0, 0))
-    for iteration in range(iterations):
-        # Remove per-iteration temp outputs so a tool failure cannot reuse stale files
-        for tmp_path in (sky_image_path, combined_path, det_cat_path):
-            try:
-                os.remove(tmp_path)
-            except FileNotFoundError:
-                pass
-
-        # 1. Generate random star list
-        stars = _generate_star_list(
-            out_path=starlist_path,
-            image_shape=image_shape,
-            n_stars=n_stars,
-            mag_range=mag_range,
-            valid_mask=valid_mask,
-            seed=[grid_i, grid_j, iteration],
-        )
-
-        if len(stars) == 0:
-            continue
-
-        # 2. Run SkyMaker
-        sky_cmd = (
-            f"{skm.bin} {starlist_path} -c {skm.default_config} "
-            f"-IMAGE_NAME {sky_image_path} "
-            f"-IMAGE_SIZE {nx},{ny} "
-            f"-PSF_TYPE FILE -PSF_NAME {psf_path} "
-            f"-MAG_ZEROPOINT {zp:.4f} "
-            f"-MAG_LIMITS {mag_range[0]},{mag_range[1]} "
-            f"{sky_config}"
-        )
-        _, stderr = run_command_shell(cmd=sky_cmd, silent=True, raise_on_error=True)
-
-        if not os.path.isfile(sky_image_path):
-            raise RuntimeError(f"SkyMaker failed to create {sky_image_path}: {stderr}")
-
-        # 3. Inject: add artificial stars to real image
-        with fits.open(sky_image_path) as sky_hdul:
-            sky_data = sky_hdul[0].data.astype(np.float32)
-
-        combined = real_data + sky_data
-        fits.writeto(combined_path, combined, header=header, overwrite=True)
-
-        # 4. Run SExtractor on combined image
-        weight_arg = (
-            f"-WEIGHT_TYPE MAP_WEIGHT -WEIGHT_IMAGE {weight_path}"
-            if weight_path is not None
-            else "-WEIGHT_TYPE NONE"
-        )
-
-        det_cmd = (
-            f"{sxs.bin} -c {sxs.default_config} {combined_path} "
+    def sextractor_cmd(path_image: str, path_catalog: str) -> str:
+        """Dual-image detection on the D of path_image, measurement on it."""
+        return (
+            f"{sxs.bin} -c {sxs.default_config} {det_image_path},{path_image} "
             f"-STARNNW_NAME {sxs.default_nnw} "
-            f"-CATALOG_NAME {det_cat_path} "
+            f"-CATALOG_NAME {path_catalog} "
             f"-GAIN_KEY {setup.keywords.gain} "
             f"-SATUR_KEY {setup.keywords.saturate} "
-            f"{weight_arg} {sex_config}"
+            f"-WEIGHT_TYPE MAP_WEIGHT -WEIGHT_IMAGE {weight_path} {sex_config} "
+            f"{dual_options(det_rms_path, weight_path)}"
         )
-        run_command_shell(cmd=det_cmd, silent=True, raise_on_error=True)
 
-        # 5. Match detections to input list
+    def write_detection_image(data: np.ndarray) -> None:
+        d, _ = detection_arrays(data, weight_data, model, qfac, sigfac)
+        fits.writeto(det_image_path, d, header=header, overwrite=True)
+
+    try:
+        _, rms = detection_arrays(real_data, weight_data, model, qfac, sigfac)
+        fits.writeto(det_rms_path, rms, overwrite=True)
+        del rms
+        write_detection_image(real_data)
+        run_command_shell(
+            cmd=sextractor_cmd(image_path, orig_cat_path),
+            silent=True,
+            raise_on_error=True,
+        )
+
         try:
-            with fits.open(det_cat_path) as cat_hdul:
-                det_data = cat_hdul[2].data
-            det_x = det_data["XWIN_IMAGE"]
-            det_y = det_data["YWIN_IMAGE"]
+            with fits.open(orig_cat_path) as cat_hdul:
+                orig_data = cat_hdul[2].data
+            orig_coords = np.column_stack(
+                [
+                    np.asarray(orig_data["XWIN_IMAGE"], dtype=float),
+                    np.asarray(orig_data["YWIN_IMAGE"], dtype=float),
+                ]
+            )
+            orig_coords = orig_coords[np.all(np.isfinite(orig_coords), axis=1)]
+            orig_tree = cKDTree(orig_coords) if len(orig_coords) > 0 else None
         except (OSError, IndexError, KeyError) as e:
             logging.getLogger(__name__).warning(
-                f"Completeness: could not read detection catalog ({e}); "
-                f"recording 0% recovery for this iteration"
+                f"Completeness: could not read original-image catalog ({e}); "
+                f"false-match filtering disabled for this sub-tile"
             )
-            for si in range(n_sub_x):
-                for sj in range(n_sub_y):
-                    all_completeness[si][sj].append(np.zeros(n_mag))
-            continue
+            orig_tree = None
 
-        # Build KD-tree for fast spatial matching (filter non-finite coordinates)
-        det_coords = np.column_stack(
-            [np.asarray(det_x, dtype=float), np.asarray(det_y, dtype=float)]
-        )
-        det_coords = det_coords[np.all(np.isfinite(det_coords), axis=1)]
-        if len(det_coords) == 0:
-            matched = np.zeros(len(stars), dtype=bool)
-            indices = np.zeros(len(stars), dtype=int)
-            distances = np.full(len(stars), np.inf)
-        else:
-            tree = cKDTree(det_coords)
-            input_coords = stars[:, :2]
-            distances, indices = tree.query(input_coords)
-            matched = distances < match_radius_pix
+        # all_completeness[si][sj] is a list of per-iteration completeness arrays
+        all_completeness = [[[] for _ in range(n_sub_y)] for _ in range(n_sub_x)]
 
-        # Exclude false matches: if the matched detection is closer to an
-        # original (pre-existing) source than to the injected position, it
-        # is not a true recovery.
-        if orig_tree is not None and matched.any():
-            matched_det_coords = det_coords[indices[matched]]
-            orig_dist, _ = orig_tree.query(matched_det_coords)
-            false_match = orig_dist < distances[matched]
-            matched_idx = np.where(matched)[0]
-            matched[matched_idx[false_match]] = False
+        grid_i, grid_j = tile_info.get("grid_index", (0, 0))
+        for iteration in range(iterations):
+            # Remove per-iteration temp outputs so a tool failure cannot reuse stale files
+            for tmp_path in (
+                sky_image_path,
+                combined_path,
+                det_cat_path,
+                det_image_path,
+            ):
+                remove_file(tmp_path)
 
-        input_mag = stars[:, 2]
+            # 1. Generate random star list
+            stars = _generate_star_list(
+                out_path=starlist_path,
+                image_shape=image_shape,
+                n_stars=n_stars,
+                mag_range=mag_range,
+                valid_mask=valid_mask,
+                seed=[grid_i, grid_j, iteration],
+            )
 
-        # 6. Assign each star to a spatial sub-region and bin recovery
-        # Star positions are 1-based (FITS convention), convert to 0-based
-        star_x = stars[:, 0] - 1.0
-        star_y = stars[:, 1] - 1.0
-        star_si = np.clip(
-            np.searchsorted(sub_edges_x, star_x, side="right") - 1, 0, n_sub_x - 1
-        )
-        star_sj = np.clip(
-            np.searchsorted(sub_edges_y, star_y, side="right") - 1, 0, n_sub_y - 1
-        )
+            if len(stars) == 0:
+                continue
 
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore")
-            for si in range(n_sub_x):
-                for sj in range(n_sub_y):
-                    mask = (star_si == si) & (star_sj == sj)
-                    sub_mag = input_mag[mask]
-                    sub_matched_mag = input_mag[mask & matched]
-                    hist_input, _ = np.histogram(sub_mag, bins=mag_edges)
-                    hist_matched, _ = np.histogram(sub_matched_mag, bins=mag_edges)
-                    comp = np.where(
-                        hist_input > 0, 100.0 * hist_matched / hist_input, np.nan
-                    )
-                    all_completeness[si][sj].append(comp)
+            # 2. Run SkyMaker
+            sky_cmd = (
+                f"{skm.bin} {starlist_path} -c {skm.default_config} "
+                f"-IMAGE_NAME {sky_image_path} "
+                f"-IMAGE_SIZE {nx},{ny} "
+                f"-PSF_TYPE FILE -PSF_NAME {psf_path} "
+                f"-MAG_ZEROPOINT {zp:.4f} "
+                f"-MAG_LIMITS {mag_range[0]},{mag_range[1]} "
+                f"{sky_config}"
+            )
+            _, stderr = run_command_shell(cmd=sky_cmd, silent=True, raise_on_error=True)
+
+            if not os.path.isfile(sky_image_path):
+                raise RuntimeError(
+                    f"SkyMaker failed to create {sky_image_path}: {stderr}"
+                )
+
+            # 3. Inject: add artificial stars to real image
+            with fits.open(sky_image_path) as sky_hdul:
+                sky_data = sky_hdul[0].data.astype(np.float32)
+
+            combined = real_data + sky_data
+            fits.writeto(combined_path, combined, header=header, overwrite=True)
+
+            # 4. Run SExtractor on the combined image (detection on its D)
+            write_detection_image(combined)
+            run_command_shell(
+                cmd=sextractor_cmd(combined_path, det_cat_path),
+                silent=True,
+                raise_on_error=True,
+            )
+
+            # 5. Match detections to input list
+            try:
+                with fits.open(det_cat_path) as cat_hdul:
+                    det_data = cat_hdul[2].data
+                det_x = det_data["XWIN_IMAGE"]
+                det_y = det_data["YWIN_IMAGE"]
+            except (OSError, IndexError, KeyError) as e:
+                logging.getLogger(__name__).warning(
+                    f"Completeness: could not read detection catalog ({e}); "
+                    f"recording 0% recovery for this iteration"
+                )
+                for si in range(n_sub_x):
+                    for sj in range(n_sub_y):
+                        all_completeness[si][sj].append(np.zeros(n_mag))
+                continue
+
+            # Build KD-tree for fast spatial matching (filter non-finite coordinates)
+            det_coords = np.column_stack(
+                [np.asarray(det_x, dtype=float), np.asarray(det_y, dtype=float)]
+            )
+            det_coords = det_coords[np.all(np.isfinite(det_coords), axis=1)]
+            if len(det_coords) == 0:
+                matched = np.zeros(len(stars), dtype=bool)
+                indices = np.zeros(len(stars), dtype=int)
+                distances = np.full(len(stars), np.inf)
+            else:
+                tree = cKDTree(det_coords)
+                input_coords = stars[:, :2]
+                distances, indices = tree.query(input_coords)
+                matched = distances < match_radius_pix
+
+            # Exclude false matches: if the matched detection is closer to an
+            # original (pre-existing) source than to the injected position, it
+            # is not a true recovery.
+            if orig_tree is not None and matched.any():
+                matched_det_coords = det_coords[indices[matched]]
+                orig_dist, _ = orig_tree.query(matched_det_coords)
+                false_match = orig_dist < distances[matched]
+                matched_idx = np.where(matched)[0]
+                matched[matched_idx[false_match]] = False
+
+            input_mag = stars[:, 2]
+
+            # 6. Assign each star to a spatial sub-region and bin recovery
+            # Star positions are 1-based (FITS convention), convert to 0-based
+            star_x = stars[:, 0] - 1.0
+            star_y = stars[:, 1] - 1.0
+            star_si = np.clip(
+                np.searchsorted(sub_edges_x, star_x, side="right") - 1, 0, n_sub_x - 1
+            )
+            star_sj = np.clip(
+                np.searchsorted(sub_edges_y, star_y, side="right") - 1, 0, n_sub_y - 1
+            )
+
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore")
+                for si in range(n_sub_x):
+                    for sj in range(n_sub_y):
+                        mask = (star_si == si) & (star_sj == sj)
+                        sub_mag = input_mag[mask]
+                        sub_matched_mag = input_mag[mask & matched]
+                        hist_input, _ = np.histogram(sub_mag, bins=mag_edges)
+                        hist_matched, _ = np.histogram(sub_matched_mag, bins=mag_edges)
+                        comp = np.where(
+                            hist_input > 0, 100.0 * hist_matched / hist_input, np.nan
+                        )
+                        all_completeness[si][sj].append(comp)
+    finally:
+        for tmp_path in temp_paths:
+            remove_file(tmp_path)
 
     # Compute the coarse tile grid_index offset for this tile
     tile_i0, tile_j0 = grid_i, grid_j
@@ -770,6 +819,7 @@ def run_completeness(
     zp: float | None = None,
     image_hdu: int | str = 0,
     weight_hdu: int | str = 0,
+    background_path: str | None = None,
 ) -> list[dict]:
     """
     Run the full completeness analysis on a tile image.
@@ -793,6 +843,9 @@ def run_completeness(
         Index or EXTNAME of the image HDU (default: the primary).
     weight_hdu : int or str
         Index or EXTNAME of the weight HDU (default: the primary).
+    background_path : str
+        Detection background of the tile (``<tile>.background.fits``); the
+        sub-tile detection images are cut from it.
 
     Returns
     -------
@@ -802,6 +855,15 @@ def run_completeness(
 
     """
     from vircampype.tools.fitstools import tile_fits
+
+    if weight_path is None or background_path is None:
+        raise PipelineValueError(
+            "Completeness needs the tile weight and detection background"
+        )
+    # The detection background must belong to this tile (sub-tiles are cut from both)
+    with fits.open(image_path, memmap=True) as hdul:
+        tile_shape = hdul[image_hdu].data.shape
+    read_background(background_path, parent_shape=tile_shape)
 
     # 1. Tile the image
     tile_infos, n_tiles_written = tile_fits(
@@ -847,6 +909,7 @@ def run_completeness(
     kwargs = dict(
         setup=setup,
         zp=zp,
+        background_path=background_path,
         iterations=setup.completeness_iterations,
         mag_range=(setup.completeness_mag_lo, setup.completeness_mag_hi),
         mag_bin=setup.completeness_mag_bin,
@@ -1686,10 +1749,19 @@ def qc_completeness_tile(image_path: str, setup) -> None:
     qc_dir = setup.folders["qc_completeness"]
     results_path = os.path.join(qc_dir, "completeness_results.fits")
     weight_path = image_path.removesuffix(".fits") + ".weight.fits"
+    background_path = setup.path_coadd_background
+    if not os.path.isfile(background_path):
+        raise PipelineFileNotFoundError(
+            f"Completeness: detection background {background_path} not found "
+            "(photometry_tile writes it)"
+        )
 
-    # Skip only if results exist AND are at least as new as the tile and its
-    # weight map (so a rebuilt tile never silently inherits obsolete COMP* cards).
-    newest_input_mtime = os.path.getmtime(image_path)
+    # Skip only if results exist AND are at least as new as the tile, its weight
+    # map and its detection background (so a rebuilt tile or catalog never silently
+    # inherits obsolete COMP* cards).
+    newest_input_mtime = max(
+        os.path.getmtime(image_path), os.path.getmtime(background_path)
+    )
     if os.path.isfile(weight_path):
         newest_input_mtime = max(newest_input_mtime, os.path.getmtime(weight_path))
     if (
@@ -1739,6 +1811,7 @@ def qc_completeness_tile(image_path: str, setup) -> None:
         tiles_dir=setup.folders["temp_completeness_tiles"],
         psf_dir=setup.folders["temp_completeness_psf"],
         zp=zp,
+        background_path=background_path,
     )
 
     if results:
