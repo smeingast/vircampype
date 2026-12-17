@@ -566,6 +566,15 @@ class SkyImages(FitsImages):
             for i, catalog in zip(indices_to_process, paths_tables_sex)
         ]
 
+        # Dual-image runs (tile full and class_star) detect on their own image
+        dual = self.dual_detection and preset in ("full", "class_star")
+        if dual and self.setup.sex_detection_image_path is not None:
+            raise PipelineValueError(
+                "sex_detection_image_path is not supported for tile catalogs "
+                "(they detect on their own detection image)",
+                logger=log,
+            )
+
         # Check if there is a detection image available for each command
         # TODO: Check if this works
         if self.setup.sex_detection_image_path is not None:
@@ -592,15 +601,9 @@ class SkyImages(FitsImages):
 
         # Dual-image runs: detection on D (with its RMS map), measurement on the
         # image; the dual options come last (later options win)
-        if self.dual_detection and preset in ("full", "class_star"):
+        if dual:
             from vircampype.tools.detection import dual_options
 
-            if self.setup.sex_detection_image_path is not None:
-                raise PipelineValueError(
-                    "sex_detection_image_path is not supported for tile catalogs "
-                    "(they detect on their own detection image)",
-                    logger=log,
-                )
             if not return_cmds and indices_to_process:
                 self._check_detection_images()
             for cmd_idx, i in enumerate(indices_to_process):

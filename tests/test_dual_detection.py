@@ -18,6 +18,7 @@ from astropy.io import fits
 
 from tests.test_cube import make_test_setup
 from tests.test_detection import _header, _scene
+from tests.test_gainref import _write_ldac_header
 from tests.test_sdpcheck import make_products
 from tests.test_sextractor_presets import _fwhm_table, _write_ldac
 from vircampype.fits.images.sky import SkyImagesResampled, Stacks, Tile
@@ -107,6 +108,16 @@ class TestTileCommands(_TileCase):
         self.assertFalse(Stacks.dual_detection)
         self.assertFalse(SkyImagesResampled.dual_detection)
         self.assertTrue(Tile.dual_detection)
+        for cls in (Stacks, SkyImagesResampled):
+            with self.subTest(cls.__name__):
+                images = cls(setup=self.setup, file_paths=self.setup.path_coadd)
+                if not os.path.isfile(images.paths_saturation_maps[0]):
+                    shutil.copy(self.path_map, images.paths_saturation_maps[0])
+                cmd = images.sextractor(preset="full", return_cmds=True, silent=True)[0]
+                image = cmd.split(" -STARNNW_NAME ")[0].rsplit(" ", 1)[-1]
+                self.assertEqual(image, self.setup.path_coadd)
+                self.assertNotIn(self.det, cmd)
+                self.assertNotIn("MAP_RMS", cmd)
 
     def test_class_star_matches_full(self):
         self.write_detection_images()
@@ -148,9 +159,58 @@ class TestTileCommands(_TileCase):
             self._class_star_cmd()
 
     def test_legacy_detection_image_refused(self):
-        self.setup.sex_detection_image_path = self.setup.path_coadd
-        with self.assertRaisesRegex(PipelineValueError, "sex_detection_image_path"):
-            self._cmd("full")
+        for path in (self.setup.path_coadd, "/nonexistent/det.fits"):
+            with self.subTest(path):
+                self.setup.sex_detection_image_path = path
+                with self.assertRaisesRegex(
+                    PipelineValueError, "sex_detection_image_path"
+                ):
+                    self._cmd("full")
+
+    def test_classification_tile_inside_detection_images(self):
+        calls = []
+
+        @contextlib.contextmanager
+        def images():
+            calls.append("enter")
+            try:
+                yield
+            finally:
+                calls.append("exit")
+
+        def library():
+            calls.append("library")
+            raise _Stop
+
+        stub = SimpleNamespace(
+            tile=SimpleNamespace(build_class_star_library=library),
+            _tile_detection_images=images,
+        )
+        with self.assertRaises(_Stop):
+            Pipeline.classification_tile.__wrapped__(stub)
+        self.assertEqual(calls, ["enter", "library", "exit"])
+
+    def test_build_tile_background_inputs(self):
+        path_fwhm = self.tile.paths_source_tables(preset="fwhm")[0]
+        tile = MagicMock(wraps=self.tile)
+        tile.paths_source_tables = self.tile.paths_source_tables
+        tile._median_fwhm_pixels = lambda idx: 3.5
+        stub = SimpleNamespace(
+            tile=tile, setup=self.setup, log=logging.getLogger("test_dual_detection")
+        )
+        _write_ldac_header(path_fwhm, {"SEXMWSCL": 0.85})
+        with patch("vircampype.tools.detection.build_background") as build:
+            Pipeline._build_tile_background(stub)
+        kwargs = build.call_args.kwargs
+        self.assertEqual((kwargs["fwhm_px"], kwargs["sigfac"]), (3.5, 0.85))
+        self.assertEqual(kwargs["path_out"], self.setup.path_coadd_background)
+        _write_ldac_header(path_fwhm, {"SEXGAIN": 1.0})
+        with (
+            patch("vircampype.tools.detection.build_background") as build,
+            self.assertRaisesRegex(PipelineValueError, "SEXMWSCL missing"),
+        ):
+            Pipeline._build_tile_background(stub)
+        build.assert_not_called()
 
 
 # --------------------------------------------------------------------------- #
@@ -190,6 +250,9 @@ class TestPhotometryTileFlow(_TileCase):
             sources_tile_cal=MagicMock(),
         )
         stub._tile_catalog_dependents = lambda: Pipeline._tile_catalog_dependents(stub)
+        stub._validate_tile_background = lambda path: (
+            Pipeline._validate_tile_background(stub, path)
+        )
         return stub, path_cat
 
     def _run(self, stub):
@@ -232,18 +295,34 @@ class TestPhotometryTileFlow(_TileCase):
         self.assertIn(("background", None, False), calls)
         self.assertTrue(os.path.isfile(path_cat))
 
-    def test_reuse_needs_background(self):
+    def test_reuse_needs_valid_background(self):
         calls = []
         stub, path_cat = self._stub(calls)
         _write_ldac(path_cat, _fwhm_table([4.0], [0]))
-        with self.assertRaisesRegex(PipelineValueError, "background") as ctx:
+        with open(self.setup.path_coadd, "rb") as f:
+            tile_bytes = f.read()
+        gainref = MagicMock()
+        stub._write_tile_gainref = gainref
+        for corrupt in (False, True):
+            with self.subTest(corrupt=corrupt):
+                if corrupt:
+                    with open(self.setup.path_coadd_background, "w") as f:
+                        f.write("not a FITS file")
+                with self.assertRaisesRegex(
+                    PipelineValueError, "reset from 'photometry_tile'"
+                ) as ctx:
+                    self._run(stub)
+                self.assertIn(path_cat, str(ctx.exception))
+                # raised before the fwhm run and GAINREF: the tile is untouched
+                self.assertEqual(calls, [])
+                gainref.assert_not_called()
+                with open(self.setup.path_coadd, "rb") as f:
+                    self.assertEqual(f.read(), tile_bytes)
+        with patch("vircampype.tools.detection.read_background"):  # a valid one
             self._run(stub)
-        self.assertIn(path_cat, str(ctx.exception))
-        open(self.setup.path_coadd_background, "w").close()
-        calls.clear()
-        self._run(stub)
         self.assertNotIn(("images", None, None), calls)
         self.assertNotIn("background", [c[0] for c in calls])
+        self.assertIn(("sextractor", "full", True), calls)
 
     def _check_stub(self, photometry_done):
         stub = SimpleNamespace(
@@ -251,6 +330,9 @@ class TestPhotometryTileFlow(_TileCase):
             setup=self.setup,
             log=logging.getLogger("test_dual_detection"),
             status=SimpleNamespace(photometry_tile=photometry_done),
+        )
+        stub._validate_tile_background = lambda path: (
+            Pipeline._validate_tile_background(stub, path)
         )
         return stub
 

@@ -105,6 +105,38 @@ class TestCompletenessDual(unittest.TestCase):
         left = set(os.listdir(os.path.dirname(self.sub_image)))
         self.assertEqual(left, {"comp.fits", "comp.weight.fits"})
 
+    def test_cleanup_after_error_mid_loop(self):
+        n_sex = []
+
+        def fake_run(cmd, **kwargs):
+            if "-IMAGE_NAME " in cmd:
+                path = cmd.split("-IMAGE_NAME ")[1].split(" ")[0]
+                fits.PrimaryHDU(np.zeros((150, 180), np.float32)).writeto(path)
+                return "", ""
+            n_sex.append(cmd)
+            if len(n_sex) == 2:  # first iteration: SExtractor fails
+                raise RuntimeError("boom")
+            path_cat = cmd.split("-CATALOG_NAME ")[1].split(" ")[0]
+            _write_ldac(path_cat, Table({"XWIN_IMAGE": [1.0], "YWIN_IMAGE": [1.0]}))
+            return "", ""
+
+        info = {"image": self.sub_image, "weight": self.sub_weight, "psf_model": "p"}
+        with (
+            patch.object(completeness, "run_command_shell", fake_run),
+            patch.object(completeness, "_psfex_to_fits", return_value="psf.fits"),
+            self.assertRaisesRegex(RuntimeError, "boom"),
+        ):
+            completeness.measure_completeness(
+                info,
+                self.setup,
+                iterations=2,
+                n_stars=20,
+                background_path=self.background,
+            )
+        self.assertEqual(len(n_sex), 2)
+        left = set(os.listdir(os.path.dirname(self.sub_image)))
+        self.assertEqual(left, {"comp.fits", "comp.weight.fits"})
+
     def test_weight_and_background_required(self):
         info = {"image": self.sub_image, "weight": None, "psf_model": "psf"}
         with self.assertRaisesRegex(PipelineValueError, "no weight"):

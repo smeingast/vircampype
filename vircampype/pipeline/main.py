@@ -1266,22 +1266,22 @@ class Pipeline:
         it from there. A catalog without a valid background (made before 3.5, or
         an inconsistent product set) raises.
         """
-        from astropy.io import fits
-
-        from vircampype.tools.detection import read_background
-
         if not os.path.isfile(self.setup.path_coadd):
             return
         # Only bypass when overwrite is enabled AND photometry_tile will actually run
         if self.setup.overwrite and not self.status.photometry_tile:
             return
         path_cat = self.tile.paths_source_tables(preset="full")[0]
-        if not os.path.isfile(path_cat):
-            return
-        advice = (
-            "reset from 'photometry_tile' with overwrite (rebuilds the background, "
-            "the catalogs and the products and QC derived from them)"
-        )
+        if os.path.isfile(path_cat):
+            self._validate_tile_background(path_cat)
+
+    def _validate_tile_background(self, path_cat: str):
+        """Raise unless the detection background of the full catalog path_cat is a
+        valid product for the tile."""
+        from astropy.io import fits
+
+        from vircampype.tools.detection import read_background
+
         header = fits.getheader(self.setup.path_coadd, 0)
         try:
             read_background(
@@ -1290,7 +1290,9 @@ class Pipeline:
             )
         except (PipelineFileNotFoundError, PipelineValueError) as e:
             raise PipelineValueError(
-                f"{path_cat} has no valid detection background ({e}): {advice}",
+                f"{path_cat} has no valid detection background ({e}): reset from "
+                "'photometry_tile' with overwrite (rebuilds the background, the "
+                "catalogs and the products and QC derived from them)",
                 logger=self.log,
             ) from e
 
@@ -1380,6 +1382,8 @@ class Pipeline:
                     "the products derived from it) or set overwrite",
                     logger=self.log,
                 )
+            # Before anything touches the tile (fwhm run, GAINREF)
+            self._validate_tile_background(path_cat)
         # FWHM catalogs give SEEING_FWHM of the full run (reused by the classification)
         # and the reference weight of the tile gain GAINREF; the tile's is always
         # rebuilt so that R matches the current tile and settings
@@ -1390,17 +1394,14 @@ class Pipeline:
         self.tile.sextractor(preset="fwhm")
         self._write_tile_gainref(path_reused=path_cat if reuse else None)
         if reuse:
-            if not os.path.isfile(self.setup.path_coadd_background):
-                raise PipelineValueError(
-                    f"{path_cat} exists but its detection background "
-                    f"{self.setup.path_coadd_background} is missing: delete "
-                    f"{', '.join([path_cat] + self._tile_catalog_dependents())} and "
-                    "rerun",
-                    logger=self.log,
-                )
             self.tile.sextractor(preset="full")
         else:
-            remove_file(path_cat)
+            # The old catalog goes before the new background is published (an
+            # error must stop here, not leave it paired with the new background)
+            try:
+                os.remove(path_cat)
+            except FileNotFoundError:
+                pass
             self._build_tile_background()
             kwargs = {}
             if self.setup.sex_winpos_cap:

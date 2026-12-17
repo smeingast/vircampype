@@ -20,8 +20,9 @@ sigma_W = SEXMWSCL / sqrt(W) on good pixels, ``BIG`` elsewhere. Steps:
 - A5 independent coarse sky: clipped mode of the valid, unsaturated I per 64 px mesh,
   3x3 NaN-median, 256 px level with nearest fill for the holes.
 - A6 M on the 8 px grid: A4, holes filled from A5 (never zero).
-- A7 q per 64 px mesh: lower-half scale of D / sigma_W, 3x3 NaN-median,
-  q_det = max(1, q - 2 sigma_emp), 1 on meshes with < 50 % valid pixels.
+- A7 q per 64 px mesh: lower-half scale of D / sigma_W (>= 50 % usable pixels),
+  3x3 NaN-median, meshes without q from the nearest mesh with q (1 if there is
+  none), q_det = max(1, q - 2 sigma_emp).
 - A8 D = I - M on good pixels, 0 elsewhere (header of the tile).
 - A9 sigma_det = sigma_W * q_det on good pixels, ``BIG`` elsewhere (SExtractor flags
   sources touching ``BIG`` with FLAGS_WEIGHT; only invalid pixels may carry it).
@@ -74,8 +75,6 @@ MIN_FRAC = 0.5  # least valid fraction of a bin or mesh
 Z_HALF = 0.6744897501960817  # median of |N(0, 1)|
 BIG = 1e30  # RMS of invalid pixels (SExtractor's BIG)
 
-_CUTOUT_CARDS = ("TILENX", "TILENY")
-
 
 # --------------------------------------------------------------------------- #
 # Helpers
@@ -93,6 +92,14 @@ def _positive(value, what: str) -> float:
     return value
 
 
+def _remove(path: str) -> None:
+    """Remove a file if it exists (other errors raise)."""
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
 def _strips(ny: int, overlap: int):
     """(core start, core end, padded start, padded end) rows of each strip."""
     for y0 in range(0, ny, STRIP):
@@ -102,9 +109,10 @@ def _strips(ny: int, overlap: int):
 
 def _sigma_w(weight: np.ndarray, image: np.ndarray, sigfac: float):
     """(sigma_W, good): sigfac / sqrt(W) on good pixels, BIG elsewhere (float32)."""
+    weight = np.asarray(weight, dtype=np.float32)
     good = np.isfinite(weight) & (weight > 0) & np.isfinite(image)
     s = np.full(weight.shape, BIG, dtype=np.float32)
-    s[good] = np.float32(sigfac) / np.sqrt(weight[good].astype(np.float32))
+    s[good] = np.float32(sigfac) / np.sqrt(weight[good])
     return s, good
 
 
@@ -243,20 +251,17 @@ def _mesh_modes(arr: np.ndarray, mask: np.ndarray) -> np.ndarray:
     return out
 
 
-def _mesh_noise(z: np.ndarray, good: np.ndarray, usable: np.ndarray):
-    """(q, failed) per MESH block: q the lower-half scale of z over usable pixels
-    (upper tail clipped 3x), NaN if undefined; failed = fewer than MIN_FRAC good."""
+def _mesh_noise(z: np.ndarray, usable: np.ndarray) -> np.ndarray:
+    """q per MESH block: the lower-half scale of z over usable pixels (upper tail
+    clipped 3x), NaN with fewer than MIN_FRAC usable pixels or if undefined."""
     ny, nx = z.shape
     shape = ((ny - 1) // MESH + 1, (nx - 1) // MESH + 1)
     q = np.full(shape, np.nan)
-    failed = np.zeros(shape, dtype=bool)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         for j in range(shape[0]):
             for i in range(shape[1]):
                 sl = np.s_[j * MESH : (j + 1) * MESH, i * MESH : (i + 1) * MESH]
-                gg = good[sl]
-                failed[j, i] = gg.sum() < MIN_FRAC * gg.size
                 uu = usable[sl]
                 if uu.sum() < MIN_FRAC * uu.size:
                     continue
@@ -270,28 +275,22 @@ def _mesh_noise(z: np.ndarray, good: np.ndarray, usable: np.ndarray):
                 if not (np.isfinite(sc) and sc > 0) or v2.size < MIN_FRAC * uu.size:
                     continue
                 q[j, i] = sc
-    return q, failed
+    return q
 
 
-def _noise_factor(q: np.ndarray, failed: np.ndarray, name: str):
-    """(q_det, sigma_emp) from the mesh q grid: 3x3 NaN-median (meshes without q
-    inherit their neighbours), NaN on failed meshes; sigma_emp = 1.4826 x median
-    lower-half deviation of all finite meshes (0 if there is no lower half);
-    q_det = max(1, q - Q_NSIG sigma_emp), 1 where undefined."""
-    qs = _nanmedian3x3(q, keep_nan=False)
-    qs[failed] = np.nan
+def _noise_factor(q: np.ndarray) -> tuple[np.ndarray, float]:
+    """(q_det, sigma_emp) from the mesh q grid: 3x3 NaN-median of the meshes with q;
+    sigma_emp = 1.4826 x median lower-half deviation of these (0 if there is no lower
+    half); meshes without q from the nearest mesh with q;
+    q_det = max(1, q - Q_NSIG sigma_emp); 1 everywhere if no mesh has q."""
+    qs = _nanmedian3x3(q, keep_nan=True)
     finite = qs[np.isfinite(qs)]
     if finite.size == 0:
-        raise PipelineValueError(
-            f"No valid noise mesh in {name}: cannot build the detection noise factor"
-        )
+        return np.ones(q.shape), 0.0
     m_q = np.median(finite)
     lower = finite[finite < m_q]
     sig_emp = float(1.4826 * np.median(m_q - lower)) if lower.size else 0.0
-    qdet = np.where(np.isfinite(qs), np.maximum(1.0, qs - Q_NSIG * sig_emp), 1.0)
-    if not np.isfinite(qdet).all():
-        raise PipelineValueError(f"Detection noise factor of {name} is not finite")
-    return qdet, sig_emp
+    return np.maximum(1.0, _fill_nearest(qs) - Q_NSIG * sig_emp), sig_emp
 
 
 def _dog_noise_factor(data, W, sigfac, s1, s2, overlap) -> float:
@@ -393,8 +392,8 @@ def build_background(
         SEXMWSCL of the same catalog (sigma_W = sigfac / sqrt(W)).
     """
     log = logging.getLogger(__name__)
-    fwhm_px = _positive(fwhm_px, f"FWHM {fwhm_px} px of {path_image}")
-    sigfac = _positive(sigfac, f"SEXMWSCL {sigfac} of {path_image}")
+    fwhm_px = _positive(fwhm_px, f"FWHM (px) of {path_image}")
+    sigfac = _positive(sigfac, f"SEXMWSCL of {path_image}")
     tstart = time.time()
     with (
         fits.open(path_image, memmap=True) as fi,
@@ -460,21 +459,21 @@ def build_background(
         # A7: noise factor of D = I - M
         nmy, nmx = (ny - 1) // MESH + 1, (nx - 1) // MESH + 1
         q = np.full((nmy, nmx), np.nan)
-        failed = np.zeros((nmy, nmx), dtype=bool)
         for y0, y1, ya, yb in _strips(ny, Q_SAT_GROW):
-            img = np.asarray(data[ya:yb], dtype=np.float32)
-            sw, good = _sigma_w(np.asarray(W[ya:yb]), img, sigfac)
-            m = upsample_grid(m8, BIN, ya, yb, 0, nx)
+            img = np.asarray(data[y0:y1], dtype=np.float32)
+            sw, good = _sigma_w(W[y0:y1], img, sigfac)
+            m = upsample_grid(m8, BIN, y0, y1, 0, nx)
             with np.errstate(all="ignore"):
                 z = np.where(good, (img - m) / sw, np.nan)
             good &= np.isfinite(z)
-            usable = good & ~_grow_taxicab(np.asarray(S[ya:yb]) > 0, Q_SAT_GROW)
-            c = slice(y0 - ya, y1 - ya)
+            # only the grown saturation map needs the strip overlap
+            sat = _grow_taxicab(np.asarray(S[ya:yb]) > 0, Q_SAT_GROW)
+            usable = good & ~sat[y0 - ya : y1 - ya]
             jy = slice(y0 // MESH, (y1 - 1) // MESH + 1)
-            q[jy], failed[jy] = _mesh_noise(z[c], good[c], usable[c])
-            del img, sw, good, m, z, usable
+            q[jy] = _mesh_noise(z, usable)
+            del img, sw, good, m, z, sat, usable
 
-    qdet, sig_emp = _noise_factor(q, failed, path_image)
+    qdet, sig_emp = _noise_factor(q)
 
     # Product
     mask_frac = n_masked / (ny * nx)
@@ -496,14 +495,17 @@ def build_background(
     hq = _grid_header(header, MESH, "NOISEFAC")
     hq["COMMENT"] = "Detection noise factor q_det; sigma_det = sigma_W * q_det"
     path_part = f"{path_out}.part"
-    fits.HDUList(
-        [
-            p0,
-            fits.ImageHDU(m8.astype(np.float32), header=hb),
-            fits.ImageHDU(qdet.astype(np.float32), header=hq),
-        ]
-    ).writeto(path_part, overwrite=True)
-    os.replace(path_part, path_out)
+    try:
+        fits.HDUList(
+            [
+                p0,
+                fits.ImageHDU(m8.astype(np.float32), header=hb),
+                fits.ImageHDU(qdet.astype(np.float32), header=hq),
+            ]
+        ).writeto(path_part, overwrite=True)
+        os.replace(path_part, path_out)
+    finally:
+        _remove(path_part)
     log.info(
         f"Detection background {path_out} ({ALGORITHM}): FWHM {fwhm_px:.3f} px, "
         f"SEXMWSCL {sigfac:.6f}, DoG k {k:.4f}, {n_margin} margin disks, masked "
@@ -530,14 +532,18 @@ def read_background(
             m8 = None if m8 is None else m8.astype(np.float32)
             qdet = None if qdet is None else qdet.astype(np.float32)
             sizes = hb.get("GRIDSIZE"), hq.get("GRIDSIZE")
-    except KeyError as e:
-        raise PipelineValueError(f"{path_background}: {e}") from e
+    except (KeyError, OSError) as e:  # missing extension, not a FITS file
+        raise PipelineValueError(
+            f"Invalid detection background {path_background}: {e}"
+        ) from e
     problem = None
     if h0.get("DETALGO") != ALGORITHM:
         problem = f"algorithm {h0.get('DETALGO')!r}, expected {ALGORITHM!r}"
     elif sizes != (BIN, MESH):
         problem = f"grid sizes {sizes}, expected {(BIN, MESH)}"
-    elif not all(isinstance(h0.get(key), int) for key in _CUTOUT_CARDS):
+    elif not all(
+        type(h0.get(key)) is int and h0[key] > 0 for key in ("TILENX", "TILENY")
+    ):
         problem = "no valid TILENX/TILENY"
     elif m8 is None or qdet is None:
         problem = "empty grid"
@@ -550,6 +556,8 @@ def read_background(
             problem = f"made for a {ny} x {nx} tile, the tile is {tuple(parent_shape)}"
         elif not (np.isfinite(m8).all() and np.isfinite(qdet).all()):
             problem = "non-finite grid values"
+        elif not (qdet > 0).all():
+            problem = "non-positive noise factor"
     if problem is not None:
         raise PipelineValueError(
             f"Invalid detection background {path_background}: {problem}"
@@ -570,7 +578,12 @@ def model_cutout(
     h0, m8, qdet = read_background(path_background, parent_shape=parent_shape)
     ny, nx = shape
     if not (
-        0 <= x0 and 0 <= y0 and x0 + nx <= h0["TILENX"] and y0 + ny <= h0["TILENY"]
+        ny > 0
+        and nx > 0
+        and 0 <= x0
+        and 0 <= y0
+        and x0 + nx <= h0["TILENX"]
+        and y0 + ny <= h0["TILENY"]
     ):
         raise PipelineValueError(
             f"Cutout {ny} x {nx} at ({x0}, {y0}) outside the {h0['TILENY']} x "
@@ -641,7 +654,8 @@ def write_detection_images(
     hdu: int = 0,
 ) -> None:
     """Write D (with the header of the image: WCS, GAIN/GAINREF, SATURATE) and the
-    detection RMS map of an image from its background product, strip by strip."""
+    detection RMS map of an image from its background product, strip by strip.
+    Existing outputs are replaced; after an error neither output is left."""
     log = logging.getLogger(__name__)
     tstart = time.time()
     with (
@@ -656,23 +670,31 @@ def write_detection_images(
         ny, nx = data.shape
         h0, m8, qdet = read_background(path_background, parent_shape=(ny, nx))
         sigfac = float(h0["SIGFAC"])
-        out_det = fits.StreamingHDU(path_det, _image_header(nx, ny, fi[hdu].header))
-        out_rms = fits.StreamingHDU(path_rms, _image_header(nx, ny))
+        # StreamingHDU appends to an existing file
+        for path in (path_det, path_rms):
+            _remove(path)
         try:
-            for y0 in range(0, ny, STRIP):
-                y1 = min(ny, y0 + STRIP)
-                d, rms = detection_arrays(
-                    data[y0:y1],
-                    W[y0:y1],
-                    upsample_grid(m8, BIN, y0, y1, 0, nx),
-                    upsample_grid(qdet, MESH, y0, y1, 0, nx),
-                    sigfac,
+            with contextlib.ExitStack() as stack:
+                header_det = _image_header(nx, ny, fi[hdu].header)
+                out_det = stack.enter_context(fits.StreamingHDU(path_det, header_det))
+                out_rms = stack.enter_context(
+                    fits.StreamingHDU(path_rms, _image_header(nx, ny))
                 )
-                out_det.write(d)
-                out_rms.write(rms)
-        finally:
-            out_det.close()
-            out_rms.close()
+                for y0 in range(0, ny, STRIP):
+                    y1 = min(ny, y0 + STRIP)
+                    d, rms = detection_arrays(
+                        data[y0:y1],
+                        W[y0:y1],
+                        upsample_grid(m8, BIN, y0, y1, 0, nx),
+                        upsample_grid(qdet, MESH, y0, y1, 0, nx),
+                        sigfac,
+                    )
+                    out_det.write(d)
+                    out_rms.write(rms)
+        except BaseException:
+            for path in (path_det, path_rms):
+                _remove(path)
+            raise
     log.info(
         f"Detection images {path_det}, {path_rms} written in "
         f"{time.time() - tstart:.0f} s"
@@ -691,19 +713,13 @@ def detection_images(
     """Context with the detection images written (``write_detection_images``);
     both files are removed on exit, also after an error."""
     try:
-        for path in (path_det, path_rms):
-            if os.path.exists(path):
-                os.remove(path)
         write_detection_images(
             path_image, path_weight, path_background, path_det, path_rms, hdu=hdu
         )
         yield
     finally:
         for path in (path_det, path_rms):
-            try:
-                os.remove(path)
-            except FileNotFoundError:
-                pass
+            _remove(path)
 
 
 def dual_options(path_rms: str, path_weight: str) -> str:

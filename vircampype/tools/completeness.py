@@ -603,8 +603,7 @@ def measure_completeness(
             f"-CATALOG_NAME {path_catalog} "
             f"-GAIN_KEY {setup.keywords.gain} "
             f"-SATUR_KEY {setup.keywords.saturate} "
-            f"-WEIGHT_TYPE MAP_WEIGHT -WEIGHT_IMAGE {weight_path} {sex_config} "
-            f"{dual_options(det_rms_path, weight_path)}"
+            f"{sex_config} {dual_options(det_rms_path, weight_path)}"
         )
 
     def write_detection_image(data: np.ndarray) -> None:

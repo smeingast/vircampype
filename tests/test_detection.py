@@ -127,19 +127,21 @@ class TestHelpers(unittest.TestCase):
 
     def test_noise_factor(self):
         q = np.full((6, 6), 1.0)
-        failed = np.zeros(q.shape, bool)
-        qdet, sig = det._noise_factor(q, failed, "x")  # constant: no lower half
+        qdet, sig = det._noise_factor(q)  # constant: no lower half
         self.assertEqual(sig, 0.0)
         np.testing.assert_array_equal(qdet, 1.0)
-        q[2:5, 2:5] = 1.6
-        q[3, 3] = np.nan  # inherits its neighbours
-        failed[0, 0] = True  # stays 1
-        q[0, 0] = 5.0
-        qdet, _ = det._noise_factor(q, failed, "x")
-        self.assertAlmostEqual(qdet[3, 3], 1.6)
-        self.assertEqual(qdet[0, 0], 1.0)
-        with self.assertRaisesRegex(PipelineValueError, "No valid noise mesh"):
-            det._noise_factor(q, np.ones(q.shape, bool), "x")
+        q[:, 3:] = 2.0
+        q[:, 5] = np.nan  # border meshes without q: nearest mesh with q
+        q[2, 1] = np.nan  # hole: nearest, not reset to 1
+        qdet, _ = det._noise_factor(q)
+        np.testing.assert_array_equal(qdet[:, 5], qdet[:, 4])
+        self.assertTrue((qdet[:, 5] > 1.5).all())
+        self.assertEqual(qdet[2, 1], qdet[2, 0])
+        self.assertTrue((qdet >= 1.0).all())
+        # no mesh with q at all: 1 everywhere
+        qdet, sig = det._noise_factor(np.full((4, 5), np.nan))
+        np.testing.assert_array_equal(qdet, 1.0)
+        self.assertEqual(sig, 0.0)
 
 
 class TestMargin(unittest.TestCase):
@@ -279,7 +281,7 @@ class TestBuild(_Files):
             det.build_background(pi, pw, ps, self.p("x.fits"), 3.0, SIGFAC)
 
     def test_no_valid_pixels_raises(self):
-        image, weight, satmap, _, _ = self.scene
+        image, _, satmap, _, _ = self.scene
         with self.assertRaises(PipelineValueError):
             self.build(image[:200, :300], np.zeros((200, 300)), satmap[:200, :300])
         self.assertFalse(os.path.exists(self.p("bg.fits")))
@@ -290,7 +292,7 @@ class TestNoiseFactor(_Files):
         ny, nx = 768, 700
         rng = np.random.default_rng(6)
         weight = np.full((ny, nx), 4.0, np.float32)
-        weight[:, nx - 40 :] = 0.0  # last mesh column: 20/60 px valid -> failed
+        weight[:, nx - 40 :] = 0.0  # last mesh column: 20/60 px valid, no q
         sigma = SIGFAC / 2.0
         fac = np.ones((ny, nx), np.float32)
         fac[384:, 384:] = 1.5  # mesh-aligned quadrant
@@ -304,12 +306,12 @@ class TestNoiseFactor(_Files):
         self.assertTrue(np.all(interior_one == 1.0))
         quad = qdet[7:12, 7:10]  # interior of the noisy quadrant
         self.assertLess(np.abs(quad - 1.5).max(), 0.1)
-        self.assertLess(abs(qdet[8, 8] - 1.5), 0.1)  # inherited from neighbours
-        self.assertTrue(np.all(qdet[:, 10] == 1.0))  # failed meshes
-        # D7: no reset to 1 inside failed meshes after upsampling
+        self.assertLess(abs(qdet[8, 8] - 1.5), 0.1)  # nearest mesh with q
+        # meshes without q (tile border) take the nearest mesh with q
+        np.testing.assert_array_equal(qdet[:, 10], qdet[:, 9])
         m, q = det.model_cutout(out, (ny, nx))
         _, rms = det.detection_arrays(image, weight, m, q, SIGFAC)
-        x = nx - 45  # valid pixel inside the failed mesh, next to q ~ 1.5
+        x = nx - 45  # valid pixel inside the border mesh, next to q ~ 1.5
         ratio = rms[600, x] / np.float32(sigma)
         self.assertAlmostEqual(float(ratio), float(q[600, x]), places=5)
         self.assertGreater(ratio, 1.05)
@@ -371,6 +373,45 @@ class TestProduct(_Files):
         with self.assertRaises(PipelineFileNotFoundError):
             det.read_background(self.p("missing.fits"))
 
+    def test_bad_products_rejected(self):
+        def edit(ext, key, value):
+            def change(hdul):
+                hdul[ext].header[key] = value
+
+            return change
+
+        def grid(ext, value):
+            def change(hdul):
+                hdul[ext].data[0, 0] = value
+
+            return change
+
+        cases = {
+            "algorithm": edit(0, "DETALGO", "v3.1"),
+            "grid sizes": edit(1, "GRIDSIZE", 16),
+            "noise grid size": edit(2, "GRIDSIZE", 32),
+            "SIGFAC": edit(0, "SIGFAC", 0.0),
+            "TILENX zero": edit(0, "TILENX", 0),
+            "TILENX bool": edit(0, "TILENX", True),
+            "non-finite": grid(1, np.nan),
+            "non-positive": grid(2, 0.0),
+        }
+        for name, change in cases.items():
+            with self.subTest(name):
+                path = self.p("bad.fits")
+                with fits.open(self.out) as hdul:
+                    change(hdul)
+                    hdul.writeto(path, overwrite=True)
+                with self.assertRaises(PipelineValueError):
+                    det.read_background(path)
+        with open(self.p("junk.fits"), "w") as f:
+            f.write("not a FITS file")
+        with self.assertRaisesRegex(PipelineValueError, "Invalid detection"):
+            det.read_background(self.p("junk.fits"))
+        for shape in ((0, 10), (10, 0)):
+            with self.assertRaisesRegex(PipelineValueError, "outside"):
+                det.model_cutout(self.out, shape)
+
     def test_cutout_equals_full_window(self):
         m, q = det.model_cutout(self.out, (300, 260))
         mc, qc = det.model_cutout(self.out, (90, 70), x0=101, y0=57)
@@ -395,15 +436,32 @@ class TestProduct(_Files):
         np.testing.assert_array_equal(rms[good], expect)
         np.testing.assert_array_equal(d[good], (self.image - m)[good])
 
+    def test_write_detection_images_replaces_outputs(self):
+        pd, pr = self.p("d.fits"), self.p("d.rms.fits")
+        for path in (pd, pr):  # stale outputs (StreamingHDU would append to them)
+            fits.PrimaryHDU(np.ones((3, 3), np.float32)).writeto(path)
+        args = (self.p("tile.fits"), self.p("tile.weight.fits"), self.out, pd, pr)
+        det.write_detection_images(*args)
+        for path in (pd, pr):
+            with fits.open(path) as hdul:
+                self.assertEqual(len(hdul), 1)
+                self.assertEqual(hdul[0].data.shape, (300, 260))
+        # an error leaves no output behind
+        with (
+            patch.object(det, "detection_arrays", side_effect=RuntimeError("boom")),
+            self.assertRaises(RuntimeError),
+        ):
+            det.write_detection_images(*args)
+        self.assertFalse(os.path.exists(pd) or os.path.exists(pr))
+
     def test_context_removes_files(self):
         pd, pr = self.p("d.fits"), self.p("d.rms.fits")
         args = (self.p("tile.fits"), self.p("tile.weight.fits"), self.out, pd, pr)
         with det.detection_images(*args):
             self.assertTrue(os.path.isfile(pd) and os.path.isfile(pr))
         self.assertFalse(os.path.exists(pd) or os.path.exists(pr))
-        with self.assertRaises(RuntimeError):
-            with det.detection_images(*args):
-                raise RuntimeError("boom")
+        with self.assertRaises(RuntimeError), det.detection_images(*args):
+            raise RuntimeError("boom")
         self.assertFalse(os.path.exists(pd) or os.path.exists(pr))
 
     def test_dual_options(self):
