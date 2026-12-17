@@ -269,6 +269,12 @@ class TestDeprecatedKeys(unittest.TestCase):
         self.assertEqual(setup.path_coadd_expmap, f"{tile}TestSetup.expmap.fits")
         self.assertEqual(setup.path_coadd_sources, f"{tile}TestSetup.sources.fits")
         self.assertEqual(setup.path_coadd_weight, f"{tile}TestSetup.weight.fits")
+        self.assertEqual(
+            setup.path_coadd_background, f"{tile}TestSetup.background.fits"
+        )
+        temp = setup.folders["temp"]
+        self.assertEqual(setup.path_coadd_det, f"{temp}TestSetup.det.fits")
+        self.assertEqual(setup.path_coadd_det_rms, f"{temp}TestSetup.det.rms.fits")
 
     def test_no_phase3_folder(self):
         setup = make_test_setup(self._tmp.name)

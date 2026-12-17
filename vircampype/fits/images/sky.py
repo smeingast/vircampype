@@ -266,6 +266,9 @@ class SkyImages(FitsImages):
 
     # GAIN_KEY GAINREF for the full and class_star runs (tiles only)
     use_gainref = False
+    # Full and class_star runs detect on the detection image D with its RMS map
+    # (tools/detection.py; tiles only)
+    dual_detection = False
 
     def __init__(self, setup, file_paths=None):
         super(SkyImages, self).__init__(setup=setup, file_paths=file_paths)
@@ -587,6 +590,36 @@ class SkyImages(FitsImages):
                 except IndexError:
                     cmds[cmd_idx] += f" -{key.upper()} {val}"
 
+        # Dual-image runs: detection on D (with its RMS map), measurement on the
+        # image; the dual options come last (later options win)
+        if self.dual_detection and preset in ("full", "class_star"):
+            from vircampype.tools.detection import dual_options
+
+            if self.setup.sex_detection_image_path is not None:
+                raise PipelineValueError(
+                    "sex_detection_image_path is not supported for tile catalogs "
+                    "(they detect on their own detection image)",
+                    logger=log,
+                )
+            if not return_cmds and indices_to_process:
+                self._check_detection_images()
+            for cmd_idx, i in enumerate(indices_to_process):
+                if os.path.abspath(self.paths_full[i]) != os.path.abspath(
+                    self.setup.path_coadd
+                ):
+                    raise PipelineValueError(
+                        f"Dual-image detection is only set up for the tile "
+                        f"{self.setup.path_coadd}, not {self.paths_full[i]}",
+                        logger=log,
+                    )
+                image_arg = f" {self.paths_sextractor[i]} "
+                cmds[cmd_idx] = cmds[cmd_idx].replace(
+                    image_arg, f" {self.setup.path_coadd_det},{image_arg[1:]}", 1
+                )
+                cmds[cmd_idx] += " " + dual_options(
+                    self.setup.path_coadd_det_rms, master_weight_paths[i]
+                )
+
         # Return commands if set
         if return_cmds:
             return cmds
@@ -662,16 +695,23 @@ class SkyImages(FitsImages):
         # Return Table instance
         return cls(setup=self.setup, file_paths=self.paths_source_tables(preset=preset))
 
-    def _median_fwhm_arcsec(self, idx_file) -> float:
-        """Median stellar FWHM (arcsec) of an image from its 'fwhm' preset catalog.
+    def _check_detection_images(self):
+        """Raise unless the detection image and RMS map of the tile exist (written by
+        ``tools.detection.detection_images`` around the dual-image runs)."""
+        for path in (self.setup.path_coadd_det, self.setup.path_coadd_det_rms):
+            if not os.path.isfile(path):
+                raise PipelineFileNotFoundError(
+                    f"Detection image not found: {path} (dual-image runs need "
+                    "tools.detection.detection_images)"
+                )
+
+    def _median_fwhm_pixels(self, idx_file) -> float:
+        """Median stellar FWHM (px) of an image from its 'fwhm' preset catalog.
 
         Median FWHM_IMAGE of the cleaned sources (as in
-        ``build_class_star_library``) times the pixel scale from the WCS of the
-        image's first data HDU (mean of both axes). Raises if the catalog is missing
-        or has no clean sources.
+        ``build_class_star_library``). Raises if the catalog is missing or has no
+        clean sources.
         """
-        from astropy.wcs.utils import proj_plane_pixel_scales
-
         from vircampype.fits.tables.sextractor import SextractorCatalogs
 
         path_cat = self.paths_source_tables(preset="fwhm")[idx_file]
@@ -685,11 +725,20 @@ class SkyImages(FitsImages):
         )
         if fwhms.size == 0:
             raise PipelineValueError(f"No clean sources in FWHM catalog {path_cat}")
+        return float(np.median(fwhms))
+
+    def _median_fwhm_arcsec(self, idx_file) -> float:
+        """Median stellar FWHM (arcsec) of an image from its 'fwhm' preset catalog:
+        ``_median_fwhm_pixels`` times the pixel scale from the WCS of the image's
+        first data HDU (mean of both axes)."""
+        from astropy.wcs.utils import proj_plane_pixel_scales
+
+        fwhm = self._median_fwhm_pixels(idx_file)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", FITSFixedWarning)
             wcs = WCS(self.headers_data[idx_file][0])
         pixel_scale = float(np.mean(proj_plane_pixel_scales(wcs))) * 3600
-        return float(np.median(fwhms)) * pixel_scale
+        return fwhm * pixel_scale
 
     def _winpos_sigmap_option(self, idx_file) -> str:
         """SExtractor option for the WIN window cap of a class_star run ("" = none).
@@ -803,6 +852,9 @@ class SkyImages(FitsImages):
             cmd += f" -SEEING_FWHM {fwhm_str}"
             # Same WIN window cap as the full catalogue (WIN positions must match)
             cmd += self._winpos_sigmap_option(idx_file)
+            # Same detection image as the full catalogue (dual-image runs)
+            if self.dual_detection:
+                self._check_detection_images()
 
             # Extract catalog path from command and run (always clean up temp cat)
             catalog_path = cmd.split("-CATALOG_NAME ")[1].split(" ")[0]
@@ -4202,6 +4254,7 @@ class Tile(SkyImages):
     """Deep coadd tile combining all offset positions."""
 
     use_gainref = True
+    dual_detection = True
 
     def __init__(self, setup, file_paths=None):
         super(Tile, self).__init__(setup=setup, file_paths=file_paths)

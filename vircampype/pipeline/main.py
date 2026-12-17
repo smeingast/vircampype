@@ -85,6 +85,10 @@ def pipeline_step(status_attr: str, *, message: str, guard: str | None = None):
     return decorator
 
 
+# Files the archive never compresses (besides the products)
+_ARCHIVE_KEEP = (".background.fits", ".winsig.map.fits")
+
+
 def _notify_on_completion(method):
     """Decorator that times a pipeline processor and sends a Pushover notification."""
 
@@ -1223,8 +1227,13 @@ class Pipeline:
 
     @pipeline_step("classification_tile", message="TILE CLASSIFICATION")
     def classification_tile(self):
-        """Run star/galaxy classification on the tile catalog."""
-        self.tile.build_class_star_library()
+        """Run star/galaxy classification on the tile catalog.
+
+        Detects on the detection image of the full catalog (rebuilt from
+        ``<tile>.background.fits``), so that its sources and WIN positions match.
+        """
+        with self._tile_detection_images():
+            self.tile.build_class_star_library()
 
     # =========================================================================== #
     # Photometry
@@ -1248,6 +1257,77 @@ class Pipeline:
         self.stacks.sextractor(preset="full")
         self.sources_stacks_full.calibrate_photometry()
         self.sources_stacks_cal.write_photometric_cards(self.stacks)
+
+    def _check_tile_background(self):
+        """Refuse to reuse a tile full catalog without its detection background.
+
+        The full catalog is extracted on the detection image built from
+        ``<tile>.background.fits``; the classification and the completeness rebuild
+        it from there. A catalog without a valid background (made before 3.5, or
+        an inconsistent product set) raises.
+        """
+        from astropy.io import fits
+
+        from vircampype.tools.detection import read_background
+
+        if not os.path.isfile(self.setup.path_coadd):
+            return
+        # Only bypass when overwrite is enabled AND photometry_tile will actually run
+        if self.setup.overwrite and not self.status.photometry_tile:
+            return
+        path_cat = self.tile.paths_source_tables(preset="full")[0]
+        if not os.path.isfile(path_cat):
+            return
+        advice = (
+            "reset from 'photometry_tile' with overwrite (rebuilds the background, "
+            "the catalogs and the products and QC derived from them)"
+        )
+        header = fits.getheader(self.setup.path_coadd, 0)
+        try:
+            read_background(
+                self.setup.path_coadd_background,
+                parent_shape=(header["NAXIS2"], header["NAXIS1"]),
+            )
+        except (PipelineFileNotFoundError, PipelineValueError) as e:
+            raise PipelineValueError(
+                f"{path_cat} has no valid detection background ({e}): {advice}",
+                logger=self.log,
+            ) from e
+
+    def _tile_detection_images(self):
+        """Context with the tile detection image and RMS map written (temporary)."""
+        from vircampype.tools.detection import detection_images
+
+        tile = self.tile
+        return detection_images(
+            path_image=tile.paths_full[0],
+            path_weight=tile.paths_weights[0],
+            path_background=self.setup.path_coadd_background,
+            path_det=self.setup.path_coadd_det,
+            path_rms=self.setup.path_coadd_det_rms,
+        )
+
+    def _build_tile_background(self):
+        """Detection background of the tile from its 'fwhm' catalog (median FWHM of
+        the clean sources, SEXMWSCL)."""
+        from vircampype.tools.astromatic import sextractor2imagehdr
+        from vircampype.tools.detection import build_background
+
+        tile = self.tile
+        path_fwhm = tile.paths_source_tables(preset="fwhm")[0]
+        headers = sextractor2imagehdr(path_fwhm)
+        if not headers or "SEXMWSCL" not in headers[0]:
+            raise PipelineValueError(
+                f"SEXMWSCL missing in {path_fwhm}", logger=self.log
+            )
+        build_background(
+            path_image=tile.paths_full[0],
+            path_weight=tile.paths_weights[0],
+            path_satmap=tile.paths_saturation_maps[0],
+            path_out=self.setup.path_coadd_background,
+            fwhm_px=tile._median_fwhm_pixels(0),
+            sigfac=headers[0]["SEXMWSCL"],
+        )
 
     def _check_tile_winpos_cap(self):
         """Refuse to reuse a tile full catalog made with the opposite sex_winpos_cap."""
@@ -1275,11 +1355,16 @@ class Pipeline:
     def photometry_tile(self):
         """Extract and photometrically calibrate the tile source catalog.
 
-        With ``sex_winpos_cap`` the WIN window is capped at the local stellar size
-        (``WINPOS_SIGMAP``); the catalogue records the map (``WINPSMAP``). An existing
-        catalogue made with the other setting raises: remove it (and the products
-        derived from it) or set overwrite. Writes PHOTZP, PHOTZPER, PHOTSYS, ABMAGLIM,
-        ABMAGSAT, PSF_FWHM, ELLIPTIC and FLUXCAL into the tile image.
+        Sources are detected on D = tile - background with its noise map and measured
+        on the tile (``tools/detection.py``); the background product
+        ``<tile>.background.fits`` is rebuilt with every new full catalog (the old
+        catalog is removed first, so that no old catalog pairs with a new
+        background). With ``sex_winpos_cap`` the WIN window is capped at the local
+        stellar size (``WINPOS_SIGMAP``); the catalogue records the map
+        (``WINPSMAP``). An existing catalogue made with the other setting, or
+        without its background, raises: remove it (and the products derived from
+        it) or set overwrite. Writes PHOTZP, PHOTZPER, PHOTSYS, ABMAGLIM, ABMAGSAT,
+        PSF_FWHM, ELLIPTIC and FLUXCAL into the tile image.
         """
         from astropy.io import fits
 
@@ -1304,16 +1389,30 @@ class Pipeline:
             pass
         self.tile.sextractor(preset="fwhm")
         self._write_tile_gainref(path_reused=path_cat if reuse else None)
-        if self.setup.sex_winpos_cap and not reuse:
-            path_map = self._build_winsig_map()
-            self.tile.sextractor(preset="full", winpos_sigmap=[path_map])
-            with fits.open(path_cat, mode="update") as hdul:
-                hdul[0].header["WINPSMAP"] = (
-                    os.path.basename(path_map),
-                    "WIN window capped at the local stellar size",
+        if reuse:
+            if not os.path.isfile(self.setup.path_coadd_background):
+                raise PipelineValueError(
+                    f"{path_cat} exists but its detection background "
+                    f"{self.setup.path_coadd_background} is missing: delete "
+                    f"{', '.join([path_cat] + self._tile_catalog_dependents())} and "
+                    "rerun",
+                    logger=self.log,
                 )
-        else:
             self.tile.sextractor(preset="full")
+        else:
+            remove_file(path_cat)
+            self._build_tile_background()
+            kwargs = {}
+            if self.setup.sex_winpos_cap:
+                kwargs["winpos_sigmap"] = [self._build_winsig_map()]
+            with self._tile_detection_images():
+                self.tile.sextractor(preset="full", **kwargs)
+            if self.setup.sex_winpos_cap:
+                with fits.open(path_cat, mode="update") as hdul:
+                    hdul[0].header["WINPSMAP"] = (
+                        os.path.basename(kwargs["winpos_sigmap"][0]),
+                        "WIN window capped at the local stellar size",
+                    )
         self.sources_tile_full.calibrate_photometry()
         self.sources_tile_cal.write_photometric_cards(self.tile)
 
@@ -1375,6 +1474,9 @@ class Pipeline:
         # The full command before GAINREF exists (only its other settings matter)
         probe = Tile(setup=self.setup, file_paths=tile.paths_full)
         probe.use_gainref = False
+        # The comparison is about the measurement side (the detection side of the
+        # dual-image run has its own RMS map and background)
+        probe.dual_detection = False
         cmd_full = probe.sextractor(preset="full", return_cmds=True, silent=True)[0]
         opts_fwhm, opts_full = (
             sextractor_options(cmd_fwhm),
@@ -1686,6 +1788,9 @@ class Pipeline:
         logging.getLogger(__name__).info(
             f"Archive: {n_all - len(fits_files)} product files left uncompressed"
         )
+        # Lossy compression would break the exact rebuild of the tile detection
+        # images (background) and the WIN window cap (map)
+        fits_files = [f for f in fits_files if not f.endswith(_ARCHIVE_KEEP)]
 
         if fits_files:
             n_jobs = min(self.setup.n_jobs, 2)
@@ -1837,6 +1942,7 @@ class Pipeline:
             self.build_saturation_map_tile()
             self.exposure_map_tile()
             self._check_tile_winpos_cap()
+            self._check_tile_background()
             self.photometry_tile()
             self.qc_photometry_tile()
             self.qc_psf_tile()

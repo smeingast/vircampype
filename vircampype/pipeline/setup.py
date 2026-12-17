@@ -520,6 +520,14 @@ class Setup:
         self.path_coadd = f"{self.folders['tile']}{self.name}.fits"
         self.path_coadd_header = self.path_coadd.replace(".fits", ".ahead")
         self.path_coadd_weight = self.path_coadd.replace(".fits", ".weight.fits")
+        # Detection background of the tile (durable) and the temporary detection
+        # image and RMS map of its dual-image SExtractor runs (tools/detection.py)
+        self.path_coadd_background = self.path_coadd.replace(
+            ".fits", ".background.fits"
+        )
+        _det_base = f"{self.local_cache_dir or self.folders['temp']}{self.name}"
+        self.path_coadd_det = f"{_det_base}.det.fits"
+        self.path_coadd_det_rms = f"{_det_base}.det.rms.fits"
         self.path_coadd_expmap = self.path_coadd.replace(".fits", ".expmap.fits")
         self.path_coadd_sources = self.path_coadd.replace(".fits", ".sources.fits")
 

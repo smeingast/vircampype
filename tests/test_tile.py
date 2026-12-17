@@ -79,7 +79,8 @@ class TestTile(unittest.TestCase):
             return_value=sys.executable,
         ):
             cmd = tile.sextractor(preset="full", return_cmds=True, silent=True)[0]
-        self.assertIn(f" {self.path}[0] ", cmd)
+        # Dual-image run: detection on D, measurement on the tile primary
+        self.assertIn(f" {self.setup.path_coadd_det},{self.path}[0] ", cmd)
         self.assertIn(f"-WEIGHT_IMAGE {self.setup.path_coadd_weight} ", cmd)
         self.assertIn(f"-FLAG_IMAGE {path_map} -FLAG_TYPE MAX ", cmd)
         self.assertEqual(cmd.count("-FLAG_IMAGE "), 1)  # not also from the preset

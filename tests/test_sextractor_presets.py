@@ -153,6 +153,9 @@ class TestSextractorPresets(unittest.TestCase):
             self.assertFalse(os.path.exists(self.sxs.path_yml(preset=preset)))
 
     def test_class_star_uses_full_settings(self):
+        # Single-image settings (the dual-image tail is the same for both presets,
+        # see test_dual_detection.py)
+        self.tile.dual_detection = False
         cmd = self.tile.sextractor(preset="class_star", return_cmds=True, silent=True)[
             0
         ]
@@ -244,6 +247,8 @@ class TestSextractorPresets(unittest.TestCase):
                 _write_ldac(path_cat, Table({"FLAGS": np.array(flags, np.int16)}))
 
         self.setup.overwrite = True
+        for path in (self.setup.path_coadd_det, self.setup.path_coadd_det_rms):
+            open(path, "w").close()  # detection images (dual-image run)
         with (
             patch("vircampype.fits.images.sky.run_commands_shell_parallel", fake_run),
             patch("vircampype.fits.images.sky.copy_keywords"),

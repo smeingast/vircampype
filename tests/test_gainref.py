@@ -208,6 +208,8 @@ class TestGainKey(unittest.TestCase):
     def test_full_run_with_gainref_runs(self):
         set_cards(self.setup.path_coadd, [("GAINREF", 75.0, "Gain at R")])
         self.setup.overwrite = True
+        for path in (self.setup.path_coadd_det, self.setup.path_coadd_det_rms):
+            open(path, "w").close()  # detection images (dual-image run)
 
         def fake_run(cmds, **kwargs):
             self.assertIn(" -GAIN_KEY GAINREF ", cmds[0])
