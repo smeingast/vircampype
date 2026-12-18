@@ -22,8 +22,9 @@ An overview of the survey is given in [Meingast et al. 2023a](https://arxiv.org/
 - **Local reference catalogs**: optional local Gaia DR4 and 2MASS catalogs to avoid online queries
 - **Coaddition**: SWarp-based resampling, stacking, and tile construction; optional single-exposure pawprint products
 - **Catalog building**: source catalogs and a Phase 3 source list (`<product>.sources.fits`, one table per detector for stacks and pawprints) for every tile, stack and pawprint product, with full RA/Dec position-error covariance (including the SCAMP cross-axis correlation)
-- **Completeness testing**: artificial star injection/recovery via SkyMaker and PSFEx to measure detection completeness as a function of magnitude
-- **QC plots**: astrometric and photometric quality control diagnostic plots
+- **Tile source detection**: SExtractor dual-image mode. Sources are detected on the tile minus the pipeline's own background model, which follows extended emission and masks compact sources (with a mask radius that grows with brightness), together with a matching noise map. All measurements are made on the original tile. The model is kept as `<tile>.background.fits`
+- **Completeness testing**: artificial star injection/recovery via SkyMaker and PSFEx to measure detection completeness as a function of magnitude, with the same detection and the stored tile background
+- **QC plots**: astrometric and photometric quality control diagnostic plots, including the residuals of every tile and stack source list against Gaia (a SCAMP-style residual scatter and the residuals as a function of pixel position)
 - **Parallel processing**: parallel execution via joblib (threads or processes depending on the operation)
 - **Checkpoint system**: interrupted runs resume from the last completed step
 - **Cluster batch processing**: run many configs on several machines via SSH + Docker using a shared NAS (`vircampype-cluster`) (see [`cluster/README.md`](cluster/README.md))
@@ -136,7 +137,7 @@ python vircampype/pipeline/worker.py --reset all --setup /path/to/setup.yml
 python vircampype/pipeline/worker.py --dry-run --setup /path/to/setup.yml
 ```
 
-The pipeline status records the major.minor version that wrote it. A run started with another minor version (e.g. 3.2 when running 3.3) does not resume and does not accept `--reset progress`; start it fresh with `--reset all`.
+The pipeline status records the major.minor version that wrote it. A run started with another minor version (e.g. 3.3 when running 3.5) does not resume and does not accept `--reset progress`; start it fresh with `--reset all`.
 
 ### 4. Cluster batch processing (optional)
 
@@ -179,11 +180,11 @@ Processes raw science frames through to final co-added products:
 10. **Stacks / Tile** — co-adds resampled images into per-offset stacks and a final tile `<name>.fits` with its weight `<name>.weight.fits` and exact exposure map `<name>.expmap.fits`
 11. **Statistics images** — per-pixel exposure time, image count, astrometric RMS, RA/Dec astrometric correlation, and MJD maps
     - **Saturation maps** — per pawprint, a 0/1 map of pixels at or above 0.95 × their own `SATURATE` (weight > 0); per stack and tile (`<name>.satmap.fits`, uint8), the number of input exposures saturated at each pixel. The `full` SExtractor catalogs read them as `FLAG_IMAGE` (`FLAG_TYPE MAX` → `IMAFLAGS_ISO`), and a source saturated in at least one input exposure gets CFLG reason 4 (replacing the 2MASS bright-limit magnitude cut). Hollow cores of the brightest stars (correlated double sampling: the core is already saturated at the first read and falls below the level inside a saturated ring) are filled where the ring is closed
-12. **Source catalogs** — SExtractor source extraction on pawprints (optional), stacks and tile (optionally with the WIN window cap, `sex_winpos_cap`)
+12. **Source catalogs** — SExtractor source extraction on pawprints (optional), stacks and tile (optionally with the WIN window cap, `sex_winpos_cap`). The tile is detected in dual-image mode on the tile minus its own background model (`<tile>.background.fits`: the model on an 8 px grid and the detection noise factor on a 64 px grid) and measured on the tile; the class-star run uses the same detection
 13. **QC plots** — astrometric and photometric diagnostic plots
 14. **QC summary table** — aggregates the Phase 3 header values of pawprints, stacks and tile (`photzp`, `photzper`, `photzp_scatter` (std of the per-detector PHOTZP of a stack or pawprint), `psf_fwhm`, `ellipticity`, `abmaglim`, `abmagsat`, `comp90`, `comp50`) into `qc/qc_summary.ecsv`
 15. **Completeness** — artificial star injection/recovery to measure detection completeness per sub-tile (optional, via `build_completeness`)
-16. **Source lists** — `<product>.sources.fits` (ESO SCIENCE.SRCTBL) for the tile, every stack and every pawprint product (optional tiers), from the catalog, statistics and classification of each; one table per data array (1 for the tile, 16 for stacks and pawprints)
+16. **Source lists** — `<product>.sources.fits` (ESO SCIENCE.SRCTBL) for the tile, every stack and every pawprint product (optional tiers), from the catalog, statistics and classification of each; one table per data array (1 for the tile, 16 for stacks and pawprints). For the tile and the stacks, the source list is compared with Gaia in two QC plots in `qc/astrometry/`: `<name>.sources.fits_astr_refscatter.pdf` (catalog minus Gaia offsets) and `<name>.sources.fits_astr_pixerror1d.pdf` (the offsets as a function of pixel X and Y)
 17. **Finalization** — Phase 3 check (`sdpcheck`), then PRODCATG, associations and checksums on every product (tile, stacks and pawprints with their weights, exposure map and source lists)
 
 ---
@@ -225,16 +226,16 @@ All parameters below are set in the YAML setup file. Default values are used whe
 | `statistics_coadd` | `numpy` | Tile statistics maps (nimg, exptime, MJD): `numpy` builds them without SWarp, bit-identical to SWarp 2.41.6 and with bounded RAM (`statistics_coadd_mem_max`, MB, default 2048); inputs it cannot reproduce fall back to SWarp. `swarp` always uses SWarp |
 | `photometric_error_correlated_noise` | `true` | Inflate the source-list aperture-magnitude errors for correlated noise: `MAGERR = sqrt(kappa(D)^2 MAGERR_APER^2 + floor^2)`, `kappa(D)^2 = c^2 kappa_resamp(D)^2 + beta pi min(D, dmax)^2/4`, with `kappa_resamp` the noise correlation of the SWarp kernel (computed from `resampling_kernel` and the coadd/`native_pixel_scale` ratio). `false` reproduces the uninflated errors exactly |
 | `photometric_error_noise_scale` | `1.0` | Per-pixel noise calibration `c` of the inflation (empirical, from repeat measurements) |
-| `photometric_error_background_beta` | `0.0084` | Coherent-background term `beta` of the inflation (calibrated on VISIONS H repeats) |
+| `photometric_error_background_beta` | `0.0084` | Coherent-background term `beta` of the inflation (calibrated on H-band repeat observations) |
 | `photometric_error_background_dmax` | `8.0` | Aperture diameter (px) beyond which the `beta` term is held constant (largest calibrated aperture) |
 | `native_pixel_scale` | `0.337` | Native detector pixel scale (arcsec) used for the resampling ratio |
 | `local_gaia_catalog` | `null` | Optional local Gaia DR4 `full_tables` directory (only `GaiaSource/` is read). Default `null` fetches Gaia DR4 online from the ESA CDN; a single-file Gaia FITS catalog (v3.1 and older) is rejected |
 | `gaia_ruwe_max` | `1.4` | Gaia reference stars need `ruwe` below this value (`null` disables the cut; see [Gaia DR4 reference stars](#gaia-dr4-reference-stars)) |
 | `local_2mass_catalog` | `null` | Path to local 2MASS FITS catalog (skip Vizier download) |
 | `reference_mag_lo` / `reference_mag_hi` | `null` | Bright and faint 2MASS magnitude limits for the reference stars (band defaults if unset) |
-| `reference_mag_lo_auto` | `true` | Move the bright limit brighter where the data show no saturation or non-linearity: the offset to 2MASS of point sources in the first calibrated products is checked in 0.25 mag bins and the limit stops 0.25 mag before a 20 mmag departure (at most 2.25 mag brighter, never fainter than `reference_mag_lo`). Used for the zero points, the source list (`REFMAGLO`; the VISIONS release replaces brighter stars with 2MASS by magnitude alone; `FLAGS & 4`, the saturation bit, stays in `SFLG` but does not make `CFLG`/`QFLG` X), `MAGSAT` and QC (the illumination correction runs earlier and keeps the setup limit); stored in `temp/reference_mag_lo.json` and the catalogue headers (`PYPE REFMAG LO`) |
+| `reference_mag_lo_auto` | `true` | Move the bright limit brighter where the data show no saturation or non-linearity: the offset to 2MASS of point sources in the first calibrated products is checked in 0.25 mag bins and the limit stops 0.25 mag before a 20 mmag departure (at most 2.25 mag brighter, never fainter than `reference_mag_lo`). Used for the zero points, the source list (`REFMAGLO`; `FLAGS & 4`, the saturation bit, stays in `SFLG` but does not make `CFLG`/`QFLG` X), `MAGSAT` and QC (the illumination correction runs earlier and keeps the setup limit); stored in `temp/reference_mag_lo.json` and the catalogue headers (`PYPE REFMAG LO`) |
 | `scamp_cache_dir` | `null` | Directory for caching SCAMP `.ahead` header files (in `<scamp_cache_dir>/gaia_dr4/<name>/`) |
-| `local_cache_dir` | `null` | Local directory for disposable temp (header cache, SWarp swap, completeness sub-tiles). Default `null` uses the system temp dir for caches/swap and `path_pype/<name>/temp` for completeness |
+| `local_cache_dir` | `null` | Local directory for disposable temp (header cache, SWarp swap, tile detection images, completeness sub-tiles). Default `null` uses the system temp dir for caches/swap and `path_pype/<name>/temp` for completeness |
 | `sex_winpos_cap` | `false` | Cap SExtractor's windowed-centroid (WIN) window at the local stellar size in the tile catalogue (requires the fork's `WINPOS_SIGMAP`). SExtractor's window has `sigma = 2 FLUX_RADIUS / 2.35`, so extended sources get wide windows that pick up epoch-dependent PSF asymmetry and a spurious proper motion (CrA galaxies: +0.6 mas/yr); with the cap each window is `min(own, local stellar sigma)`, which removes the galaxy PM while stars move by ≤ 0.6 mas. Products: `WINVAR` (stellar window sigma², arcsec², 0 = unknown) in the detector HDUs of the per-pawprint statistics weights (written at tile level from the SCAMP catalogue and `.ahead`; mosaics read it through their statistics symlinks), `<tile>.winsig.fits` (sigma map, arcsec) and `<tile>.winsig.map.fits` (the SExtractor map, pixels) next to the coadd, and `WINPSMAP` in the tile catalogue header; the tile's class-star run uses the same map, so its WIN positions match the full catalogue. Enabling it on an existing reduction: reset the `photometry_tile` status and remove the tile `full` catalogue and everything derived from it (a catalogue made with the other setting raises); tiles need `WINVAR` before their mosaics |
 | `classification_n_seeing` | `32` | Number of SEEING_FWHM grid points for classification |
 | `classification_seeing_step_warn` | `0.05` | Warn if classification FWHM step exceeds this value (arcsec) |
@@ -270,7 +271,7 @@ path_pype/
     ├── products/
     │   ├── pawprints/              # Single-exposure pawprint products and source lists (optional)
     │   ├── stacks/                 # Per-offset stacks, weights, source lists and catalogs
-    │   └── tile/                   # Final co-added tile, its weight and exposure map, source list and catalogs
+    │   └── tile/                   # Final co-added tile, its weight, exposure map, background model, source list and catalogs
     ├── qc/                         # Quality control plots
     │   ├── astrometry/
     │   ├── photometry/
@@ -315,8 +316,7 @@ Every source list (`<product>.sources.fits`) carries three flag columns:
   position errors or magnitudes are not in the source list. An undefined `FWHM` is written as NaN.
 
 - `QFLG`: A/B/C/D for `MAGERR` < 0.10857 / 0.15510 / 0.21714 / otherwise (S/N 10/7/5, as 2MASS) when `CFLG` is
-  False; X when `CFLG` is True. 2MASS rows for bright stars are added by the VISIONS release fold, not by the
-  pipeline.
+  False; X when `CFLG` is True.
 
 In the vicinity of bright stars, the classification (`CLS`) and the photometry of faint sources are less reliable
 (the stellar halo distorts their shapes and backgrounds); they are not flagged.
