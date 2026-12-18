@@ -193,6 +193,10 @@ Processes raw science frames through to final co-added products:
 
 All parameters below are set in the YAML setup file. Default values are used when a parameter is omitted.
 
+For 3.4, remove `no_color`, `force_terminal` and `subprocess_strict` from new setups.
+These options never affected console output or subprocess failures. The YAML and dictionary
+loaders warn and ignore them for compatibility with existing configurations.
+
 | Parameter | Default | Description |
 |---|---|---|
 | `name` | — | Pipeline run name (required) |

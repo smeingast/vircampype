@@ -1,6 +1,6 @@
 import logging
 import os
-from dataclasses import asdict, dataclass
+from dataclasses import InitVar, asdict, dataclass
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
@@ -10,10 +10,10 @@ from joblib import cpu_count
 from regions import Regions
 
 from vircampype.miscellaneous.projection import Projection
-from vircampype.miscellaneous.sourcemasks import *
+from vircampype.miscellaneous.sourcemasks import SourceMasks
 from vircampype.pipeline.errors import PipelineValueError
 from vircampype.tools.gaiatools import GAIA_RELEASE
-from vircampype.tools.systemtools import *
+from vircampype.tools.systemtools import make_folder, read_yml
 
 log = logging.getLogger(__name__)
 
@@ -48,15 +48,14 @@ class Setup:
     console_log_level: str | None = (
         None  # Console verbosity (None -> derived from silent)
     )
-    no_color: bool = False  # Disable ANSI colour on the console
-    force_terminal: bool | None = None  # Force/disable TTY detection (None -> auto)
+    # Preserve the 3.x constructor slots without recording unused settings.
+    no_color: InitVar[bool | None] = None
+    force_terminal: InitVar[bool | None] = None
     file_log: bool = True  # Write the per-run file log (off in containers using stdout)
     log_retention: int | None = (
         None  # Keep at most N pipeline_*.log files (None -> all)
     )
-    subprocess_strict: bool = (
-        False  # Raise on non-zero external-tool exit (else WARN-only)
-    )
+    subprocess_strict: InitVar[bool | None] = None
 
     # What to process
     build_pawprints: bool = False  # Single-exposure pawprint products (MEFIMAGE + weight per exposure, with their photometry)
@@ -411,7 +410,18 @@ class Setup:
     # Folders
     folders: dict[str, str] | None = None  # Pipeline folder tree (auto-generated)
 
-    def __post_init__(self):
+    def __post_init__(self, no_color, force_terminal, subprocess_strict):
+        # Direct Setup(...) callers bypass the YAML/dict loader.
+        for key, value in (
+            ("no_color", no_color),
+            ("force_terminal", force_terminal),
+            ("subprocess_strict", subprocess_strict),
+        ):
+            if value is not None:
+                log.warning(
+                    f"Deprecated setup parameter ignored: {self._deprecated_keys[key]}"
+                )
+
         # Simple setup check
         if (
             not isinstance(self.name, str)
@@ -786,6 +796,16 @@ class Setup:
 
     # Setup keys that are still accepted but ignored (with a warning)
     _deprecated_keys: ClassVar[dict[str, str]] = {
+        "no_color": (
+            "'no_color' was removed: the console never used this setting. Drop it."
+        ),
+        "force_terminal": (
+            "'force_terminal' was removed: terminal detection is automatic. Drop it."
+        ),
+        "subprocess_strict": (
+            "'subprocess_strict' was removed: it never controlled external tool "
+            "error handling. Drop it."
+        ),
         "build_phase3": (
             "'build_phase3' was removed: every product the standard recipes write "
             "is Phase 3 compliant since v3.0. Drop it."
