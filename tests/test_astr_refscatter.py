@@ -139,10 +139,21 @@ class TestRefscatterPlot(unittest.TestCase):
             stats[key] = (int(sel.sum()), mx, my, sx, sy)
         return dict(rows=np.arange(n), dx=dx, dy=dy, hisnr=hisnr, stats=stats)
 
+    def test_auto_range(self):
+        fig, ax = plt.subplots()
+        self.addCleanup(plt.close, fig)
+        res = self._result()
+        draw_astr_refscatter(ax, res)
+        lo, hi = ax.get_xlim()
+        r95 = np.percentile(np.maximum(np.abs(res["dx"]), np.abs(res["dy"])), 95)
+        self.assertEqual(lo, -hi)
+        self.assertEqual(hi % 5, 0)
+        self.assertTrue(r95 <= hi < r95 + 5)
+
     def test_render(self):
         fig, ax = plt.subplots()
         self.addCleanup(plt.close, fig)
-        rows = draw_astr_refscatter(ax, self._result())
+        rows = draw_astr_refscatter(ax, self._result(), half_range=100)
         self.assertEqual(ax.get_xlim(), (-100, 100))
         self.assertEqual(ax.get_ylim(), (-100, 100))
         self.assertTrue(ax.collections[0].get_rasterized())

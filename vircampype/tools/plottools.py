@@ -28,7 +28,7 @@ PHOT_KDE_PEAK = 4.0
 # Astrometric residual scatter QC (SCAMP ASTR_REFERROR2D look): fixed frame, pale red
 # log density under black dots, grey (all) and red (high S/N) marginals
 ASTR_SCATTER_CMAP = LinearSegmentedColormap.from_list(
-    "astr_scatter", ["#ffffff", "#f7d4d4", "#d98c8c"]
+    "astr_scatter", ["#fbe4e4", "#e89393", "#b22a2a"]
 )
 ASTR_SCATTER_GREY = "0.45"
 ASTR_SCATTER_RED = "#d62728"
@@ -355,17 +355,18 @@ def draw_phot_reference(
 def draw_astr_refscatter(
     ax,
     result: dict,
-    half_range: float = 100.0,
+    half_range: float | None = None,
     min_sources: int = 10,
     fontsize: float = 14,
 ) -> list[str]:
     """
-    Draw the catalog-minus-Gaia offsets of ``gaia_refscatter`` on a fixed square
-    frame of +-``half_range`` mas.
+    Draw the catalog-minus-Gaia offsets of ``gaia_refscatter`` on a square frame of
+    +-``half_range`` mas. By default the frame follows the data: the 95th
+    percentile of max(|dx|, |dy|) over all matches, rounded up to 5 mas.
 
-    Layers: a 150 x 150 log density (pale red), the offsets as small black dots,
-    dashed zero lines, and the marginal distributions (100 bins, each normalized to
-    its own peak, at most 22 % of the frame) drawn inward from the bottom (RA) and
+    Layers: a 200 x 200 log density (pale red), the offsets as small black dots,
+    dashed zero lines, and the marginal distributions (400 bins smoothed with a
+    Gaussian of 2 bins, each normalized to its own peak, at most 22 % of the frame) drawn inward from the bottom (RA) and
     left (Dec) axes: grey for all matches, red for the high-S/N sample if it has at
     least ``min_sources`` stars. A box gives N, median and scaled MAD per axis of
     each sample (statistics of all matches, inside and outside the frame) and the
@@ -379,11 +380,14 @@ def draw_astr_refscatter(
     from matplotlib.offsetbox import AnchoredOffsetbox, TextArea, VPacker
 
     dx, dy, hisnr = result["dx"], result["dy"], result["hisnr"]
+    if half_range is None:
+        r95 = np.percentile(np.maximum(np.abs(dx), np.abs(dy)), 95)
+        half_range = max(5.0, 5.0 * np.ceil(r95 / 5.0))
     lim = (-half_range, half_range)
     inside = (np.abs(dx) <= half_range) & (np.abs(dy) <= half_range)
 
     # Density (empty bins white) and points
-    counts, _, _ = np.histogram2d(dx[inside], dy[inside], bins=150, range=(lim, lim))
+    counts, _, _ = np.histogram2d(dx[inside], dy[inside], bins=200, range=(lim, lim))
     if counts.max() > 0:
         ax.imshow(
             np.ma.masked_equal(counts.T, 0),
@@ -398,9 +402,9 @@ def draw_astr_refscatter(
     ax.scatter(
         dx[inside],
         dy[inside],
-        s=0.5,
+        s=2,
         c="black",
-        alpha=0.25,
+        alpha=0.35,
         lw=0,
         zorder=1,
         rasterized=True,
@@ -409,15 +413,18 @@ def draw_astr_refscatter(
     ax.axvline(0, c="0.5", ls="--", lw=0.6, zorder=2)
 
     # Marginals, inward from the bottom and left axes
-    edges = np.linspace(*lim, 101)
+    edges = np.linspace(*lim, 401)
     centers = 0.5 * (edges[1:] + edges[:-1])
     height = 0.22 * 2 * half_range
     samples = [(np.ones(len(dx), dtype=bool), ASTR_SCATTER_GREY)]
     if hisnr.sum() >= min_sources:
         samples.append((hisnr, ASTR_SCATTER_RED))
     for sel, color in samples:
-        hx = np.histogram(dx[sel], bins=edges)[0].astype(float)
-        hy = np.histogram(dy[sel], bins=edges)[0].astype(float)
+        # 400 bins across the frame, smoothed with a Gaussian of 2 bins sigma
+        kernel = np.exp(-0.5 * (np.arange(-6, 7) / 2.0) ** 2)
+        kernel /= kernel.sum()
+        hx = np.convolve(np.histogram(dx[sel], bins=edges)[0], kernel, mode="same")
+        hy = np.convolve(np.histogram(dy[sel], bins=edges)[0], kernel, mode="same")
         if hx.max() > 0:
             ax.plot(
                 centers, -half_range + height * hx / hx.max(), c=color, lw=1.2, zorder=3
@@ -470,8 +477,8 @@ def draw_astr_refscatter(
     ax.set_ylim(*lim)
     ax.set_aspect("equal")
     for axis in (ax.xaxis, ax.yaxis):
-        axis.set_major_locator(MultipleLocator(50))
-        axis.set_minor_locator(MultipleLocator(10))
+        axis.set_major_locator(MaxNLocator(nbins=6, symmetric=True))
+        axis.set_minor_locator(AutoMinorLocator())
     ax.tick_params(which="both", direction="in", top=True, right=True)
     ax.tick_params(which="major", length=8, labelsize=fontsize)
     ax.tick_params(which="minor", length=4)
