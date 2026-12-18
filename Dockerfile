@@ -15,7 +15,7 @@ WORKDIR /root
 
 # Build all C tools in one layer, then clean sources and strip binaries
 RUN git clone -b feature/multi-seeing-class-star https://github.com/smeingast/sextractor.git && \
-    cd sextractor && git checkout 5cb35ce4ff49a0aab3c46c8d7682cd197d8ee7f7 && \
+    cd sextractor && git checkout 92c4243fc8a9210461d43163d73a05b72a7aa215 && \
     ./autogen.sh && ./configure --enable-openblas && make -j"$(nproc)" && make install && \
     cd /root && git clone https://github.com/astromatic/scamp.git && \
     cd scamp && git checkout 83475300f2ce5a1647c78d2899c92b10f8a61c4d && ./autogen.sh && ./configure --enable-openblas --enable-plplot && make -j"$(nproc)" && make install && \
