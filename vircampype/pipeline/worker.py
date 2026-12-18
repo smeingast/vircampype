@@ -74,7 +74,8 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--refresh-photometry",
         help=(
             "Refresh a finished run for a new photometric error model: photometric "
-            "cards, source lists, ZP QC plots and QC summary, then reseal products."
+            "cards, source lists, ZP and Gaia QC plots and QC summary, then reseal "
+            "products."
         ),
         action="store_true",
     )

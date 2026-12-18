@@ -1715,8 +1715,9 @@ class Pipeline:
         photometric cards are recomputed from the existing calibrated catalogs and
         written into the images; every card but PHOTZPER must keep its value. Then
         the source lists (PHOTIERR, MAGERR, QFLG), the ZP and Gaia QC plots and
-        the QC summary are deleted and built again, and all products are sealed again (PROCSOFT/PROCCOMM of
-        this version, the original ones kept in ORIGSOFT/ORIGCOMM). The status,
+        the QC summary are deleted and built again, and all products are sealed
+        again (PROCSOFT/PROCCOMM of this version, the original ones kept in
+        ORIGSOFT/ORIGCOMM). The status,
         SExtractor, the calibrated tables, completeness, statistics and
         classification are not touched, and no pixel data are written. Safe to run
         again after an interruption.
