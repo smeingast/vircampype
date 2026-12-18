@@ -267,12 +267,15 @@ class TestRefreshPhotometry(unittest.TestCase):
             build_stacks=False,
             build_tile=True,
             photometric_error_floor=FLOOR_NEW,
-            folders={"qc": folder},
+            qc_plots=True,
+            folders={"qc": folder, "qc_astrometry": folder},
         )
         self.old = [
             f"{folder}tile.sources.fits",
             f"{folder}tile.zp.pdf",
             f"{folder}qc_summary.ecsv",
+            f"{folder}tile.sources.fits_astr_refscatter.pdf",
+            f"{folder}tile.sources.fits_astr_pixerror1d.pdf",
         ]
         for path in self.old:
             open(path, "w").close()
@@ -302,6 +305,7 @@ class TestRefreshPhotometry(unittest.TestCase):
         for path in self.old:
             self.assertFalse(os.path.exists(path), path)
         catalogs.plot_qc_phot_zp.assert_called_once()
+        catalogs.plot_qc_astrometry_scatter.assert_called_once()
         catalogs.build_public_catalog.assert_called_once_with(
             photerr_internal=FLOOR_NEW, paths_images=pipeline.tile.paths_full
         )

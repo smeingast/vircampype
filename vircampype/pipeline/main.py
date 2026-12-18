@@ -1714,8 +1714,8 @@ class Pipeline:
         delivered product family (pawprints, stacks, tile, as built) the
         photometric cards are recomputed from the existing calibrated catalogs and
         written into the images; every card but PHOTZPER must keep its value. Then
-        the source lists (PHOTIERR, MAGERR, QFLG), the ZP QC plots and the QC
-        summary are deleted and built again, and all products are sealed again (PROCSOFT/PROCCOMM of
+        the source lists (PHOTIERR, MAGERR, QFLG), the ZP and Gaia QC plots and
+        the QC summary are deleted and built again, and all products are sealed again (PROCSOFT/PROCCOMM of
         this version, the original ones kept in ORIGSOFT/ORIGCOMM). The status,
         SExtractor, the calibrated tables, completeness, statistics and
         classification are not touched, and no pixel data are written. Safe to run
@@ -1766,10 +1766,18 @@ class Pipeline:
 
         # Delete what is regenerated, then build it again (a failure leaves it missing)
         paths = [os.path.join(self.setup.folders["qc"], "qc_summary.ecsv")]
+        qc_astrometry = self.setup.folders["qc_astrometry"]
         for catalogs, images, zp_plot in built:
-            paths += [p.replace(".fits", ".sources.fits") for p in images.paths_full]
+            sources = [p.replace(".fits", ".sources.fits") for p in images.paths_full]
+            paths += sources
             if zp_plot:
                 paths += catalogs.paths_qc_plots(paths=None, prefix="zp")
+                # Gaia QC plots: their high-S/N sample is cut on MAGERR
+                paths += [
+                    f"{qc_astrometry}{os.path.basename(p)}_astr_{kind}.pdf"
+                    for p in sources
+                    for kind in ("refscatter", "pixerror1d")
+                ]
         for path in paths:
             if os.path.isfile(path):
                 os.remove(path)
@@ -1780,6 +1788,8 @@ class Pipeline:
             catalogs.build_public_catalog(
                 photerr_internal=floor, paths_images=images.paths_full
             )
+            if zp_plot and self.setup.qc_plots:
+                catalogs.plot_qc_astrometry_scatter()
 
         self.build_qc_summary(force=True)
         self.finalize_products()
