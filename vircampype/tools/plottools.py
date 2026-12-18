@@ -29,8 +29,8 @@ PHOT_DENSITY_VMAX = 1.5  # log10 stars per cell (real tiles reach 1.1 to 1.3)
 PHOT_KDE_BANDWIDTH = 0.1
 PHOT_KDE_PEAK = 4.0
 
-# Astrometric residual scatter QC (SCAMP ASTR_REFERROR2D look): fixed frame, pale red
-# log density under black dots, grey (all) and red (high S/N) marginals
+# Astrometric residual scatter QC (SCAMP ASTR_REFERROR2D look): auto frame, red log
+# density under black dots, grey (all) and red (high S/N) marginals
 ASTR_SCATTER_CMAP = LinearSegmentedColormap.from_list(
     "astr_scatter", ["#fbe4e4", "#e89393", "#b22a2a"]
 )
@@ -380,13 +380,13 @@ def draw_astr_refscatter(
     +-``half_range`` mas. By default the frame follows the data
     (``astr_half_range``).
 
-    Layers: a 200 x 200 log density (pale red), the offsets as small black dots,
-    dashed zero lines, and the marginal distributions (400 bins smoothed with a
-    Gaussian of 2 bins, each normalized to its own peak, at most 22 % of the frame) drawn inward from the bottom (RA) and
-    left (Dec) axes: grey for all matches, red for the high-S/N sample if it has at
-    least ``min_sources`` stars. A box gives N, median and scaled MAD per axis of
-    each sample (statistics of all matches, inside and outside the frame) and the
-    number outside the frame.
+    Layers: a 200 x 200 log density (red), the offsets as small black dots, dashed
+    zero lines, and the marginal distributions (400 bins smoothed with a Gaussian of
+    2 bins, each normalized to its own peak, at most 22 % of the frame) drawn inward
+    from the bottom (RA) and left (Dec) axes: grey for all matches, red for the
+    high-S/N sample if it has at least ``min_sources`` stars. A box gives N, median
+    and scaled MAD per axis of each sample (statistics of all matches, inside and
+    outside the frame) and the number outside the frame.
 
     Returns
     -------

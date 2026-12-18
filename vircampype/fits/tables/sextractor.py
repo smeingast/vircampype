@@ -162,8 +162,8 @@ def plot_sources_refscatter(
     be None (not written); both come from one Gaia match.
 
     All table HDUs (tile: one, stack: 16) are pooled. Pixel positions come from the
-    WCS of the image ``<name>.fits`` next to the source list (stacks: detector
-    positions, pooled over detectors). Fewer than 10 matches: warning, no plot. If
+    WCS of the image ``<name>.fits`` next to the source list (stacks: positions in
+    each stack extension, pooled). Fewer than 10 matches: warning, no plot. If
     the image or its WCS is unusable: warning, no pixel plot.
 
     Parameters
