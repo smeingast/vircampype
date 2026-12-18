@@ -167,7 +167,8 @@ class TestPhotometricCards(unittest.TestCase):
         self.assertEqual(values["PHOTZP"], round(float(np.mean(zps)), 4))
         self.assertEqual(
             values["PHOTZPER"],
-            round(math.sqrt(0.02**2 + float(np.std(zps)) ** 2 + 0.01**2), 4),
+            # The setup's error floor (0.01) does not enter PHOTZPER
+            round(math.sqrt(0.02**2 + float(np.std(zps)) ** 2), 4),
         )
 
         mask = (table["FLAGS"] == 0) & (table["CLASS_STAR"] > 0.8)
@@ -484,7 +485,8 @@ class TestMatchedApertureZp(unittest.TestCase):
 
         zp, zperr = matched_aperture_zp(hdr, setup)
         self.assertAlmostEqual(zp, 25.0)
-        self.assertAlmostEqual(zperr, np.sqrt(0.005**2 + np.std(zps) ** 2 + 0.01**2))
+        # Formal calibration error only; the floor (0.01) stays out
+        self.assertAlmostEqual(zperr, np.sqrt(0.005**2 + np.std(zps) ** 2))
 
         del hdr["HIERARCH PYPE ZP MAG_APER_MATCHED 2"]
         with self.assertRaises(PipelineValueError):

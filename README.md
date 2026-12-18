@@ -135,9 +135,17 @@ python vircampype/pipeline/worker.py --reset all --setup /path/to/setup.yml
 
 # Validate setup paths without processing
 python vircampype/pipeline/worker.py --dry-run --setup /path/to/setup.yml
+
+# Refresh the photometric error model of a finished run in place
+python vircampype/pipeline/worker.py --refresh-photometry --setup /path/to/setup.yml
+
+# Compare the refreshed products with a copy of the object folder made before the refresh
+python vircampype/pipeline/worker.py --check-refresh /path/to/copy/<name> --setup /path/to/setup.yml
 ```
 
 The pipeline status records the major.minor version that wrote it. A run started with another minor version (e.g. 3.3 when running 3.5) does not resume and does not accept `--reset progress`; start it fresh with `--reset all`.
+
+`--refresh-photometry` updates a finished run after a change of `photometric_error_floor` without reprocessing. It recomputes the photometric header cards from the existing calibrated catalogs (only `PHOTZPER` may change), builds the source lists (`PHOTIERR`, `MAGERR`, `QFLG`), the zero-point and Gaia QC plots and the QC summary again, and seals the products again. `PROCSOFT`/`PROCCOMM` then name the version that ran the refresh, and the original values are kept in `ORIGSOFT`/`ORIGCOMM`. No pixel data are written. The intermediate catalogs must still be present, so pawprint products cannot be refreshed after `archive`. `--check-refresh` compares the result with the copy and exits with 1 on any deviation.
 
 ### 4. Cluster batch processing (optional)
 
@@ -182,7 +190,7 @@ Processes raw science frames through to final co-added products:
     - **Saturation maps** — per pawprint, a 0/1 map of pixels at or above 0.95 × their own `SATURATE` (weight > 0); per stack and tile (`<name>.satmap.fits`, uint8), the number of input exposures saturated at each pixel. The `full` SExtractor catalogs read them as `FLAG_IMAGE` (`FLAG_TYPE MAX` → `IMAFLAGS_ISO`), and a source saturated in at least one input exposure gets CFLG reason 4 (replacing the 2MASS bright-limit magnitude cut). Hollow cores of the brightest stars (correlated double sampling: the core is already saturated at the first read and falls below the level inside a saturated ring) are filled where the ring is closed
 12. **Source catalogs** — SExtractor source extraction on pawprints (optional), stacks and tile (optionally with the WIN window cap, `sex_winpos_cap`). The tile is detected in dual-image mode on the tile minus its own background model (`<tile>.background.fits`: the model on an 8 px grid and the detection noise factor on a 64 px grid) and measured on the tile; the class-star run uses the same detection
 13. **QC plots** — astrometric and photometric diagnostic plots
-14. **QC summary table** — aggregates the Phase 3 header values of pawprints, stacks and tile (`photzp`, `photzper`, `photzp_scatter` (std of the per-detector PHOTZP of a stack or pawprint), `psf_fwhm`, `ellipticity`, `abmaglim`, `abmagsat`, `comp90`, `comp50`) into `qc/qc_summary.ecsv`
+14. **QC summary table** — aggregates the Phase 3 header values of pawprints, stacks and tile (`photzp`, `photzper`, `photzp_scatter` (std of the per-detector PHOTZP of a stack or pawprint), `psf_fwhm`, `ellipticity`, `abmaglim`, `abmagsat`, `comp90`, `comp50`) into `qc/qc_summary.ecsv`. `PHOTZPER` is the formal zero-point uncertainty (median per-aperture zero-point error and zero-point scatter over the apertures, added in quadrature); `photometric_error_floor` does not enter it and is applied only to the source-list `MAGERR` (recorded as `PHOTIERR`)
 15. **Completeness** — artificial star injection/recovery to measure detection completeness per sub-tile (optional, via `build_completeness`)
 16. **Source lists** — `<product>.sources.fits` (ESO SCIENCE.SRCTBL) for the tile, every stack and every pawprint product (optional tiers), from the catalog, statistics and classification of each; one table per data array (1 for the tile, 16 for stacks and pawprints). For the tile and the stacks, the source list is compared with Gaia in two QC plots in `qc/astrometry/`: `<name>.sources.fits_astr_refscatter.pdf` (catalog minus Gaia offsets) and `<name>.sources.fits_astr_pixerror1d.pdf` (the offsets as a function of pixel X and Y)
 17. **Finalization** — Phase 3 check (`sdpcheck`), then PRODCATG, associations and checksums on every product (tile, stacks and pawprints with their weights, exposure map and source lists)

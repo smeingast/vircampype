@@ -1652,10 +1652,11 @@ class Pipeline:
 
     # =========================================================================== #
     # QC summary
-    def build_qc_summary(self):
-        """Build the QC summary table from stacks, tile and pawprints."""
+    def build_qc_summary(self, force: bool = False):
+        """Build the QC summary table from stacks, tile and pawprints (``force``:
+        also when the status marks it complete)."""
 
-        if self.status.qc_summary:
+        if self.status.qc_summary and not force:
             # Routine checkpoint skip: INFO + console line, not a warning.
             logging.getLogger(__name__).info(
                 "Skipping QC SUMMARY TABLE: already complete"
@@ -1703,6 +1704,97 @@ class Pipeline:
 
         logging.getLogger(__name__).info("Finalizing Phase 3 products")
         finalize_products(self)
+
+    # =========================================================================== #
+    # Photometry refresh of a finished run
+    def refresh_photometry(self):
+        """Bring the photometric error model of a finished run up to date in place.
+
+        For a new ``photometric_error_floor`` (or PHOTZPER formula) only: for every
+        delivered product family (pawprints, stacks, tile, as built) the
+        photometric cards are recomputed from the existing calibrated catalogs and
+        written into the images; every card but PHOTZPER must keep its value. Then
+        the source lists (PHOTIERR, MAGERR, QFLG), the ZP and Gaia QC plots and
+        the QC summary are deleted and built again, and all products are sealed
+        again (PROCSOFT/PROCCOMM of this version, the original ones kept in
+        ORIGSOFT/ORIGCOMM). The status,
+        SExtractor, the calibrated tables, completeness, statistics and
+        classification are not touched, and no pixel data are written. Safe to run
+        again after an interruption.
+
+        Raises
+        ------
+        PipelineValueError
+            If the run builds no products or has not finished them, or a
+            photometric card other than PHOTZPER would change.
+        """
+        log = logging.getLogger(__name__)
+        families = [
+            (flag, step)
+            for flag, step in (
+                (self.setup.build_pawprints, "public_catalog_pawprints"),
+                (self.setup.build_stacks, "public_catalog_stacks"),
+                (self.setup.build_tile, "public_catalog"),
+            )
+            if flag
+        ]
+        if not families:
+            raise PipelineValueError("Setup builds no products to refresh", logger=log)
+        unfinished = [step for _, step in families if not getattr(self.status, step)]
+        if unfinished:
+            raise PipelineValueError(
+                f"Run not finished ({', '.join(unfinished)} not complete); "
+                "refresh only finished runs",
+                logger=log,
+            )
+        log.info(
+            "Refreshing photometry with photometric_error_floor="
+            f"{self.setup.photometric_error_floor}"
+        )
+
+        # Photometric cards first: the source lists copy them from the images
+        unchanged = ("PHOTZP", "PHOTSYS", "ABMAGLIM", "ABMAGSAT", "PSF_FWHM")
+        unchanged += ("ELLIPTIC",)
+        built = []  # (catalogs, images, ZP plot)
+        if self.setup.build_pawprints:
+            built.append((self.sources_resampled_cal, self.pawprints, False))
+        if self.setup.build_stacks:
+            built.append((self.sources_stacks_cal, self.stacks, True))
+        if self.setup.build_tile:
+            built.append((self.sources_tile_cal, self.tile, True))
+        for catalogs, images, _ in built:
+            catalogs.write_photometric_cards(images, unchanged=unchanged)
+
+        # Delete what is regenerated, then build it again (a failure leaves it missing)
+        paths = [os.path.join(self.setup.folders["qc"], "qc_summary.ecsv")]
+        qc_astrometry = self.setup.folders["qc_astrometry"]
+        for catalogs, images, zp_plot in built:
+            sources = [p.replace(".fits", ".sources.fits") for p in images.paths_full]
+            paths += sources
+            if zp_plot:
+                paths += catalogs.paths_qc_plots(paths=None, prefix="zp")
+                # Gaia QC plots: their high-S/N sample is cut on MAGERR
+                paths += [
+                    f"{qc_astrometry}{os.path.basename(p)}_astr_{kind}.pdf"
+                    for p in sources
+                    for kind in ("refscatter", "pixerror1d")
+                ]
+        for path in paths:
+            if os.path.isfile(path):
+                os.remove(path)
+        floor = self.setup.photometric_error_floor
+        for catalogs, images, zp_plot in built:
+            if zp_plot:
+                catalogs.plot_qc_phot_zp(axis_size=5)
+            catalogs.build_public_catalog(
+                photerr_internal=floor, paths_images=images.paths_full
+            )
+            if zp_plot and self.setup.qc_plots:
+                catalogs.plot_qc_astrometry_scatter()
+
+        self.build_qc_summary(force=True)
+        self.finalize_products()
+        log.info("Photometry refresh complete")
 
     # =========================================================================== #
     @pipeline_step("public_catalog_pawprints", message="PAWPRINTS SOURCE LISTS")
