@@ -6,12 +6,16 @@ from matplotlib.colors import LinearSegmentedColormap, ListedColormap, LogNorm
 from matplotlib.ticker import AutoMinorLocator, MaxNLocator, MultipleLocator
 from sklearn.neighbors import KernelDensity
 
+from vircampype.tools.wcstools import binned_median_sigma
+
 __all__ = [
     "plot_value_detector",
     "get_plotgrid",
     "point_density",
     "draw_phot_reference",
+    "astr_half_range",
     "draw_astr_refscatter",
+    "draw_astr_pixerror1d",
 ]
 
 # Reference photometry QC: fixed scales, so that frames of different products and
@@ -352,6 +356,18 @@ def draw_phot_reference(
     return ax_kde
 
 
+def astr_half_range(dx: np.ndarray, dy: np.ndarray) -> float:
+    """
+    Half range (mas) shared by the astrometric residual plots: the 95th percentile of
+    max(|dx|, |dy|) over all matches, rounded up to 5 mas, at least 5 mas.
+    """
+    r = np.maximum(np.abs(np.asarray(dx, float)), np.abs(np.asarray(dy, float)))
+    r = r[np.isfinite(r)]
+    if len(r) == 0:
+        return 5.0
+    return max(5.0, 5.0 * float(np.ceil(np.percentile(r, 95) / 5.0)))
+
+
 def draw_astr_refscatter(
     ax,
     result: dict,
@@ -361,8 +377,8 @@ def draw_astr_refscatter(
 ) -> list[str]:
     """
     Draw the catalog-minus-Gaia offsets of ``gaia_refscatter`` on a square frame of
-    +-``half_range`` mas. By default the frame follows the data: the 95th
-    percentile of max(|dx|, |dy|) over all matches, rounded up to 5 mas.
+    +-``half_range`` mas. By default the frame follows the data
+    (``astr_half_range``).
 
     Layers: a 200 x 200 log density (pale red), the offsets as small black dots,
     dashed zero lines, and the marginal distributions (400 bins smoothed with a
@@ -381,8 +397,7 @@ def draw_astr_refscatter(
 
     dx, dy, hisnr = result["dx"], result["dy"], result["hisnr"]
     if half_range is None:
-        r95 = np.percentile(np.maximum(np.abs(dx), np.abs(dy)), 95)
-        half_range = max(5.0, 5.0 * np.ceil(r95 / 5.0))
+        half_range = astr_half_range(dx, dy)
     lim = (-half_range, half_range)
     inside = (np.abs(dx) <= half_range) & (np.abs(dy) <= half_range)
 
@@ -485,3 +500,171 @@ def draw_astr_refscatter(
     ax.set_xlabel(r"$\Delta\alpha\cos\delta$ (mas)", fontsize=fontsize)
     ax.set_ylabel(r"$\Delta\delta$ (mas)", fontsize=fontsize)
     return [text for text, _ in stat_rows]
+
+
+def draw_astr_pixerror1d(
+    axes,
+    result: dict,
+    x: np.ndarray,
+    y: np.ndarray,
+    naxis: tuple[int, int],
+    detector: bool = False,
+    half_range: float | None = None,
+    nbins: int = 32,
+    min_sources: int = 20,
+    fontsize: float = 14,
+) -> dict:
+    """
+    Draw the catalog-minus-Gaia offsets of ``gaia_refscatter`` against pixel position
+    (SCAMP ASTR_PIXERROR1D look) on a 2 x 2 grid: rows RA cos Dec and Dec offsets,
+    columns X and Y (FITS pixels, 1-based). All panels share the residual range of
+    ``draw_astr_refscatter`` (``astr_half_range``).
+
+    Layers per panel: a 200 x 150 log density (pale red), the offsets as faint black
+    dots, a dashed zero line, and in ``nbins`` equal bins across the axis the median
+    (black) with a grey band of +-1.4826 MAD of all matches and the median of the
+    high-S/N matches (red). Bins with fewer than ``min_sources`` stars of a sample are
+    left empty (the line breaks). Statistics use all matches, inside and outside
+    the frame.
+
+    Parameters
+    ----------
+    axes : array-like
+        2 x 2 axes.
+    result : dict
+        ``gaia_refscatter`` result.
+    x, y : np.ndarray
+        Pixel position of each accepted match (``result["rows"]``).
+    naxis : tuple[int, int]
+        Image size (NAXIS1, NAXIS2); the X and Y axes span 0.5 to NAXIS + 0.5.
+    detector : bool, optional
+        Label the axes "Detector X/Y" (stacks: pooled detector positions).
+
+    Returns
+    -------
+    dict
+        Per panel key (component, axis) with component in ``dx``/``dy`` and axis in
+        ``x``/``y``: bin centers, all-match median, sigma and high-S/N median.
+    """
+    from matplotlib import patheffects
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
+
+    axes = np.asarray(axes)
+    hisnr = result["hisnr"]
+    if half_range is None:
+        half_range = astr_half_range(result["dx"], result["dy"])
+    lim = (-half_range, half_range)
+    halo = [patheffects.withStroke(linewidth=4.5, foreground="white")]
+    word = "Detector" if detector else "Image"
+    binned = {}
+    for row, (comp, label) in enumerate(
+        (("dx", r"$\Delta\alpha\cos\delta$ (mas)"), ("dy", r"$\Delta\delta$ (mas)"))
+    ):
+        res = np.asarray(result[comp], dtype=float)
+        for col, (axis, pos, size) in enumerate(
+            (("x", x, naxis[0]), ("y", y, naxis[1]))
+        ):
+            ax = axes[row, col]
+            pos = np.asarray(pos, dtype=float)
+            plim = (0.5, size + 0.5)
+
+            # Density (empty cells white) and points
+            counts, _, _ = np.histogram2d(pos, res, bins=(200, 150), range=(plim, lim))
+            if counts.max() > 0:
+                ax.imshow(
+                    np.ma.masked_equal(counts.T, 0),
+                    origin="lower",
+                    extent=(*plim, *lim),
+                    aspect="auto",
+                    cmap=ASTR_SCATTER_CMAP,
+                    norm=LogNorm(vmin=1, vmax=max(counts.max(), 2)),
+                    interpolation="nearest",
+                    zorder=0,
+                    rasterized=True,
+                )
+            inside = np.abs(res) <= half_range
+            ax.scatter(
+                pos[inside],
+                res[inside],
+                s=1,
+                c="black",
+                alpha=0.2,
+                lw=0,
+                zorder=1,
+                rasterized=True,
+            )
+            ax.axhline(0, c="0.3", ls="--", lw=0.8, zorder=2)
+
+            # Binned median, scatter band and high-S/N median
+            edges = np.linspace(*plim, nbins + 1)
+            centers, med, sig = binned_median_sigma(pos, res, edges, min_sources)
+            med_hi = binned_median_sigma(pos[hisnr], res[hisnr], edges, min_sources)[1]
+            binned[(comp, axis)] = (centers, med, sig, med_hi)
+            ok = np.isfinite(med)
+            ax.fill_between(
+                centers,
+                med - sig,
+                med + sig,
+                where=ok,
+                color=ASTR_SCATTER_GREY,
+                alpha=0.3,
+                lw=0,
+                zorder=3,
+            )
+            for edge in (med - sig, med + sig):
+                ax.plot(
+                    centers,
+                    edge,
+                    c="0.25",
+                    lw=1.0,
+                    zorder=3,
+                    path_effects=[
+                        patheffects.withStroke(linewidth=3, foreground="white")
+                    ],
+                )
+            # Black under a thinner red, so both stay visible where they coincide
+            ax.plot(centers, med, c="black", lw=3.0, zorder=4, path_effects=halo)
+            ax.plot(centers, med_hi, c=ASTR_SCATTER_RED, lw=1.4, zorder=5)
+
+            # Axes
+            ax.set_xlim(*plim)
+            ax.set_ylim(*lim)
+            ax.yaxis.set_major_locator(MaxNLocator(nbins=6, symmetric=True))
+            ax.xaxis.set_major_locator(MaxNLocator(nbins=6))
+            for a in (ax.xaxis, ax.yaxis):
+                a.set_minor_locator(AutoMinorLocator())
+            ax.tick_params(which="both", direction="in", top=True, right=True)
+            ax.tick_params(which="major", length=8, labelsize=fontsize)
+            ax.tick_params(which="minor", length=4)
+            if row == 1:
+                ax.set_xlabel(f"{word} {axis.upper()} (pixel)", fontsize=fontsize)
+            else:
+                ax.tick_params(labelbottom=False)
+            if col == 0:
+                ax.set_ylabel(label, fontsize=fontsize)
+            else:
+                ax.tick_params(labelleft=False)
+
+    # One legend for the figure, above the panels
+    n_all, n_hi = len(hisnr), int(np.sum(hisnr))
+    handles = [
+        Line2D([], [], c="black", lw=3.0, label=f"Median, all (N={n_all:,d})"),
+        Patch(
+            facecolor=(0.45, 0.45, 0.45, 0.3),
+            edgecolor="0.25",
+            label="Median +- 1.4826 MAD, all",
+        ),
+        Line2D(
+            [], [], c=ASTR_SCATTER_RED, lw=1.4, label=f"Median, high S/N (N={n_hi:,d})"
+        ),
+    ]
+    axes[0, 0].figure.legend(
+        handles=handles,
+        loc="lower center",
+        bbox_to_anchor=(0.5, 0.905),
+        ncol=3,
+        frameon=False,
+        fontsize=fontsize,
+    )
+    return binned

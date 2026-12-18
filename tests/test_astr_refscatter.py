@@ -16,11 +16,23 @@ from astropy.coordinates import SkyCoord
 from astropy.io import fits
 from astropy.table import Table
 from astropy.time import Time
+from astropy.wcs import WCS
 
-from vircampype.fits.tables.sextractor import plot_sources_refscatter
-from vircampype.pipeline.errors import PipelineValueError
-from vircampype.tools.plottools import draw_astr_refscatter
-from vircampype.tools.wcstools import gaia_refscatter, median_sigma_mad
+from vircampype.fits.tables.sextractor import (
+    plot_sources_refscatter,
+    source_pixel_positions,
+)
+from vircampype.pipeline.errors import PipelineFileNotFoundError, PipelineValueError
+from vircampype.tools.plottools import (
+    astr_half_range,
+    draw_astr_pixerror1d,
+    draw_astr_refscatter,
+)
+from vircampype.tools.wcstools import (
+    binned_median_sigma,
+    gaia_refscatter,
+    median_sigma_mad,
+)
 
 EPOCH = Time(2017.0, format="jyear")
 MAS = 1 / 3.6e6  # deg
@@ -207,6 +219,166 @@ class TestRefscatterPlot(unittest.TestCase):
             ).writeto(path, overwrite=True)
             with self.assertRaises(PipelineValueError):
                 plot_sources_refscatter(path, _gaia(ra, dec), out)
+
+
+def _image_header(crval=(10.0, -30.0), naxis=(200, 100), scale=1.0, rot=0.0):
+    """TAN header; ``scale`` in arcsec/pixel, ``rot`` in deg."""
+    w = WCS(naxis=2)
+    w.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    w.wcs.crval = crval
+    w.wcs.crpix = [naxis[0] / 2, naxis[1] / 2]
+    c, s = np.cos(np.radians(rot)), np.sin(np.radians(rot))
+    w.wcs.cd = scale / 3600 * np.array([[-c, s], [s, c]])
+    header = w.to_header()
+    header["NAXIS"], header["NAXIS1"], header["NAXIS2"] = 2, *naxis
+    return header
+
+
+def _pixel_result(x, dx, dy, hisnr):
+    return dict(rows=np.arange(len(x)), dx=dx, dy=dy, hisnr=hisnr, stats={})
+
+
+class TestPixerror1d(unittest.TestCase):
+    def test_half_range_shared(self):
+        rng = np.random.default_rng(3)
+        dx, dy = rng.normal(0, 10, 1000), rng.normal(0, 20, 1000)
+        r95 = np.percentile(np.maximum(np.abs(dx), np.abs(dy)), 95)
+        hr = astr_half_range(dx, dy)
+        self.assertEqual(hr % 5, 0)
+        self.assertTrue(r95 <= hr < r95 + 5)
+        self.assertEqual(astr_half_range(np.zeros(5), np.full(5, 0.1)), 5.0)
+        self.assertEqual(astr_half_range(np.array([]), np.array([])), 5.0)
+
+        # Both plots use it
+        res = _pixel_result(np.arange(1000), dx, dy, np.zeros(1000, dtype=bool))
+        fig, ax = plt.subplots()
+        fig2, axes = plt.subplots(2, 2)
+        self.addCleanup(plt.close, fig)
+        self.addCleanup(plt.close, fig2)
+        res["stats"] = {"all": (1000, 0.0, 0.0, 1.0, 1.0)}
+        draw_astr_refscatter(ax, res)
+        draw_astr_pixerror1d(
+            axes, res, x=res["rows"] + 1, y=res["rows"] + 1, naxis=(1000, 1000)
+        )
+        for a in axes.ravel():
+            self.assertEqual(a.get_ylim(), (-hr, hr))
+        self.assertEqual(ax.get_xlim(), (-hr, hr))
+
+    def test_binned_slope_and_edge_scatter(self):
+        # 0.02 mas/pixel slope; scatter 3x larger in the last bin
+        rng = np.random.default_rng(4)
+        x = rng.uniform(0.5, 1000.5, 100000)
+        noise = rng.normal(0, 1, len(x))
+        noise[x > 1000.5 - 1000 / 32] *= 3
+        edges = np.linspace(0.5, 1000.5, 33)
+        centers, med, sig = binned_median_sigma(x, 0.02 * x + noise, edges)
+        self.assertEqual(len(centers), 32)
+        np.testing.assert_allclose(med, 0.02 * centers, atol=0.15)
+        np.testing.assert_allclose(sig[:-1], 1, rtol=0.1)
+        self.assertAlmostEqual(sig[-1], 3, delta=0.3)
+
+    def test_binned_sparse_and_nonfinite(self):
+        edges = np.linspace(0, 4, 5)
+        x = np.r_[np.full(25, 0.5), np.full(19, 1.5), np.full(20, 4.0), np.nan, 9.0]
+        _, med, sig = binned_median_sigma(x, np.ones(len(x)), edges, min_sources=20)
+        np.testing.assert_array_equal(np.isfinite(med), [True, False, False, True])
+        self.assertEqual(sig[0], 0)
+        _, med, _ = binned_median_sigma(np.array([]), np.array([]), edges)
+        self.assertTrue(np.all(np.isnan(med)))
+
+    def test_draw_breaks_lines_and_labels(self):
+        rng = np.random.default_rng(5)
+        n = 2000
+        x = rng.uniform(0.5, 500.5, n)
+        x[x < 100] += 100  # first bins empty
+        res = _pixel_result(
+            x, rng.normal(0, 5, n), rng.normal(0, 5, n), np.arange(n) < 10
+        )
+        fig, axes = plt.subplots(2, 2)
+        self.addCleanup(plt.close, fig)
+        binned = draw_astr_pixerror1d(
+            axes, res, x=x, y=x, naxis=(500, 500), detector=True, nbins=10
+        )
+        centers, med, sig, med_hi = binned[("dy", "x")]
+        self.assertTrue(np.all(np.isnan(med[:2])) and np.all(np.isfinite(med[2:])))
+        self.assertTrue(np.all(np.isnan(med_hi)))  # 10 high-S/N stars: no red line
+        self.assertEqual(axes[1, 0].get_xlabel(), "Detector X (pixel)")
+        self.assertEqual(axes[1, 1].get_xlabel(), "Detector Y (pixel)")
+        self.assertEqual(axes[0, 0].get_xlim(), (0.5, 500.5))
+        fig.savefig(io.BytesIO(), format="pdf")
+
+    def test_pixel_positions_tile_and_stack(self):
+        h1 = _image_header()
+        h2 = _image_header(crval=(10.1, -30.0), naxis=(150, 120), scale=0.5, rot=30)
+        # Sources at known pixels: 3 on data array 0, 2 on data array 1
+        px = np.array([1.0, 50.5, 200.0, 10.0, 75.25])
+        py = np.array([1.0, 20.0, 100.0, 5.0, 60.0])
+        table = np.array([0, 0, 0, 1, 1])
+        ra, dec = np.zeros(5), np.zeros(5)
+        for k, h in enumerate((h1, h2)):
+            sel = table == k
+            ra[sel], dec[sel] = WCS(h).all_pix2world(px[sel], py[sel], 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tile = os.path.join(tmp, "t.fits")
+            fits.PrimaryHDU(np.zeros((100, 200), "f4"), header=h1).writeto(tile)
+            x, y, naxis = source_pixel_positions(tile, ra[:3], dec[:3], table[:3], 1)
+            np.testing.assert_allclose(x, px[:3], atol=1e-6)
+            np.testing.assert_allclose(y, py[:3], atol=1e-6)
+            self.assertEqual(naxis, (200, 100))
+
+            stack = os.path.join(tmp, "s.fits")
+            fits.HDUList(
+                [
+                    fits.PrimaryHDU(),
+                    fits.ImageHDU(np.zeros((100, 200), "f4"), header=h1),
+                    fits.ImageHDU(np.zeros((120, 150), "f4"), header=h2),
+                ]
+            ).writeto(stack)
+            x, y, naxis = source_pixel_positions(stack, ra, dec, table, 2)
+            np.testing.assert_allclose(x, px, atol=1e-6)
+            np.testing.assert_allclose(y, py, atol=1e-6)
+            self.assertEqual(naxis, (200, 120))
+
+            with self.assertRaises(PipelineValueError):
+                source_pixel_positions(stack, ra, dec, table, 3)
+            with self.assertRaises(PipelineFileNotFoundError):
+                source_pixel_positions(os.path.join(tmp, "no.fits"), ra, dec, table, 2)
+
+    def test_file_outputs_and_missing_image(self):
+        header = _image_header(naxis=(400, 300))
+        rng = np.random.default_rng(6)
+        px, py = rng.uniform(1, 400, 200), rng.uniform(1, 300, 200)
+        ra, dec = WCS(header).all_pix2world(px, py, 1)
+        table = Table(
+            dict(
+                RA_ICRS=ra,
+                DEC_ICRS=dec + 5 * MAS,
+                MJD=np.full(len(ra), EPOCH.mjd),
+                CFLG=np.zeros(len(ra), dtype=bool),
+                MAGERR=np.full(len(ra), 0.01),
+            )
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "x.sources.fits")
+            fits.HDUList([fits.PrimaryHDU(), fits.BinTableHDU(table)]).writeto(path)
+            scatter = os.path.join(tmp, "scatter.pdf")
+            pix = os.path.join(tmp, "pix.pdf")
+
+            # No image: warning, scatter still written
+            with self.assertLogs("vircampype.fits.tables.sextractor", "WARNING"):
+                res = plot_sources_refscatter(path, _gaia(ra, dec), scatter, pix)
+            self.assertEqual(res["stats"]["all"][0], 200)
+            self.assertTrue(os.path.exists(scatter))
+            self.assertFalse(os.path.exists(pix))
+
+            # With the image, only the pixel plot requested
+            os.remove(scatter)
+            image = os.path.join(tmp, "x.fits")
+            fits.PrimaryHDU(np.zeros((300, 400), "f4"), header=header).writeto(image)
+            plot_sources_refscatter(path, _gaia(ra, dec), None, pix)
+            self.assertTrue(os.path.exists(pix))
+            self.assertFalse(os.path.exists(scatter))
 
 
 if __name__ == "__main__":

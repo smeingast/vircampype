@@ -23,6 +23,7 @@ __all__ = [
     "integer_wcs_offset",
     "astrometric_residual_rms",
     "median_sigma_mad",
+    "binned_median_sigma",
     "gaia_refscatter",
     "pixelscale_from_header",
     "rotationangle_from_header",
@@ -495,6 +496,32 @@ def median_sigma_mad(values: np.ndarray) -> tuple[float, float]:
         return np.nan, np.nan
     median = float(np.median(values))
     return median, 1.4826 * float(np.median(np.abs(values - median)))
+
+
+def binned_median_sigma(
+    x: np.ndarray, values: np.ndarray, edges: np.ndarray, min_sources: int = 20
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Median and scaled MAD of ``values`` in bins of ``x`` (``median_sigma_mad``).
+
+    Bins with fewer than ``min_sources`` values are NaN. Values with non-finite ``x``
+    or ``x`` outside the edges are ignored; the last bin includes its upper edge.
+
+    Returns
+    -------
+    tuple[np.ndarray, np.ndarray, np.ndarray]
+        Bin centers, medians and sigmas.
+    """
+    x, values, edges = (np.asarray(a, dtype=float) for a in (x, values, edges))
+    nbins = len(edges) - 1
+    idx = np.searchsorted(edges, x, side="right") - 1
+    idx[x == edges[-1]] = nbins - 1
+    median, sigma = np.full(nbins, np.nan), np.full(nbins, np.nan)
+    for i in range(nbins):
+        v = values[idx == i]
+        if len(v) >= min_sources:
+            median[i], sigma[i] = median_sigma_mad(v)
+    return 0.5 * (edges[1:] + edges[:-1]), median, sigma
 
 
 def gaia_refscatter(

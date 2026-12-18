@@ -85,18 +85,86 @@ def _strip_flxscale_from_ahead(path_ahead: str) -> None:
     write_aheaders(headers, path_ahead)
 
 
+def source_pixel_positions(
+    path_image: str,
+    ra: np.ndarray,
+    dec: np.ndarray,
+    table: np.ndarray,
+    n_tables: int,
+) -> tuple[np.ndarray, np.ndarray, tuple[int, int]]:
+    """
+    FITS pixel positions (1-based) of sources from the WCS of the image data arrays
+    (headers only). Data array ``k`` (the k-th 2D image HDU: tile one, stack one per
+    detector) belongs to source table ``k``.
+
+    Parameters
+    ----------
+    path_image : str
+        Image of the source list.
+    ra, dec : np.ndarray
+        Source coordinates (deg, ICRS).
+    table : np.ndarray
+        Table (data array) index of each source.
+    n_tables : int
+        Number of source tables; must equal the number of data arrays.
+
+    Returns
+    -------
+    tuple[np.ndarray, np.ndarray, tuple[int, int]]
+        X and Y of each source, and the largest (NAXIS1, NAXIS2) of the data arrays.
+
+    Raises
+    ------
+    PipelineFileNotFoundError
+        If the image does not exist.
+    PipelineValueError
+        If the data arrays do not match the tables or lack a celestial WCS.
+    """
+    if not os.path.exists(path_image):
+        raise PipelineFileNotFoundError(f"Image not found: {path_image}")
+    with fits.open(path_image) as hdul:
+        headers = [
+            h.header.copy() for h in hdul if h.is_image and h.header.get("NAXIS") == 2
+        ]
+    if len(headers) != n_tables:
+        raise PipelineValueError(
+            f"{path_image}: {len(headers)} data arrays for {n_tables} source tables"
+        )
+    x, y = np.full(len(ra), np.nan), np.full(len(ra), np.nan)
+    for k, header in enumerate(headers):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", FITSFixedWarning)
+            wcs = WCS(header)
+        if not wcs.has_celestial:
+            raise PipelineValueError(f"{path_image} [data array {k}]: no celestial WCS")
+        sel = table == k
+        if sel.any():
+            x[sel], y[sel] = wcs.celestial.all_world2pix(ra[sel], dec[sel], 1)
+    naxis = (
+        max(h["NAXIS1"] for h in headers),
+        max(h["NAXIS2"] for h in headers),
+    )
+    return x, y, naxis
+
+
 def plot_sources_refscatter(
     path_sources: str,
     reference: SkyCoord,
-    path_out: str,
+    path_out: str | None,
+    path_out_pixerror: str | None = None,
     axis_size: float = 5,
     dpi: int = 300,
 ) -> dict | None:
     """
-    Plot the catalog-minus-Gaia offsets of a source list ``<name>.sources.fits``.
+    Plot the catalog-minus-Gaia offsets of a source list ``<name>.sources.fits``: the
+    offset scatter (``path_out``, SCAMP ASTR_REFERROR2D look) and the offsets against
+    pixel position (``path_out_pixerror``, ASTR_PIXERROR1D look). Either output may
+    be None (not written); both come from one Gaia match.
 
-    All table HDUs (tile: one, stack: 16) are pooled. Fewer than 10 matches: warning,
-    no plot.
+    All table HDUs (tile: one, stack: 16) are pooled. Pixel positions come from the
+    WCS of the image ``<name>.fits`` next to the source list (stacks: detector
+    positions, pooled over detectors). Fewer than 10 matches: warning, no plot. If
+    the image or its WCS is unusable: warning, no pixel plot.
 
     Parameters
     ----------
@@ -104,10 +172,13 @@ def plot_sources_refscatter(
         Source list with RA_ICRS, DEC_ICRS, MJD, CFLG and MAGERR.
     reference : SkyCoord
         Gaia master with proper motions (``get_master_astrometry``).
-    path_out : str
-        Output PDF.
+    path_out : str | None
+        Output PDF of the offset scatter.
+    path_out_pixerror : str | None, optional
+        Output PDF of the offsets against pixel position.
     axis_size : float, optional
-        The figure is 4 * axis_size cm wide and high.
+        The scatter figure is 4 * axis_size wide and high, the pixel figure
+        4 * axis_size wide and 2.6 * axis_size high.
     dpi : int, optional
         Resolution of the rasterized layers.
 
@@ -143,6 +214,10 @@ def plot_sources_refscatter(
                 )
             for key in keys:
                 columns[key].append(np.array(hdu.data[key]))
+    n_tables = len(columns["RA_ICRS"])
+    table = np.concatenate(
+        [np.full(len(c), k) for k, c in enumerate(columns["RA_ICRS"])]
+    )
     columns = {key: np.concatenate(values) for key, values in columns.items()}
 
     result = gaia_refscatter(
@@ -161,19 +236,48 @@ def plot_sources_refscatter(
         )
         return None
 
-    fig, ax = get_plotgrid(layout=(1, 1), xsize=4 * axis_size, ysize=4 * axis_size)
-    draw_astr_refscatter(ax, result)
     name = os.path.basename(path_sources).removesuffix(".sources.fits")
-    ax.set_title(
-        f"{name}\nAstrometric residuals against Gaia (catalog - Gaia)", fontsize=16
-    )
-    fig.savefig(path_out, bbox_inches="tight", dpi=dpi)
-    plt.close(fig)
+    title = f"{name}\nAstrometric residuals against Gaia (catalog - Gaia)"
     n, mx, my, sx, sy = result["stats"]["all"]
-    log.info(
-        f"Written: {path_out} (N={n}, median {mx:+.1f}/{my:+.1f} mas, "
-        f"sigma {sx:.1f}/{sy:.1f} mas)"
-    )
+    summary = f"N={n}, median {mx:+.1f}/{my:+.1f} mas, sigma {sx:.1f}/{sy:.1f} mas"
+
+    if path_out is not None:
+        fig, ax = get_plotgrid(layout=(1, 1), xsize=4 * axis_size, ysize=4 * axis_size)
+        draw_astr_refscatter(ax, result)
+        ax.set_title(title, fontsize=16)
+        fig.savefig(path_out, bbox_inches="tight", dpi=dpi)
+        plt.close(fig)
+        log.info(f"Written: {path_out} ({summary})")
+
+    if path_out_pixerror is not None:
+        path_image = path_sources.removesuffix(".sources.fits") + ".fits"
+        rows = result["rows"]
+        try:
+            x, y, naxis = source_pixel_positions(
+                path_image=path_image,
+                ra=np.asarray(columns["RA_ICRS"][rows], dtype=float),
+                dec=np.asarray(columns["DEC_ICRS"][rows], dtype=float),
+                table=table[rows],
+                n_tables=n_tables,
+            )
+        except (OSError, ValueError) as err:
+            log.warning(f"Astrometry pixel plot skipped for {path_sources}: {err}")
+        else:
+            fig, axes = plt.subplots(
+                2,
+                2,
+                figsize=(4 * axis_size, 2.6 * axis_size),
+                sharex="col",
+                sharey=True,
+                gridspec_kw=dict(hspace=0.06, wspace=0.04),
+            )
+            draw_astr_pixerror1d(
+                axes, result, x=x, y=y, naxis=naxis, detector=n_tables > 1
+            )
+            fig.suptitle(title, fontsize=16, y=0.99)
+            fig.savefig(path_out_pixerror, bbox_inches="tight", dpi=dpi)
+            plt.close(fig)
+            log.info(f"Written: {path_out_pixerror} ({summary})")
     return result
 
 
@@ -4072,9 +4176,12 @@ class PhotometricCalibratedSextractorCatalogs(AstrometricCalibratedSextractorCat
     def plot_qc_astrometry_scatter(self, axis_size=5):
         """
         Plot the offsets of each source list ``<name>.sources.fits`` (written next to
-        the image by ``build_public_catalog``) against Gaia, in the SCAMP
-        ASTR_REFERROR2D style, to ``<name>.sources.fits_astr_refscatter.pdf`` in the
-        astrometry QC folder (``plot_sources_refscatter``).
+        the image by ``build_public_catalog``) against Gaia to the astrometry QC
+        folder (``plot_sources_refscatter``): the offset scatter (SCAMP
+        ASTR_REFERROR2D look) to ``<name>.sources.fits_astr_refscatter.pdf`` and the
+        offsets against pixel position (ASTR_PIXERROR1D look) to
+        ``<name>.sources.fits_astr_pixerror1d.pdf``. Existing plots are skipped one
+        by one unless ``overwrite``; with both present, the source list is skipped.
         """
         log = logging.getLogger(__name__)
         print_header(header="QC ASTROMETRY SCATTER", silent=self.setup.silent)
@@ -4083,22 +4190,31 @@ class PhotometricCalibratedSextractorCatalogs(AstrometricCalibratedSextractorCat
         reference = None
         for path in self.paths_full:
             path_sources = path.replace(".full.fits.ctab", ".sources.fits")
-            path_out = (
-                f"{self.setup.folders['qc_astrometry']}"
-                f"{os.path.basename(path_sources)}_astr_refscatter.pdf"
+            base = (
+                f"{self.setup.folders['qc_astrometry']}{os.path.basename(path_sources)}"
             )
-            if (
-                check_file_exists(file_path=path_out, silent=self.setup.silent)
-                and not self.setup.overwrite
+            outputs = []
+            for path_out in (
+                f"{base}_astr_refscatter.pdf",
+                f"{base}_astr_pixerror1d.pdf",
             ):
-                log.info(f"File already exists, skipping: {path_out}")
+                if (
+                    check_file_exists(file_path=path_out, silent=self.setup.silent)
+                    and not self.setup.overwrite
+                ):
+                    log.info(f"File already exists, skipping: {path_out}")
+                    outputs.append(None)
+                else:
+                    outputs.append(path_out)
+            if outputs == [None, None]:
                 continue
             if reference is None:
                 reference = self.get_master_astrometry().skycoord[0][0]
             plot_sources_refscatter(
                 path_sources=path_sources,
                 reference=reference,
-                path_out=path_out,
+                path_out=outputs[0],
+                path_out_pixerror=outputs[1],
                 axis_size=axis_size,
                 dpi=self.setup.qc_plot_dpi,
             )
