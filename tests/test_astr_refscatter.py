@@ -302,8 +302,8 @@ class TestPixerror1d(unittest.TestCase):
         centers, med, sig, med_hi = binned[("dy", "x")]
         self.assertTrue(np.all(np.isnan(med[:2])) and np.all(np.isfinite(med[2:])))
         self.assertTrue(np.all(np.isnan(med_hi)))  # 10 high-S/N stars: no red line
-        self.assertEqual(axes[1, 0].get_xlabel(), "Detector X (pixel)")
-        self.assertEqual(axes[1, 1].get_xlabel(), "Detector Y (pixel)")
+        self.assertEqual(axes[1, 0].get_xlabel(), "Stack X (pixel)")
+        self.assertEqual(axes[1, 1].get_xlabel(), "Stack Y (pixel)")
         self.assertEqual(axes[0, 0].get_xlim(), (0.5, 500.5))
         fig.savefig(io.BytesIO(), format="pdf")
 

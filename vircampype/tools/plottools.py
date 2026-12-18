@@ -538,7 +538,7 @@ def draw_astr_pixerror1d(
     naxis : tuple[int, int]
         Image size (NAXIS1, NAXIS2); the X and Y axes span 0.5 to NAXIS + 0.5.
     detector : bool, optional
-        Label the axes "Detector X/Y" (stacks: pooled detector positions).
+        Label the axes "Stack X/Y" (stacks: pooled positions of the stack extensions).
 
     Returns
     -------
@@ -556,7 +556,7 @@ def draw_astr_pixerror1d(
         half_range = astr_half_range(result["dx"], result["dy"])
     lim = (-half_range, half_range)
     halo = [patheffects.withStroke(linewidth=4.5, foreground="white")]
-    word = "Detector" if detector else "Image"
+    word = "Stack" if detector else "Image"
     binned = {}
     for row, (comp, label) in enumerate(
         (("dx", r"$\Delta\alpha\cos\delta$ (mas)"), ("dy", r"$\Delta\delta$ (mas)"))
@@ -624,8 +624,19 @@ def draw_astr_pixerror1d(
                     ],
                 )
             # Black under a thinner red, so both stay visible where they coincide
-            ax.plot(centers, med, c="black", lw=3.0, zorder=4, path_effects=halo)
-            ax.plot(centers, med_hi, c=ASTR_SCATTER_RED, lw=1.4, zorder=5)
+            ax.plot(
+                centers,
+                med,
+                c="black",
+                lw=3.0,
+                marker="o",
+                ms=3,
+                zorder=4,
+                path_effects=halo,
+            )
+            ax.plot(
+                centers, med_hi, c=ASTR_SCATTER_RED, lw=1.4, marker="o", ms=2, zorder=5
+            )
 
             # Axes
             ax.set_xlim(*plim)
