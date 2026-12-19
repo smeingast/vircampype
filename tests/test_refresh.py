@@ -73,6 +73,10 @@ def _add_error_model(path: str) -> None:
         for _ in range(36):
             hdu.header.append(fits.Card(), end=True)
     hdul.writeto(path, overwrite=True)
+    # An in-place data edit makes astropy >= 8 move the TUNITn cards: do one now,
+    # so that the reference already has the card order _refresh leaves
+    with fits.open(path, mode="update") as hdul:
+        hdul[1].data["MAGERR"][:] = MAGERR_OLD
 
 
 def _refresh(paths: dict, photzper: float = 0.015, magerr=None, qflg=None) -> None:
