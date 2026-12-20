@@ -191,7 +191,7 @@ Processes raw science frames through to final co-added products:
 12. **Source catalogs** — SExtractor source extraction on pawprints (optional), stacks and tile (optionally with the WIN window cap, `sex_winpos_cap`). The tile is detected in dual-image mode on the tile minus its own background model (`<tile>.background.fits`: the model on an 8 px grid and the detection noise factor on a 64 px grid) and measured on the tile; the class-star run uses the same detection
 13. **QC plots** — astrometric and photometric diagnostic plots
 14. **QC summary table** — aggregates the Phase 3 header values of pawprints, stacks and tile (`photzp`, `photzper`, `photzp_scatter` (std of the per-detector PHOTZP of a stack or pawprint), `psf_fwhm`, `ellipticity`, `abmaglim`, `abmagsat`, `comp90`, `comp50`) into `qc/qc_summary.ecsv`. `PHOTZPER` is the formal zero-point uncertainty (median per-aperture zero-point error and zero-point scatter over the apertures, added in quadrature); `photometric_error_floor` does not enter it and is applied only to the source-list `MAGERR` (recorded as `PHOTIERR`)
-15. **Completeness** — artificial star injection/recovery to measure detection completeness per sub-tile (optional, via `build_completeness`)
+15. **Completeness** — artificial star injection/recovery to measure detection completeness per sub-tile (optional, via `build_completeness`). Each finished sub-tile is checkpointed in the completeness `psf/` temp folder, so an interrupted run resumes with the remaining sub-tiles (identical results); the checkpoints are removed once the results are written. After a crash, make sure no worker processes of the old run are left before restarting
 16. **Source lists** — `<product>.sources.fits` (ESO SCIENCE.SRCTBL) for the tile, every stack and every pawprint product (optional tiers), from the catalog, statistics and classification of each; one table per data array (1 for the tile, 16 for stacks and pawprints). For the tile and the stacks, the source list is compared with Gaia in two QC plots in `qc/astrometry/`: `<name>.sources.fits_astr_refscatter.pdf` (catalog minus Gaia offsets) and `<name>.sources.fits_astr_pixerror1d.pdf` (the offsets as a function of pixel X and Y)
 17. **Finalization** — Phase 3 check (`sdpcheck`), then PRODCATG, associations and checksums on every product (tile, stacks and pawprints with their weights, exposure map and source lists)
 
@@ -292,7 +292,7 @@ path_pype/
     │   ├── psf/                    # PSF diagnostic plots and PSFEx checkplots
     │   └── completeness/           # Completeness QC plots and FITS image
     └── temp/                       # Temporary files and pipeline status
-        └── completeness/           # Completeness sub-tiles and PSF models
+        └── completeness/           # Completeness sub-tiles, PSF models, checkpoints
             ├── tiles/
             └── psf/
 ```
