@@ -6,6 +6,7 @@ PSFEx, SkyMaker) on sub-tiles to estimate source-detection completeness.
 
 import logging
 import os
+import pickle
 import time
 import warnings
 
@@ -23,6 +24,7 @@ from vircampype.pipeline.errors import (
 from vircampype.tools.astromatic import PSFExSetup, SextractorSetup, SkymakerSetup
 from vircampype.tools.detection import (
     detection_arrays,
+    detection_d,
     dual_options,
     model_cutout,
     read_background,
@@ -110,6 +112,53 @@ def _psfex_to_fits(psf_model_path: str) -> str:
 # --------------------------------------------------------------------------- #
 # Star list generation
 # --------------------------------------------------------------------------- #
+def _valid_positions(
+    image_shape: tuple[int, int], valid_mask: np.ndarray, border: int = 30
+) -> np.ndarray:
+    """Row-major flat indices of the valid pixels at least border px inside."""
+    ny, nx = image_shape
+    bordered_mask = np.zeros_like(valid_mask)
+    bordered_mask[border : ny - border, border : nx - border] = valid_mask[
+        border : ny - border, border : nx - border
+    ]
+    return np.flatnonzero(bordered_mask)
+
+
+def _draw_stars(
+    image_shape: tuple[int, int],
+    n_stars: int,
+    mag_range: tuple[float, float],
+    border: int = 30,
+    positions: np.ndarray | None = None,
+    seed: int | list[int] | None = None,
+) -> np.ndarray:
+    """Random stars (x, y, mag; 1-based pixels) as in :func:`_generate_star_list`;
+    positions (from :func:`_valid_positions`) must not be empty."""
+    ny, nx = image_shape
+    rng = np.random.default_rng(seed)
+
+    if positions is not None:
+        # Draw random valid pixel positions with sub-pixel offsets (1-based FITS)
+        indices = rng.integers(0, len(positions), size=n_stars)
+        valid_y, valid_x = np.divmod(positions[indices], nx)
+        x = valid_x + 1.0 + rng.uniform(-0.5, 0.5, size=n_stars)
+        y = valid_y + 1.0 + rng.uniform(-0.5, 0.5, size=n_stars)
+    else:
+        x = rng.uniform(border + 0.5, nx - border + 0.5, size=n_stars)
+        y = rng.uniform(border + 0.5, ny - border + 0.5, size=n_stars)
+
+    mag = rng.uniform(mag_range[0], mag_range[1], size=n_stars)
+
+    return np.column_stack([x, y, mag])
+
+
+def _write_star_list(out_path: str, stars: np.ndarray) -> None:
+    """Write stars as a SkyMaker list (class 100 = star)."""
+    with open(out_path, "w") as f:
+        for sx, sy, sm in stars:
+            f.write(f"100 {sx:.3f} {sy:.3f} {sm:.4f}\n")
+
+
 def _generate_star_list(
     out_path: str,
     image_shape: tuple[int, int],
@@ -146,37 +195,17 @@ def _generate_star_list(
     -------
     np.ndarray
         Array of shape (n_stars, 3) with columns (x, y, mag) in 1-based
-        pixel coordinates.
+        pixel coordinates; empty (and no file written) if the mask has no
+        valid pixel inside the border.
 
     """
-    ny, nx = image_shape
-    rng = np.random.default_rng(seed)
-
+    positions = None
     if valid_mask is not None:
-        # Apply border to mask
-        bordered_mask = np.zeros_like(valid_mask)
-        bordered_mask[border : ny - border, border : nx - border] = valid_mask[
-            border : ny - border, border : nx - border
-        ]
-        valid_y, valid_x = np.where(bordered_mask)
-        if len(valid_y) == 0:
+        positions = _valid_positions(image_shape, valid_mask, border)
+        if len(positions) == 0:
             return np.empty((0, 3))
-        # Draw random valid pixel positions with sub-pixel offsets (1-based FITS)
-        indices = rng.integers(0, len(valid_y), size=n_stars)
-        x = valid_x[indices] + 1.0 + rng.uniform(-0.5, 0.5, size=n_stars)
-        y = valid_y[indices] + 1.0 + rng.uniform(-0.5, 0.5, size=n_stars)
-    else:
-        x = rng.uniform(border + 0.5, nx - border + 0.5, size=n_stars)
-        y = rng.uniform(border + 0.5, ny - border + 0.5, size=n_stars)
-
-    mag = rng.uniform(mag_range[0], mag_range[1], size=n_stars)
-
-    stars = np.column_stack([x, y, mag])
-
-    with open(out_path, "w") as f:
-        for sx, sy, sm in stars:
-            f.write(f"100 {sx:.3f} {sy:.3f} {sm:.4f}\n")
-
+    stars = _draw_stars(image_shape, n_stars, mag_range, border, positions, seed)
+    _write_star_list(out_path, stars)
     return stars
 
 
@@ -430,6 +459,16 @@ def completeness_sextractor_config(setup) -> str:
     )
 
 
+def completeness_skymaker_config(setup) -> str:
+    """SkyMaker options of the completeness injections (the 'completeness' preset
+    without the per-run image, PSF, size, ZP and magnitude-limit options)."""
+    skm = SkymakerSetup(setup=setup)
+    return yml2config(
+        path_yml=skm.path_yml(preset="completeness"),
+        skip=["image_name", "psf_name", "image_size", "mag_zeropoint", "mag_limits"],
+    )
+
+
 def measure_completeness(
     tile_info: dict,
     setup,
@@ -439,6 +478,7 @@ def measure_completeness(
     n_stars: int = 200,
     zp: float | None = None,
     background_path: str | None = None,
+    status: dict | None = None,
 ) -> list[dict] | None:
     """
     Measure source-detection completeness for a single sub-tile.
@@ -477,6 +517,9 @@ def measure_completeness(
         Number of artificial stars per iteration.
     background_path : str
         Detection background of the tile (``<tile>.background.fits``).
+    status : dict or None
+        If given, ``status["degraded"]`` is set to True when a SExtractor
+        catalog could not be read (the result is then not checkpointed).
 
     Returns
     -------
@@ -527,6 +570,25 @@ def measure_completeness(
     )
     sigfac = float(fits.getval(background_path, "SIGFAC", 0))
 
+    # Star lists of all iterations (seeded per sub-tile and iteration), drawn
+    # from the valid positions computed once
+    grid_i, grid_j = tile_info.get("grid_index", (0, 0))
+    positions = _valid_positions(image_shape, valid_mask)
+    star_lists = [
+        _draw_stars(
+            image_shape,
+            n_stars,
+            mag_range,
+            positions=positions,
+            seed=[grid_i, grid_j, iteration],
+        )
+        if len(positions) > 0
+        else None
+        for iteration in range(iterations)
+    ]
+    del positions, valid_mask
+    weight_good = np.isfinite(weight_data) & (weight_data > 0)
+
     # Zero point for the injected stars (the tile catalogue ZP, see
     # qc_completeness_tile)
     if zp is None:
@@ -540,10 +602,7 @@ def measure_completeness(
     sex_config = completeness_sextractor_config(setup)
 
     # SkyMaker config
-    sky_config = yml2config(
-        path_yml=skm.path_yml(preset="completeness"),
-        skip=["image_name", "psf_name", "image_size", "mag_zeropoint", "mag_limits"],
-    )
+    sky_config = completeness_skymaker_config(setup)
 
     # Convert match radius from arcsec to pixels
     match_radius_pix = setup.completeness_match_radius / setup.coadd_pixel_scale
@@ -607,14 +666,15 @@ def measure_completeness(
         )
 
     def write_detection_image(data: np.ndarray) -> None:
-        d, _ = detection_arrays(data, weight_data, model, qfac, sigfac)
+        d = detection_d(data, weight_good, model)
         fits.writeto(det_image_path, d, header=header, overwrite=True)
 
     try:
-        _, rms = detection_arrays(real_data, weight_data, model, qfac, sigfac)
+        # RMS and D of the original image; the RMS stays frozen for all iterations
+        d, rms = detection_arrays(real_data, weight_data, model, qfac, sigfac)
         fits.writeto(det_rms_path, rms, overwrite=True)
-        del rms
-        write_detection_image(real_data)
+        fits.writeto(det_image_path, d, header=header, overwrite=True)
+        del d, rms, qfac, weight_data
         run_command_shell(
             cmd=sextractor_cmd(image_path, orig_cat_path),
             silent=True,
@@ -638,11 +698,12 @@ def measure_completeness(
                 f"false-match filtering disabled for this sub-tile"
             )
             orig_tree = None
+            if status is not None:
+                status["degraded"] = True
 
         # all_completeness[si][sj] is a list of per-iteration completeness arrays
         all_completeness = [[[] for _ in range(n_sub_y)] for _ in range(n_sub_x)]
 
-        grid_i, grid_j = tile_info.get("grid_index", (0, 0))
         for iteration in range(iterations):
             # Remove per-iteration temp outputs so a tool failure cannot reuse stale files
             for tmp_path in (
@@ -653,18 +714,11 @@ def measure_completeness(
             ):
                 remove_file(tmp_path)
 
-            # 1. Generate random star list
-            stars = _generate_star_list(
-                out_path=starlist_path,
-                image_shape=image_shape,
-                n_stars=n_stars,
-                mag_range=mag_range,
-                valid_mask=valid_mask,
-                seed=[grid_i, grid_j, iteration],
-            )
-
-            if len(stars) == 0:
+            # 1. Write the star list of this iteration
+            stars = star_lists[iteration]
+            if stars is None:
                 continue
+            _write_star_list(starlist_path, stars)
 
             # 2. Run SkyMaker
             sky_cmd = (
@@ -709,6 +763,8 @@ def measure_completeness(
                     f"Completeness: could not read detection catalog ({e}); "
                     f"recording 0% recovery for this iteration"
                 )
+                if status is not None:
+                    status["degraded"] = True
                 for si in range(n_sub_x):
                     for sj in range(n_sub_y):
                         all_completeness[si][sj].append(np.zeros(n_mag))
@@ -807,6 +863,109 @@ def measure_completeness(
 
 
 # --------------------------------------------------------------------------- #
+# Per-sub-tile checkpoints (resume an interrupted completeness run)
+# --------------------------------------------------------------------------- #
+_CHECKPOINT_SUFFIX = ".comp.pkl"
+
+
+def _measure_indexed(idx: int, tile_info: dict, **kwargs) -> tuple:
+    """(idx, measure_completeness result, degraded) for ordered assembly."""
+    status = {"degraded": False}
+    res = measure_completeness(tile_info=tile_info, status=status, **kwargs)
+    return idx, res, status["degraded"]
+
+
+def _checkpoint_path(tile_info: dict, psf_dir: str) -> str:
+    stem = os.path.splitext(os.path.basename(tile_info["image"]))[0]
+    return os.path.join(psf_dir, stem + _CHECKPOINT_SUFFIX)
+
+
+def _file_id(path: str) -> tuple:
+    st = os.stat(path)
+    return os.path.abspath(path), st.st_mtime_ns, st.st_size
+
+
+def _checkpoint_key(tile_info: dict, setup, kwargs: dict) -> dict:
+    """Everything a sub-tile result depends on: inputs, settings, tool options."""
+    import vircampype
+
+    sxs = SextractorSetup(setup=setup)
+    skm = SkymakerSetup(setup=setup)
+    zp = kwargs["zp"]
+    return {
+        "version": vircampype.__version__,
+        "grid_index": tuple(tile_info.get("grid_index", (0, 0))),
+        "image": _file_id(tile_info["image"]),
+        "weight": _file_id(tile_info["weight"]),
+        "psf_model": _file_id(tile_info["psf_model"]),
+        "background": _file_id(kwargs["background_path"]),
+        "zp": float(setup.target_zp if zp is None else zp),
+        "iterations": int(kwargs["iterations"]),
+        "mag_range": tuple(float(v) for v in kwargs["mag_range"]),
+        "mag_bin": float(kwargs["mag_bin"]),
+        "n_stars": int(kwargs["n_stars"]),
+        "match_radius": float(setup.completeness_match_radius),
+        "pixel_scale": float(setup.coadd_pixel_scale),
+        "tile_size": float(setup.completeness_tile_size_arcmin),
+        "resolution": float(setup.completeness_resolution_arcmin),
+        "sex": (
+            sxs.bin,
+            sxs.default_config,
+            sxs.default_nnw,
+            setup.keywords.gain,
+            setup.keywords.saturate,
+            completeness_sextractor_config(setup),
+        ),
+        "sky": (skm.bin, skm.default_config, completeness_skymaker_config(setup)),
+    }
+
+
+def _load_checkpoint(path: str, key: dict) -> tuple[bool, list[dict] | None]:
+    """(True, result) if path holds a result for exactly this key; a stale or
+    unreadable checkpoint is deleted."""
+    if not os.path.isfile(path):
+        return False, None
+    try:
+        with open(path, "rb") as f:
+            data = pickle.load(f)
+        if data["key"] == key:
+            return True, data["result"]
+    except (
+        OSError,
+        EOFError,
+        pickle.UnpicklingError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        KeyError,
+        IndexError,
+    ):
+        pass
+    remove_file(path)
+    return False, None
+
+
+def _write_checkpoint(path: str, key: dict, result: list[dict] | None) -> None:
+    """Write a checkpoint atomically (lossless pickle)."""
+    path_part = f"{path}.{os.getpid()}.part"
+    try:
+        with open(path_part, "wb") as f:
+            pickle.dump({"key": key, "result": result}, f, pickle.HIGHEST_PROTOCOL)
+        os.replace(path_part, path)
+    finally:
+        if os.path.exists(path_part):
+            os.remove(path_part)
+
+
+def remove_checkpoints(psf_dir: str) -> None:
+    """Delete all completeness checkpoints in psf_dir."""
+    if os.path.isdir(psf_dir):
+        for name in os.listdir(psf_dir):
+            if name.endswith(_CHECKPOINT_SUFFIX):
+                remove_file(os.path.join(psf_dir, name))
+
+
+# --------------------------------------------------------------------------- #
 # Top-level completeness runner
 # --------------------------------------------------------------------------- #
 def run_completeness(
@@ -897,13 +1056,6 @@ def run_completeness(
     # 3. Measure completeness per sub-tile
     valid_tiles = [t for t in tile_infos if t.get("psf_model") is not None]
     n_valid = len(valid_tiles)
-    n_jobs = min(n_valid, setup.n_jobs)
-    print_message(
-        message=f"Measuring completeness on {n_valid} sub-tiles "
-        f"({setup.completeness_iterations} iterations each, {n_jobs} parallel)",
-        kind="okblue",
-        end="\n",
-    )
 
     kwargs = dict(
         setup=setup,
@@ -920,6 +1072,46 @@ def run_completeness(
         ),
     )
 
+    # Results of an interrupted earlier run (exact, see _checkpoint_key)
+    if setup.overwrite:
+        remove_checkpoints(psf_dir)
+    ckpt_paths = [_checkpoint_path(t, psf_dir) for t in valid_tiles]
+    ckpt_keys = [_checkpoint_key(t, setup, kwargs) for t in valid_tiles]
+    slots: list[list[dict] | None] = [None] * n_valid
+    pending = []
+    for idx in range(n_valid):
+        found, res = (
+            (False, None)
+            if setup.overwrite
+            else _load_checkpoint(ckpt_paths[idx], ckpt_keys[idx])
+        )
+        if found:
+            slots[idx] = res
+        else:
+            pending.append(idx)
+    n_pending = len(pending)
+    if n_pending < n_valid:
+        print_message(
+            message=f"{n_valid - n_pending}/{n_valid} sub-tiles restored from "
+            "checkpoints",
+            kind="warning",
+            end="\n",
+        )
+
+    n_jobs = min(n_pending, setup.n_jobs)
+    print_message(
+        message=f"Measuring completeness on {n_pending} sub-tiles "
+        f"({setup.completeness_iterations} iterations each, {n_jobs} parallel)",
+        kind="okblue",
+        end="\n",
+    )
+
+    def store(idx: int, res: list[dict] | None, degraded: bool) -> None:
+        """Keep the result in its input slot; checkpoint it unless degraded."""
+        slots[idx] = res
+        if not degraded:
+            _write_checkpoint(ckpt_paths[idx], ckpt_keys[idx], res)
+
     tstart = time.time()
     if n_jobs > 1:
         from joblib import Parallel, delayed
@@ -927,36 +1119,35 @@ def run_completeness(
         # Consume completions as a generator so progress (bar + DEBUG trace)
         # is reported from the main process: loky worker records never reach
         # the file log, and joblib's verbose output would bypass logging.
+        # Results go to their input slot, so the output order is the input
+        # order however the workers finish.
         result_gen = Parallel(
             n_jobs=n_jobs, prefer="processes", return_as="generator_unordered"
-        )(
-            delayed(measure_completeness)(tile_info=tile, **kwargs)
-            for tile in valid_tiles
-        )
+        )(delayed(_measure_indexed)(idx, valid_tiles[idx], **kwargs) for idx in pending)
         # Create the bar at 0/N right away: the first sub-tile result can take
         # many minutes, and the task would otherwise only appear when it lands.
-        message_calibration(n_current=0, n_total=n_valid, name="completeness sub-tiles")
-        raw_results = []
-        for idx, res in enumerate(result_gen):
+        message_calibration(
+            n_current=0, n_total=n_pending, name="completeness sub-tiles"
+        )
+        for count, (idx, res, degraded) in enumerate(result_gen, 1):
             message_calibration(
-                n_current=idx + 1,
-                n_total=n_valid,
+                n_current=count,
+                n_total=n_pending,
                 name="completeness sub-tiles",
             )
-            raw_results.append(res)
+            store(idx, res, degraded)
     else:
-        raw_results = []
-        for idx, tile in enumerate(valid_tiles):
+        for count, idx in enumerate(pending, 1):
             message_calibration(
-                n_current=idx + 1,
-                n_total=n_valid,
-                name=os.path.basename(tile["image"]),
+                n_current=count,
+                n_total=n_pending,
+                name=os.path.basename(valid_tiles[idx]["image"]),
             )
-            raw_results.append(measure_completeness(tile_info=tile, **kwargs))
+            store(*_measure_indexed(idx, valid_tiles[idx], **kwargs))
 
-    # Flatten: each tile returns a list of sub-region dicts
+    # Flatten in input order: each tile returns a list of sub-region dicts
     results = []
-    for r in raw_results:
+    for r in slots:
         if r is not None:
             results.extend(r)
 
@@ -1878,6 +2069,8 @@ def qc_completeness_tile(image_path: str, setup) -> None:
             out_path=results_path,
             mag_range=(setup.completeness_mag_lo, setup.completeness_mag_hi),
         )
+        # Checkpoints only serve an interrupted run
+        remove_checkpoints(setup.folders["temp_completeness_psf"])
 
         comp90_med, comp90_min, comp90_max = (
             f(comp90_values) if comp90_values else np.nan

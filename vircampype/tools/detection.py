@@ -49,6 +49,7 @@ __all__ = [
     "ALGORITHM",
     "build_background",
     "detection_arrays",
+    "detection_d",
     "detection_images",
     "dual_options",
     "model_cutout",
@@ -608,6 +609,14 @@ def detection_arrays(
     rms[good] *= q[good]
     d = np.where(good, image - m, 0).astype(np.float32)
     return d, rms
+
+
+def detection_d(image: np.ndarray, weight_good: np.ndarray, m: np.ndarray):
+    """D of detection_arrays alone, for many images on one frozen weight
+    (weight_good = isfinite(W) & (W > 0) of the float32 weight); bitwise equal."""
+    image = np.asarray(image, dtype=np.float32)
+    good = weight_good & np.isfinite(image)
+    return np.where(good, image - m, 0).astype(np.float32)
 
 
 _STRUCTURAL = {
