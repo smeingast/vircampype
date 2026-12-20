@@ -12,7 +12,7 @@ from unittest.mock import patch
 import numpy as np
 
 from tests.test_cube import make_test_setup
-from vircampype.tools import completeness
+from vircampype.tools import astromatic, completeness
 from vircampype.tools.completeness import (
     _checkpoint_keys,
     _draw_stars,
@@ -57,6 +57,18 @@ class _Tmp(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.dir = self._tmp.name
+        # no Astromatic binaries needed (CI): an empty file per configured name
+        bin_dir = os.path.join(self.dir, "bin")
+        os.makedirs(bin_dir)
+
+        def fake_which(name):
+            path = os.path.join(bin_dir, name)
+            open(path, "a").close()
+            return path
+
+        patcher = patch.object(astromatic, "which", fake_which)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
 
 class TestStarListsBitwise(_Tmp):
@@ -177,8 +189,8 @@ class TestCheckpoints(_Tmp):
             {"completeness_match_radius": 1.5},
             {"completeness_tile_size_arcmin": 10.0},
             {"completeness_resolution_arcmin": 5.0},
-            {"bin_sex": "python3"},
-            {"bin_skymaker": "python3"},
+            {"bin_sex": "sex2"},
+            {"bin_skymaker": "sky2"},
             {"sex_back_size": 128},
             {"target_zp": 20.0},
         ):
