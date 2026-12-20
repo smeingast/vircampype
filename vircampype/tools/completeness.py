@@ -557,7 +557,8 @@ def measure_completeness(
     image_shape = real_data.shape
 
     # Valid pixels as for the detection images (finite positive weight, finite data)
-    valid_mask = np.isfinite(weight_data) & (weight_data > 0) & np.isfinite(real_data)
+    weight_good = np.isfinite(weight_data) & (weight_data > 0)
+    valid_mask = weight_good & np.isfinite(real_data)
 
     # Skip tiles with too few valid pixels
     valid_fraction = valid_mask.sum() / valid_mask.size
@@ -587,7 +588,6 @@ def measure_completeness(
         for iteration in range(iterations)
     ]
     del positions, valid_mask
-    weight_good = np.isfinite(weight_data) & (weight_data > 0)
 
     # Zero point for the injected stars (the tile catalogue ZP, see
     # qc_completeness_tile)
@@ -665,10 +665,6 @@ def measure_completeness(
             f"{sex_config} {dual_options(det_rms_path, weight_path)}"
         )
 
-    def write_detection_image(data: np.ndarray) -> None:
-        d = detection_d(data, weight_good, model)
-        fits.writeto(det_image_path, d, header=header, overwrite=True)
-
     try:
         # RMS and D of the original image; the RMS stays frozen for all iterations
         d, rms = detection_arrays(real_data, weight_data, model, qfac, sigfac)
@@ -716,7 +712,7 @@ def measure_completeness(
 
             # 1. Write the star list of this iteration
             stars = star_lists[iteration]
-            if stars is None:
+            if stars is None or len(stars) == 0:
                 continue
             _write_star_list(starlist_path, stars)
 
@@ -745,7 +741,8 @@ def measure_completeness(
             fits.writeto(combined_path, combined, header=header, overwrite=True)
 
             # 4. Run SExtractor on the combined image (detection on its D)
-            write_detection_image(combined)
+            d = detection_d(combined, weight_good, model)
+            fits.writeto(det_image_path, d, header=header, overwrite=True)
             run_command_shell(
                 cmd=sextractor_cmd(combined_path, det_cat_path),
                 silent=True,
@@ -885,19 +882,16 @@ def _file_id(path: str) -> tuple:
     return os.path.abspath(path), st.st_mtime_ns, st.st_size
 
 
-def _checkpoint_key(tile_info: dict, setup, kwargs: dict) -> dict:
-    """Everything a sub-tile result depends on: inputs, settings, tool options."""
+def _checkpoint_keys(tile_infos: list[dict], setup, kwargs: dict) -> list[dict]:
+    """Per sub-tile, everything its result depends on: inputs, settings, tool
+    options (the setup part is built once)."""
     import vircampype
 
     sxs = SextractorSetup(setup=setup)
     skm = SkymakerSetup(setup=setup)
     zp = kwargs["zp"]
-    return {
+    common = {
         "version": vircampype.__version__,
-        "grid_index": tuple(tile_info.get("grid_index", (0, 0))),
-        "image": _file_id(tile_info["image"]),
-        "weight": _file_id(tile_info["weight"]),
-        "psf_model": _file_id(tile_info["psf_model"]),
         "background": _file_id(kwargs["background_path"]),
         "zp": float(setup.target_zp if zp is None else zp),
         "iterations": int(kwargs["iterations"]),
@@ -918,6 +912,16 @@ def _checkpoint_key(tile_info: dict, setup, kwargs: dict) -> dict:
         ),
         "sky": (skm.bin, skm.default_config, completeness_skymaker_config(setup)),
     }
+    return [
+        {
+            **common,
+            "grid_index": tuple(t.get("grid_index", (0, 0))),
+            "image": _file_id(t["image"]),
+            "weight": _file_id(t["weight"]),
+            "psf_model": _file_id(t["psf_model"]),
+        }
+        for t in tile_infos
+    ]
 
 
 def _load_checkpoint(path: str, key: dict) -> tuple[bool, list[dict] | None]:
@@ -930,16 +934,7 @@ def _load_checkpoint(path: str, key: dict) -> tuple[bool, list[dict] | None]:
             data = pickle.load(f)
         if data["key"] == key:
             return True, data["result"]
-    except (
-        OSError,
-        EOFError,
-        pickle.UnpicklingError,
-        ValueError,
-        TypeError,
-        AttributeError,
-        KeyError,
-        IndexError,
-    ):
+    except Exception:  # a cache: any unreadable file is recomputed
         pass
     remove_file(path)
     return False, None
@@ -953,15 +948,14 @@ def _write_checkpoint(path: str, key: dict, result: list[dict] | None) -> None:
             pickle.dump({"key": key, "result": result}, f, pickle.HIGHEST_PROTOCOL)
         os.replace(path_part, path)
     finally:
-        if os.path.exists(path_part):
-            os.remove(path_part)
+        remove_file(path_part)
 
 
 def remove_checkpoints(psf_dir: str) -> None:
     """Delete all completeness checkpoints in psf_dir."""
     if os.path.isdir(psf_dir):
         for name in os.listdir(psf_dir):
-            if name.endswith(_CHECKPOINT_SUFFIX):
+            if _CHECKPOINT_SUFFIX in name:  # incl. .part files of a killed run
                 remove_file(os.path.join(psf_dir, name))
 
 
@@ -1072,19 +1066,15 @@ def run_completeness(
         ),
     )
 
-    # Results of an interrupted earlier run (exact, see _checkpoint_key)
+    # Results of an interrupted earlier run (exact, see _checkpoint_keys)
     if setup.overwrite:
         remove_checkpoints(psf_dir)
     ckpt_paths = [_checkpoint_path(t, psf_dir) for t in valid_tiles]
-    ckpt_keys = [_checkpoint_key(t, setup, kwargs) for t in valid_tiles]
+    ckpt_keys = _checkpoint_keys(valid_tiles, setup, kwargs)
     slots: list[list[dict] | None] = [None] * n_valid
     pending = []
     for idx in range(n_valid):
-        found, res = (
-            (False, None)
-            if setup.overwrite
-            else _load_checkpoint(ckpt_paths[idx], ckpt_keys[idx])
-        )
+        found, res = _load_checkpoint(ckpt_paths[idx], ckpt_keys[idx])
         if found:
             slots[idx] = res
         else:
@@ -1099,12 +1089,13 @@ def run_completeness(
         )
 
     n_jobs = min(n_pending, setup.n_jobs)
-    print_message(
-        message=f"Measuring completeness on {n_pending} sub-tiles "
-        f"({setup.completeness_iterations} iterations each, {n_jobs} parallel)",
-        kind="okblue",
-        end="\n",
-    )
+    if n_pending > 0:
+        print_message(
+            message=f"Measuring completeness on {n_pending} sub-tiles "
+            f"({setup.completeness_iterations} iterations each, {n_jobs} parallel)",
+            kind="okblue",
+            end="\n",
+        )
 
     def store(idx: int, res: list[dict] | None, degraded: bool) -> None:
         """Keep the result in its input slot; checkpoint it unless degraded."""
@@ -1130,12 +1121,12 @@ def run_completeness(
             n_current=0, n_total=n_pending, name="completeness sub-tiles"
         )
         for count, (idx, res, degraded) in enumerate(result_gen, 1):
+            store(idx, res, degraded)  # on disk before the bar advances
             message_calibration(
                 n_current=count,
                 n_total=n_pending,
                 name="completeness sub-tiles",
             )
-            store(idx, res, degraded)
     else:
         for count, idx in enumerate(pending, 1):
             message_calibration(

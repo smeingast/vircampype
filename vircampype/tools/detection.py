@@ -611,7 +611,9 @@ def detection_arrays(
     return d, rms
 
 
-def detection_d(image: np.ndarray, weight_good: np.ndarray, m: np.ndarray):
+def detection_d(
+    image: np.ndarray, weight_good: np.ndarray, m: np.ndarray
+) -> np.ndarray:
     """D of detection_arrays alone, for many images on one frozen weight
     (weight_good = isfinite(W) & (W > 0) of the float32 weight); bitwise equal."""
     image = np.asarray(image, dtype=np.float32)

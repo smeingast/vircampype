@@ -13,15 +13,20 @@ import numpy as np
 
 from tests.test_cube import make_test_setup
 from vircampype.tools import completeness
-from vircampype.tools.completeness import (_checkpoint_key, _draw_stars,
-                                           _generate_star_list,
-                                           _load_checkpoint, _valid_positions,
-                                           _write_checkpoint)
+from vircampype.tools.completeness import (
+    _checkpoint_keys,
+    _draw_stars,
+    _generate_star_list,
+    _load_checkpoint,
+    _valid_positions,
+    _write_checkpoint,
+)
 from vircampype.tools.detection import detection_arrays, detection_d
 
 
-def _star_list_351(out_path, image_shape, n_stars, mag_range, border=30,
-                   valid_mask=None, seed=None):  # fmt: skip
+def _star_list_351(
+    out_path, image_shape, n_stars, mag_range, border=30, valid_mask=None, seed=None
+):
     """_generate_star_list of vircampype 3.5.1, verbatim (the reference)."""
     ny, nx = image_shape
     rng = np.random.default_rng(seed)
@@ -151,7 +156,7 @@ class TestCheckpoints(_Tmp):
         ]
 
     def key(self, **kw):
-        return _checkpoint_key(self.tile, self.setup, {**self.kwargs, **kw})
+        return _checkpoint_keys([self.tile], self.setup, {**self.kwargs, **kw})[0]
 
     def test_round_trip_exact(self):
         path = os.path.join(self.dir, "a.comp.pkl")
@@ -165,6 +170,32 @@ class TestCheckpoints(_Tmp):
     def test_key_resolves_zp(self):
         self.assertEqual(self.key(), self.key(zp=self.setup.target_zp))
         self.assertNotEqual(self.key(), self.key(zp=self.setup.target_zp + 0.01))
+
+    def test_setup_fields_in_key(self):
+        base = self.key()
+        for override in (
+            {"completeness_match_radius": 1.5},
+            {"completeness_tile_size_arcmin": 10.0},
+            {"completeness_resolution_arcmin": 5.0},
+            {"bin_sex": "python3"},
+            {"bin_skymaker": "python3"},
+            {"sex_back_size": 128},
+            {"target_zp": 20.0},
+        ):
+            setup = make_test_setup(self.dir, **override)
+            self.assertNotEqual(
+                _checkpoint_keys([self.tile], setup, self.kwargs)[0], base, override
+            )
+        with patch("vircampype.__version__", "0.0.0"):
+            self.assertNotEqual(self.key(), base)
+
+    def test_unknown_module_pickle_is_deleted(self):
+        path = os.path.join(self.dir, "a.comp.pkl")
+        with open(path, "wb") as f:  # a pickle of a class from a missing module
+            f.write(b"\x80\x04\x95\x14\x00\x00\x00\x00\x00\x00\x00\x8c")
+            f.write(b"\x07nomodul\x94\x8c\x03Cls\x94\x93\x94.")
+        self.assertEqual(_load_checkpoint(path, self.key()), (False, None))
+        self.assertFalse(os.path.exists(path))
 
     def test_stale_or_corrupt_is_deleted(self):
         path = os.path.join(self.dir, "a.comp.pkl")
@@ -265,8 +296,11 @@ class TestRunCompletenessResume(_Tmp):
     def test_remove_checkpoints(self):
         self.run_completeness([])
         self.assertEqual(len(self.ckpts()), 4)
+        part = os.path.join(self.psf_dir, "t0.image.comp.pkl.123.part")
+        open(part, "wb").close()  # left by a run killed during a write
         completeness.remove_checkpoints(self.psf_dir)
         self.assertEqual(self.ckpts(), [])
+        self.assertFalse(os.path.exists(part))
         completeness.remove_checkpoints(os.path.join(self.dir, "missing"))
 
 
