@@ -15,7 +15,7 @@ from astropy.table import Table
 from astropy.time import Time
 from astropy.wcs import WCS, FITSFixedWarning
 from joblib import Parallel, delayed
-from scipy.ndimage.morphology import binary_closing
+from scipy.ndimage import binary_closing
 from skimage.draw import disk
 from skimage.morphology import footprint_rectangle
 
