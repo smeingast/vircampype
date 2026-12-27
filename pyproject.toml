@@ -39,5 +39,15 @@ dev = ["pytest >= 8.4", "ruff"]
 include = ["vircampype*"]
 
 [tool.setuptools.package-data]
+"vircampype.external.crowdsource" = ["LICENSE"]
 "vircampype.visions.headers" = ["*header"]
 "vircampype.resources" = ["**/*config", "**/*yml", "**/*conv", "**/*nnw", "**/*param", "**/*xsl", "**/*.fits"]
+
+# Vendored files stay as upstream wrote them (tests/test_crowdsource.py)
+[tool.ruff]
+extend-exclude = ["vircampype/external/crowdsource"]
+force-exclude = true
+
+[tool.isort]
+extend_skip_glob = ["*/external/crowdsource/*"]
+filter_files = true  # also when a file is named on the command line
