@@ -26,6 +26,7 @@ from scipy.spatial import cKDTree
 from vircampype.pipeline.errors import PipelineError, PipelineValueError
 from vircampype.tools.photometry import get_zeropoint
 from vircampype.tools.psffit import (
+    MATCH_PX,
     SIZE,
     SUPPORT_MIN,
     Block,
@@ -57,7 +58,6 @@ MATCH_ARCSEC, CLIP_SIGMA, CLIP_ITER = 1.0, 2.5, 5  # fixed inside get_zeropoint
 BOOT_BLOCK, BOOT_DRAWS, BOOT_SEED = 1000, 200, 3  # px, number, seed
 
 POSITION_ERRORS = ("RAERR", "DECERR", "RADECCORR", "ERRMAJ", "ERRMIN", "ERRPA")
-MATCH_PX = 0.9
 WCS_PX = 0.01  # largest offset between the SX list and the full catalog
 MAG_NONE = 90  # SExtractor writes 99 for a magnitude it could not measure
 STAMP = 19  # px, of a forced fit, as for faint sources in the fit

@@ -31,6 +31,7 @@ from astropy.io import fits
 from astropy.table import Table, vstack
 from astropy.wcs import WCS, FITSFixedWarning
 from scipy import ndimage
+from scipy.spatial import cKDTree
 
 from vircampype.external.crowdsource import crowdsource_base as cb
 from vircampype.pipeline.errors import PipelineError, PipelineValueError
@@ -48,6 +49,7 @@ from vircampype.tools.psfwing import RNORM, saturated_groups
 log = logging.getLogger(__name__)
 
 __all__ = [
+    "MATCH_PX",
     "SIZE",
     "SUPPORT_MIN",
     "Block",
@@ -71,6 +73,7 @@ BLIST_RADIUS = 5.0  # px, the rule of crowdsource itself in get_sizes
 SUPPORT_MIN = 0.8  # share of the PSF on usable pixels of a VALID source
 SIGMA_BAD = 1e29  # noise of pixels without data is above this
 WEIGHT_OFF_MAX = 0.1  # share of pixels with stack and tile weight more than 1 % apart
+MATCH_PX = 0.9  # two rows closer than this are the same source
 MIN_BLANK = 5000  # blank pixels needed to measure a noise width
 MAD_FACTOR = 1.0 / 0.6744897501960817  # MAD of a normal distribution to its sigma
 
@@ -522,6 +525,27 @@ def _fit_block(
 # ------------------------------------------------------------------ whole tile
 
 
+def _double_rows(cat: Table, radius: float) -> np.ndarray:
+    """Rows of a source that two blocks fitted, on their common edge: closer than
+    ``radius`` (px) to a row of another block that is preferred. A VALID row is preferred
+    to one that is not, then the one of the block with the lower number."""
+    xy = np.column_stack([cat["X_TILE"], cat["Y_TILE"]])
+    if len(xy) == 0:
+        return np.zeros(0, bool)
+    valid, block = np.asarray(cat["VALID"], bool), np.asarray(cat["BLOCK"])
+    pairs = cKDTree(xy).query_pairs(radius, output_type="ndarray")
+    pairs = pairs[block[pairs[:, 0]] != block[pairs[:, 1]]]
+    double = np.zeros(len(xy), bool)
+    # best rows first, so that a row that goes does not take others with it
+    rank = np.empty(len(xy), int)
+    rank[np.lexsort((block, ~valid))] = np.arange(len(xy))
+    pairs = np.take_along_axis(pairs, np.argsort(rank[pairs], axis=1), axis=1)
+    for a, b in pairs[np.lexsort((rank[pairs[:, 1]], rank[pairs[:, 0]]))]:
+        if not double[a]:
+            double[b] = True
+    return double
+
+
 @contextlib.contextmanager
 def _one_blas_thread() -> Iterator[None]:
     """One BLAS thread in every process started meanwhile (read when numpy is loaded)."""
@@ -674,7 +698,8 @@ class TileFit:
         Returns
         -------
         Table
-            All sources in the order of the blocks.
+            All sources in the order of the blocks. A source that two blocks fitted on
+            their common edge has one row.
         """
         by_number = {b.number: b for b in blocks}
         model, sky = (np.zeros(self.tile.shape, dtype="f4") for _ in range(2))
@@ -686,6 +711,8 @@ class TileFit:
         if sorted(cats) != sorted(by_number):
             raise PipelineError(f"{self.tile.name}: not every block came back once")
         cat = vstack([cats[n] for n in sorted(cats)], metadata_conflicts="silent")
+        double = _double_rows(cat, MATCH_PX)
+        cat = cat[~double]
         with named_errors(self.tile.path_tile), warnings.catch_warnings():
             warnings.simplefilter("ignore", FITSFixedWarning)
             wcs = WCS(fits.getheader(self.tile.path_tile, 0))
@@ -700,7 +727,8 @@ class TileFit:
         most = max(q["iterations"] for q in numbers.values())
         log.info(
             f"PSF fit of {self.tile.name}: {len(cat)} sources, {valid.sum()} valid, "
-            f"{len(blocks)} of {len(self.blocks)} blocks, at most {most} iterations, "
+            f"{len(blocks)} of {len(self.blocks)} blocks, {double.sum()} double rows at "
+            f"their edges removed, at most {most} iterations, "
             f"{total['not_sharp']} peaks not sharp, {total['masked_peaks']} on masked "
             f"pixels; {(away > 0).sum()} valid sources with the PSF of another pixel, up "
             f"to {away.max(initial=0):.1f} px away"

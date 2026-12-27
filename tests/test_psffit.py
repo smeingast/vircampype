@@ -154,6 +154,31 @@ class TestBlocks(unittest.TestCase):
             make_blocks((SIZE - 1, 3000))
 
 
+class TestDoubleRows(unittest.TestCase):
+    def test_one_row_per_source_at_the_edge_of_two_blocks(self):
+        rows = [  # x, block, valid
+            (0.0, 1, True),  # the lower block number
+            (0.4, 2, True),
+            (10.0, 1, False),  # a valid row wins against the lower number
+            (10.4, 2, True),
+            (20.0, 1, True),  # same block: two sources
+            (20.4, 1, True),
+            (30.0, 1, True),  # too far
+            (31.0, 2, True),
+            (41.4, 3, True),  # a chain: 40.7 goes, so it cannot take 41.4 with it
+            (40.0, 1, True),
+            (40.7, 2, True),
+            (50.0, 1, False),
+            (50.1, 2, False),
+        ]
+        x, block, valid = zip(*rows)
+        cat = Table({"X_TILE": x, "Y_TILE": np.zeros(len(x))})
+        cat["BLOCK"], cat["VALID"] = block, valid
+        double = psffit._double_rows(cat, 0.9)
+        self.assertEqual(np.flatnonzero(double).tolist(), [1, 2, 10, 12])
+        self.assertEqual(len(psffit._double_rows(cat[:0], 0.9)), 0)
+
+
 class TestTileFit(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
