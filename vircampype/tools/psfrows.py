@@ -56,6 +56,7 @@ MIN_CALIBRATORS = 100
 MATCH_ARCSEC, CLIP_SIGMA, CLIP_ITER = 1.0, 2.5, 5  # fixed inside get_zeropoint
 BOOT_BLOCK, BOOT_DRAWS, BOOT_SEED = 1000, 200, 3  # px, number, seed
 
+POSITION_ERRORS = ("RAERR", "DECERR", "RADECCORR", "ERRMAJ", "ERRMIN", "ERRPA")
 MATCH_PX = 0.9
 WCS_PX = 0.01  # largest offset between the SX list and the full catalog
 MAG_NONE = 90  # SExtractor writes 99 for a magnitude it could not measure
@@ -275,10 +276,10 @@ def read_sx(path_sources: str, path_ctab: str, header: fits.Header) -> Table:
     Returns
     -------
     Table
-        SX_ID, position (RA, DEC, X, Y) and its errors (RAERR, DECERR, RADECCORR),
-        SX_VALID (not contaminated, with a magnitude), MAG_TOTAL (Kron, NaN if none).
+        SX_ID, position (RA, DEC, X, Y) and its errors (POSITION_ERRORS), SX_VALID (not
+        contaminated, with a magnitude), MAG_TOTAL (Kron, NaN if none).
     """
-    columns = ("RAERR", "DECERR", "RADECCORR", "MAG", "CFLG", "ID")
+    columns = (*POSITION_ERRORS, "MAG", "CFLG", "ID")
     with named_errors(path_sources):
         d = fits.getdata(path_sources, 1)
         ra, dec, *errors, mag, cflg, ids = (

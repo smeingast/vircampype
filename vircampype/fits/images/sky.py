@@ -4341,14 +4341,14 @@ class Tile(SkyImages):
         path_ctab = path_tile.removesuffix(".fits") + ".full.fits.ctab"
 
         # All inputs before the fit, which takes long
-        stacks = read_mix(path_mix, path_tile).stacks
-        inputs = psf_inputs(path_tile, [], stacks=stacks)
+        mix = read_mix(path_mix, path_tile)
+        inputs = psf_inputs(path_tile, [], stacks=mix.stacks)
         header = fits.getheader(path_tile)
         master = self.get_master_photometry()
         reference = psfrows.read_reference(master, inputs.band, path_ctab)
         sx = psfrows.read_sx(setup.path_coadd_sources, path_ctab, header)
-        psfcatalog.read_statistics(path_ctab)
-        fit = TileFit(inputs, setup.path_coadd_background, path_mix, setup.n_jobs_sex)
+        statistics = psfcatalog.read_statistics(path_ctab)
+        fit = TileFit(inputs, setup.path_coadd_background, mix, setup.n_jobs_sex)
         try:
             with fit:
                 k_sigma, blocks = fit.noise()
@@ -4359,10 +4359,11 @@ class Tile(SkyImages):
                     fit, sx["X"][added], sx["Y"][added], k_sigma, path_images
                 )
             floor = setup.photometric_error_floor
-            catalog, floor_source = psfcatalog.build_catalog(
+            catalog = psfcatalog.build_catalog(
                 rows=psfcatalog.join_rows(cat, forced, sx, added),
                 sx=sx,
                 inputs=inputs,
+                statistics=statistics,
                 zp=zp[0],
                 floor=floor,
                 survey=setup.survey_name,
@@ -4375,8 +4376,8 @@ class Tile(SkyImages):
                 zero_point=zp,
                 k_sigma=k_sigma,
                 mix_id=mix_id(path_mix),
-                wing_radius=fit.wing_radius,
-                floor_source=floor_source,
+                wing_radius=mix.wing_radius,
+                floor_source=statistics[2],
             )
         finally:
             remove_file(path_images)

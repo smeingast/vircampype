@@ -3,6 +3,7 @@
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from astropy.io import fits
@@ -17,6 +18,7 @@ from vircampype.tools.psfcatalog import (
     build_catalog,
     join_rows,
     magnitude_errors,
+    read_statistics,
     write_catalog,
 )
 from vircampype.tools.psfinputs import PsfInputs
@@ -79,6 +81,9 @@ class Files:
         self.sx["RA"], self.sx["DEC"] = ra[:4], dec[:4]
         self.sx["RAERR"], self.sx["DECERR"] = 20.0, 10.0
         self.sx["RADECCORR"] = 0.5
+        # the ellipse of these errors, but its angle before they were rounded
+        self.sx["ERRMAJ"], self.sx["ERRMIN"] = 20.82, 8.317
+        self.sx["ERRPA"] = 73.2
         self.sx["SX_VALID"] = [True, False, True, True]
         self.sx["MAG_TOTAL"] = [14.0, 15.0, np.nan, 17.0]
         self.inputs = PsfInputs(
@@ -135,7 +140,9 @@ class Files:
         if rows is None:
             added = np.array([2, 3])
             rows = join_rows(self.fitted(), self.forced(added), self.sx, added)
-        return build_catalog(rows, self.sx, self.inputs, 25.0, floor, "VISIONS")
+        statistics = read_statistics(f"{self.base}.full.fits.ctab")
+        args = (rows, self.sx, self.inputs, statistics, 25.0, floor, "VISIONS")
+        return build_catalog(*args)
 
 
 class TestCatalog(unittest.TestCase):
@@ -147,7 +154,7 @@ class TestCatalog(unittest.TestCase):
     def test_position_errors_on_a_rotated_tile(self):
         """Against shifts of the pixel position drawn at random and put on the sky."""
         files, rng, n = self.files, np.random.default_rng(1), 400_000
-        t = files.build()[0][0]
+        t = files.build()[0]
         dx, dy = rng.normal(0, 0.785 * np.array([0.05, 0.01]), (n, 2)).T
         ra, dec = files.wcs.all_pix2world(50.2 + dx, 50.0 + dy, 0)
         a1, a2, r = FLOOR
@@ -168,8 +175,7 @@ class TestCatalog(unittest.TestCase):
         self.assertTrue(0 <= t["ERRPA"] < 180)
 
     def test_columns(self):
-        t, source = self.files.build()
-        self.assertEqual(source, "GAIA")
+        t = self.files.build()
         self.assertEqual(t.colnames, [c[0] for c in PSF_COLUMNS])
         self.assertEqual(t["ORIGIN"].tolist(), [0] * 7 + [1] * 2)
         self.assertEqual(t["SX_ID"].tolist(), ["S0", "S1", *[""] * 5, "S2", "S3"])
@@ -194,26 +200,25 @@ class TestCatalog(unittest.TestCase):
         self.assertEqual(np.isnan(t["RAERR"]).sum(), 1)
         # forced rows: everything of the position from SX
         np.testing.assert_allclose(t["RA_ICRS"][7:], self.files.sx["RA"][2:])
-        np.testing.assert_allclose(t["RAERR"][7:], 20)
-        np.testing.assert_allclose(t["DECERR"][7:], 10)
-        np.testing.assert_allclose(t["RADECCORR"][7:], 0.5)
-        self.assertAlmostEqual(t["ERRPA"][7], 73.155, places=2)
+        for c in ("RAERR", "DECERR", "RADECCORR", "ERRMAJ", "ERRMIN", "ERRPA"):
+            sx = np.asarray(self.files.sx[c][2:], "f4")
+            np.testing.assert_array_equal(np.asarray(t[c][7:]), sx, c)
         # statistics images: 4 x 4 px per pixel, no exposures right of column 90
         np.testing.assert_allclose(t["MJD"][:3], [58012, 58037, 58030])
         self.assertEqual(t["EXPTIME"][0], 60)
 
     def test_surroundings(self):
         """Row 5: 0.6 sigma above the median; row 6: 59.9 px from a saturated pixel."""
-        t = self.files.build()[0]
+        t = self.files.build()
         self.assertEqual(np.flatnonzero(t["EFLG"]).tolist(), [5, 6])
         rows = self.files.fitted()
         rows["Y_TILE"][6] = 260.1
         added = np.array([2, 3])
         rows = join_rows(rows, self.files.forced(added), self.files.sx, added)
-        t = self.files.build(rows)[0]
+        t = self.files.build(rows)
         self.assertEqual(np.flatnonzero(t["EFLG"]).tolist(), [5])
         fits.writeto(self.files.inputs.path_satmap, np.zeros((9, 9)), overwrite=True)
-        t = self.files.build()[0]
+        t = self.files.build()
         self.assertEqual(np.flatnonzero(t["EFLG"]).tolist(), [5])
         self.files.field["SEXBKDEV"] = 0.0
         with self.assertRaisesRegex(PipelineValueError, "ctab: SEXBKDEV = 0"):
@@ -241,13 +246,13 @@ class TestCatalog(unittest.TestCase):
         files.sx["SX_VALID"][2:] = False
         rows = join_rows(files.fitted(), None, files.sx, np.zeros(0, int))
         self.assertEqual(len(rows), 7)
-        self.assertEqual(len(files.build(rows)[0]), 7)
+        self.assertEqual(len(files.build(rows)), 7)
 
     def test_astrometric_floor(self):
         files = self.files
         files.stats["ASTRMS1"][0] = np.nan  # then the floor of the nearest other row
         files.stats["ASTRMS1"][1] = 100.0
-        t = files.build()[0]
+        t = files.build()
         self.assertGreater(t["RAERR"][0], 100)
         self.assertLess(t["RAERR"][5], 20)
         for column, value in (("ASTRMS2", 0.0), ("ASTRMS_CORR", 1.1)):
@@ -271,8 +276,9 @@ class TestCatalog(unittest.TestCase):
             with self.assertRaisesRegex(PipelineValueError, "stats: origin of"):
                 files.build()
         files.source = "SCAMP"
-        self.assertEqual(files.build()[1], "SCAMP")
+        files.write_catalogs()
         path = f"{files.base}.full.fits.ctab.stats"
+        self.assertEqual(read_statistics(path.removesuffix(".stats"))[2], "SCAMP")
         for change in (
             lambda f: f[2].header.set("HIERARCH PYPE REFMAG LO", 12.0),
             lambda f: f[1].data.field(0).__setitem__((0, 1), "OTHER   = 1"),
@@ -282,7 +288,7 @@ class TestCatalog(unittest.TestCase):
             with fits.open(path, mode="update") as f:
                 change(f)
             with self.assertRaisesRegex(PipelineValueError, "stats: not made from"):
-                psfcatalog.read_statistics(f"{files.base}.full.fits.ctab")
+                read_statistics(f"{files.base}.full.fits.ctab")
 
     def test_rows_that_cannot_be_published(self):
         added = np.array([2, 3])
@@ -307,9 +313,9 @@ class TestCatalog(unittest.TestCase):
     def test_written_catalog(self):
         files = self.files
         path = f"{files.base}.psf.sources.fits"
-        catalog, source = files.build()
+        catalog = files.build()
         for _ in range(2):  # replaces its own output
-            numbers = ((24.9, 0.0012, 345), 1.14, "a" * 64, 240.0, source)
+            numbers = ((24.9, 0.0012, 345), 1.14, "a" * 64, 240.0, "GAIA")
             write_catalog(path, catalog, files.inputs, 0.01, *numbers)
         self.assertEqual(check_product(path, "SCIENCE.SRCTBL", final=False), [])
         self.assertFalse([f for f in os.listdir(os.path.dirname(path)) if "tmp" in f])
@@ -334,6 +340,12 @@ class TestCatalog(unittest.TestCase):
                 a, b = np.asarray(f[1].data[name]), np.asarray(catalog[name])
                 np.testing.assert_array_equal(a, b, name)
 
+    @staticmethod
+    def write_half(hdul, path, *args, **kwargs):
+        with open(path, "w") as f:
+            f.write("half")
+        raise OSError("disk full")
+
     def test_refresh(self):
         """Another floor: as if written with it, however often; back: the first file."""
         files, tile = self.files, self.files.inputs.path_tile
@@ -347,8 +359,9 @@ class TestCatalog(unittest.TestCase):
         files.write_catalogs()
 
         def write(name, floor):
-            args = (rows, files.sx, files.inputs, 24.9, floor, "VISIONS")
-            catalog = build_catalog(*args)[0]
+            statistics = read_statistics(f"{files.base}.full.fits.ctab")
+            args = (rows, files.sx, files.inputs, statistics, 24.9, floor, "VISIONS")
+            catalog = build_catalog(*args)
             write_catalog(name, catalog, files.inputs, floor, *numbers)
 
         def content(name):
@@ -373,6 +386,14 @@ class TestCatalog(unittest.TestCase):
         set_photzper(photzper)
         psfcatalog.refresh_catalog(path, tile, 0.01)
         self.assertEqual(content(path), first)
+        # a write that fails: nothing changes, nothing is left
+        with (
+            patch.object(fits.HDUList, "writeto", self.write_half),
+            self.assertRaisesRegex(PipelineValueError, "sources.fits: disk full"),
+        ):
+            psfcatalog.refresh_catalog(path, tile, 0.07)
+        self.assertEqual(content(path), first)
+        self.assertFalse([f for f in os.listdir(os.path.dirname(path)) if "tmp" in f])
         with self.assertRaisesRegex(PipelineFileNotFoundError, "none.fits"):
             psfcatalog.refresh_catalog(f"{files.base}.none.fits", tile, 0.01)
 

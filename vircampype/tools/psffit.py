@@ -40,6 +40,7 @@ from vircampype.tools.psfinputs import (
     named_errors,
     positive_card,
     read_pixels,
+    replacing,
 )
 from vircampype.tools.psfmix import PsfMix, StackPSF, check_mix, read_mix
 from vircampype.tools.psfwing import RNORM, saturated_groups
@@ -547,20 +548,23 @@ class TileFit:
         Tile, weight, saturation map and full catalog.
     path_background : str
         Detection background of the tile.
-    path_mix : str
-        Kept file with everything of the stacks (``psfmix``); checked here.
+    mix : PsfMix
+        Everything of the stacks (``read_mix``); the kept file is checked here.
     n_workers : int
         Number of processes. Each takes 2-5 GB, most in globular clusters.
     """
 
     def __init__(
-        self, inputs: PsfInputs, path_background: str, path_mix: str, n_workers: int
+        self, inputs: PsfInputs, path_background: str, mix: PsfMix, n_workers: int
     ):
         if inputs.path_satmap is None:
             raise PipelineValueError(f"{inputs.path_tile}: no saturation map given")
-        check_mix(path_mix, inputs.path_tile, inputs.path_weight)
-        # an error in a worker would only say that it died
-        self.wing_radius = read_mix(path_mix, inputs.path_tile).wing_radius
+        check_mix(mix.path, inputs.path_tile, inputs.path_weight)
+        if mix.wing_radius < STAMP_SAT / 2:
+            log.warning(
+                f"{mix.path}: PSF wings measured out to {mix.wing_radius:g} px, "
+                f"extrapolated beyond in the stamps of bright stars"
+            )
         background = read_background(path_background, parent_shape=inputs.shape)[0]
         with named_errors(inputs.path_catalog), fits.open(inputs.path_catalog) as f:
             cat = f[2].data
@@ -573,7 +577,7 @@ class TileFit:
             path_weight=inputs.path_weight,
             path_satmap=inputs.path_satmap,
             path_background=path_background,
-            path_mix=path_mix,
+            path_mix=mix.path,
             shape=inputs.shape,
             saturate=inputs.saturate,
             sigfac=background["SIGFAC"],
@@ -682,16 +686,14 @@ class TileFit:
         if sorted(cats) != sorted(by_number):
             raise PipelineError(f"{self.tile.name}: not every block came back once")
         cat = vstack([cats[n] for n in sorted(cats)], metadata_conflicts="silent")
-        with warnings.catch_warnings():
+        with named_errors(self.tile.path_tile), warnings.catch_warnings():
             warnings.simplefilter("ignore", FITSFixedWarning)
             wcs = WCS(fits.getheader(self.tile.path_tile, 0))
         cat["RA"], cat["DEC"] = wcs.all_pix2world(cat["X_TILE"], cat["Y_TILE"], 0)
         self._check(cat)
         hdus = [fits.PrimaryHDU(model), fits.ImageHDU(sky, name="SKY")]
-        folder, name = os.path.split(path_images)
-        tmp = os.path.join(folder, f"tmp_{name}")
-        fits.HDUList(hdus).writeto(tmp, overwrite=True)
-        os.replace(tmp, path_images)
+        with replacing(path_images) as tmp:
+            fits.HDUList(hdus).writeto(tmp)
         valid = np.asarray(cat["VALID"])
         away = np.asarray(cat["PSF_FALLBACK"])[valid]
         total = {k: sum(q[k] for q in numbers.values()) for k in numbers[min(numbers)]}

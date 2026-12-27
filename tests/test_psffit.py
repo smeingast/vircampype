@@ -128,7 +128,8 @@ class SmallTile:
         return os.path.join(self.folder, name)
 
     def fit(self, n_workers: int = 1) -> TileFit:
-        return TileFit(self.inputs, self.path_background, self.path_mix, n_workers)
+        mix = psfmix.read_mix(self.path_mix, self.path_tile)
+        return TileFit(self.inputs, self.path_background, mix, n_workers)
 
 
 class TestBlocks(unittest.TestCase):
@@ -297,13 +298,36 @@ class TestTileFit(unittest.TestCase):
         ):
             psffit._fit_block(block, 1.0)
 
+    def test_wings_measured_to_a_smaller_radius(self):
+        """Also in a kept file that is used again: a warning, below 30 px an error."""
+        tile, path = self.tile, self.tile.path("short.psfmix.fits")
+        for radius in (150.0, 120.0, 27.0):
+            with fits.open(tile.path_mix) as f:
+                f["SCALE"].header["PSFWINGR"] = radius
+                f.writeto(path, checksum=True, overwrite=True)
+            if radius < 30:
+                with self.assertRaisesRegex(PipelineValueError, "short.* to 27 px"):
+                    psfmix.read_mix(path, tile.path_tile)
+                continue
+            mix = psfmix.read_mix(path, tile.path_tile)
+            args = (tile.inputs, tile.path_background, mix, 1)
+            logger = "vircampype.tools.psffit"
+            if radius < 150:
+                with self.assertLogs(logger, "WARNING") as logs:
+                    TileFit(*args)
+                self.assertRegex(logs.output[0], "short.* to 120 px, extrapolated")
+            else:
+                with self.assertNoLogs(logger, "WARNING"):
+                    TileFit(*args)
+
     def test_inputs_are_named(self):
         tile = self.tile
+        mix = psfmix.read_mix(tile.path_mix, tile.path_tile)
         with self.assertRaisesRegex(PipelineValueError, "T.fits: no saturation map"):
             TileFit(
                 replace(tile.inputs, path_satmap=None),
                 tile.path_background,
-                tile.path_mix,
+                mix,
                 1,
             )
         path = tile.path("bad.background.fits")
@@ -311,13 +335,13 @@ class TestTileFit(unittest.TestCase):
             f[0].header["FWHMPIX"] = 0.0
             f.writeto(path)
         with self.assertRaisesRegex(PipelineValueError, "bad.background.fits: FWHMPIX"):
-            TileFit(tile.inputs, path, tile.path_mix, 1)
+            TileFit(tile.inputs, path, mix, 1)
         with self.assertRaisesRegex(PipelineValueError, "PSFWINGR"):
             other = tile.path("bad.psfmix.fits")
             with fits.open(tile.path_mix) as f:
                 del f["SCALE"].header["PSFWINGR"]
                 f.writeto(other, checksum=True)
-            TileFit(tile.inputs, tile.path_background, other, 1)
+            psfmix.read_mix(other, tile.path_tile)
         fit = self.in_process()
         psffit._TILE[0] = replace(fit.tile, path_satmap=tile.path("none.fits"))
         with self.assertRaisesRegex(PipelineFileNotFoundError, "none.fits"):

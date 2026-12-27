@@ -95,7 +95,8 @@ class TestPsfCatalog(StepCase):
         fit = calls.TileFit.return_value
         fit.__enter__.return_value = fit
         fit.noise.return_value = (1.1, "blocks")
-        fit.wing_radius = 270.0
+        calls.read_mix.return_value.wing_radius = 270.0
+        calls.read_statistics.return_value = ("cat", "stats", "GAIA")
 
         def write_images(k_sigma, blocks, path):
             fits.writeto(path, np.zeros((2, 2), "f4"))
@@ -106,7 +107,7 @@ class TestPsfCatalog(StepCase):
         calls.read_sx.return_value = Table({"X": [1.0, 2.0], "Y": [3.0, 4.0]})
         calls.assign_sources.return_value = np.array([1])
         calls.zero_point.return_value = (24.9, 0.001, 345)
-        calls.build_catalog.return_value = ("catalog", "GAIA")
+        calls.build_catalog.return_value = "catalog"
         self.patch("psffit", TileFit=calls.TileFit)
         self.patch("psfinputs", psf_inputs=calls.psf_inputs)
         self.patch("psfmix", read_mix=calls.read_mix, mix_id=lambda path: "ID")
@@ -125,7 +126,7 @@ class TestPsfCatalog(StepCase):
         stacks = calls.read_mix.return_value.stacks
         calls.psf_inputs.assert_called_once_with(self.path, [], stacks=stacks)
         calls.TileFit.assert_called_once_with(
-            inputs, setup.path_coadd_background, setup.path_coadd_psfmix, 3
+            inputs, setup.path_coadd_background, calls.read_mix.return_value, 3
         )
         calls.read_reference.assert_called_once_with(
             self.master, inputs.band, path_ctab
@@ -137,7 +138,9 @@ class TestPsfCatalog(StepCase):
         args = calls.forced_rows.call_args[0]
         self.assertEqual((list(args[1]), list(args[2])), ([2.0], [4.0]))
         self.assertEqual(args[3:], (1.1, setup.path_coadd_psf_images))
+        calls.read_statistics.assert_called_once_with(path_ctab)
         kwargs = calls.build_catalog.call_args[1]
+        self.assertEqual(kwargs["statistics"], calls.read_statistics.return_value)
         self.assertEqual(kwargs["zp"], 24.9)
         self.assertEqual(kwargs["floor"], setup.photometric_error_floor)
         calls.write_catalog.assert_called_once_with(

@@ -262,6 +262,20 @@ class TestKeptFile(Files):
         )
         damaged(bare, "no CHECKSUM or DATASUM in 10 HDUs")
 
+    def test_damaged_weight_is_named(self):
+        """The weights are read window by window, long after the file was checked."""
+        self.write()
+        stack = read_mix(self.mix, self.tile).stacks[0]
+        with fits.open(self.mix, disable_image_compression=True) as f:
+            where = f[stack.hdu].fileinfo()
+        with open(self.mix, "r+b") as f:
+            f.seek(where["datLoc"] + where["datSpan"] // 2)
+            f.write(b"\xff" * 1000)
+        with self.assertRaisesRegex(
+            PipelineValueError, rf"psfmix.fits\[{stack.hdu}\]: "
+        ):
+            psfmix._read_weight(stack, 0, 0, SIZE)
+
     def test_file_of_another_tile(self):
         self.write()
         other = self.path("U.fits")

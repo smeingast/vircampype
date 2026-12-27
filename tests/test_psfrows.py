@@ -16,6 +16,7 @@ from tests.test_psffit import SATSTAR, SmallTile
 from vircampype.pipeline.errors import PipelineError, PipelineValueError
 from vircampype.tools import psffit, psfmix, psfrows
 from vircampype.tools.psfrows import (
+    POSITION_ERRORS,
     Reference,
     assign_sources,
     forced_rows,
@@ -171,7 +172,7 @@ class TestReadSx(unittest.TestCase):
         self.table = Table({"ID": ["c", "a", "d"], "RA_ICRS": ra, "DEC_ICRS": dec})
         self.table["MAG"] = [15.0, 16.0, np.nan]
         self.table["CFLG"] = [False, True, False]
-        for k, c in enumerate(("RAERR", "DECERR", "RADECCORR")):
+        for k, c in enumerate(POSITION_ERRORS):
             self.table[c] = np.arange(3.0) + k
 
     def read(self, x=None):

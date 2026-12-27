@@ -70,9 +70,6 @@ R_FAR = 290.0  # outer end of the tile table; power law beyond (S there is 1e-8)
 MIN_SIGNAL = 2.0  # a star counts in a ring above this expected surface brightness (adu)
 N_UNSAT = 600  # unsaturated stars used at most
 R_TOTAL = 30.0  # px; the laws of the stacks agree there
-R_STAMP = (
-    150.0  # px; half the largest stamp: a law that ends before is extrapolated there
-)
 R_LIGHT = (6.4, 11.9)  # median radii of the rings used for single detectors (px)
 MIN_STARS = 15  # per detector, else dev = 0
 R_2MASS = 9.0  # 2MASS star of a group of saturated pixels (px)
@@ -166,6 +163,8 @@ def _read_field(inputs: PsfInputs, path_2mass: str) -> _Field:
         flux_max, flags, ellipticity = (
             np.array(cat[k]) for k in ("FLUX_MAX", "FLAGS", "ELLIPTICITY")
         )
+    with named_errors(inputs.path_tile):
+        header = fits.getheader(inputs.path_tile)
     return _Field(
         image=read_pixels(inputs.path_tile).astype("f4"),
         weight=read_pixels(inputs.path_weight).astype("f4"),
@@ -176,7 +175,7 @@ def _read_field(inputs: PsfInputs, path_2mass: str) -> _Field:
         flux_max=flux_max,
         flags=flags,
         ellipticity=ellipticity,
-        sat=saturated_stars(satmap, fits.getheader(inputs.path_tile), path_2mass),
+        sat=saturated_stars(satmap, header, path_2mass),
     )
 
 
@@ -461,11 +460,7 @@ def measure_wings(inputs: PsfInputs, path_2mass: str) -> list[fits.BinTableHDU]:
     field = _read_field(inputs, path_2mass)
     with named_errors(inputs.path_tile):
         tile_law, radius = _tile_law(field)
-    log.log(
-        logging.WARNING if radius < R_STAMP else logging.INFO,
-        f"{inputs.path_tile}: wing law measured out to {radius:g} px"
-        + (", extrapolated in the stamps of bright stars" if radius < R_STAMP else ""),
-    )
+    log.info(f"{inputs.path_tile}: wing law measured out to {radius:g} px")
     w_tile = tile_law.flux(RNORM, R_TOTAL)
     rows, laws = [], []
     for offset in sorted({s.offset for s in inputs.stacks}):

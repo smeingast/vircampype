@@ -23,7 +23,7 @@ from vircampype.external.crowdsource import CSCOMMIT
 from vircampype.fits.tables.sextractor import _sample_statistics_grid
 from vircampype.pipeline.errors import PipelineValueError
 from vircampype.tools.miscellaneous import skycoord2visionsid
-from vircampype.tools.psfinputs import PsfInputs, named_errors
+from vircampype.tools.psfinputs import PsfInputs, named_errors, replacing
 from vircampype.tools.psfrows import FLUX_SCALE, _wcs, magnitude
 from vircampype.tools.tabletools import SOURCE_COLUMNS, write_source_list
 
@@ -252,7 +252,7 @@ def _covariance(dx, dy, cd: np.ndarray, floor: np.ndarray) -> np.ndarray:
     Parameters
     ----------
     dx, dy : ndarray
-        Formal errors (px) in x and y. NaN or > NO_GRADIENT: no error.
+        Formal errors (px) in x and y. NaN, < 0 or > NO_GRADIENT: none.
     cd : ndarray
         CD matrix (deg / px).
     floor : ndarray
@@ -267,7 +267,7 @@ def _covariance(dx, dy, cd: np.ndarray, floor: np.ndarray) -> np.ndarray:
     var = []
     for d in (dx, dy):
         d = np.asarray(d, float)
-        var.append(np.where(d < NO_GRADIENT, POS_SCALE * d, np.nan) ** 2)
+        var.append(np.where((d >= 0) & (d < NO_GRADIENT), POS_SCALE * d, np.nan) ** 2)
     a1, a2, r = floor
     return np.array(
         [
@@ -341,8 +341,14 @@ def _epochs(inputs: PsfInputs, ra, dec) -> tuple[np.ndarray, np.ndarray]:
 
 
 def build_catalog(
-    rows: Table, sx: Table, inputs: PsfInputs, zp: float, floor: float, survey: str
-) -> tuple[QTable, str]:
+    rows: Table,
+    sx: Table,
+    inputs: PsfInputs,
+    statistics: tuple[fits.FITS_rec, fits.FITS_rec, str],
+    zp: float,
+    floor: float,
+    survey: str,
+) -> QTable:
     """
     The published columns.
 
@@ -353,8 +359,9 @@ def build_catalog(
     sx : Table
         ``read_sx``.
     inputs : PsfInputs
-        Of the tile. Reads the calibrated full catalog with its statistics table, the
-        statistics images and the saturation map.
+        Of the tile. Reads the statistics images and the saturation map.
+    statistics : tuple[fits.FITS_rec, fits.FITS_rec, str]
+        ``read_statistics`` of the calibrated full catalog.
     zp : float
         Zero point of the PSF fluxes.
     floor : float
@@ -364,12 +371,12 @@ def build_catalog(
 
     Returns
     -------
-    tuple[QTable, str]
-        Table with the columns of PSF_COLUMNS, origin of the astrometric floor.
+    QTable
+        Table with the columns of PSF_COLUMNS.
     """
     name = os.path.basename(inputs.path_tile)
     path_ctab = inputs.path_tile.removesuffix(".fits") + ".full.fits.ctab"
-    cat, stats, source = read_statistics(path_ctab)
+    cat, stats, source = statistics
     ra, dec = (np.asarray(rows[c], float) for c in ("RA", "DEC"))
     if not (np.isfinite(ra).all() and np.isfinite(dec).all()):
         raise PipelineValueError(f"{name}: rows without a position")
@@ -398,7 +405,7 @@ def build_catalog(
             f"error"
         )
     for c, v in _position_errors(np.where(definite, cov, np.nan)).items():
-        out[c] = v.astype("f4")
+        out[c] = np.where(forced, np.asarray(sx[c])[row], v).astype("f4")
 
     flux, dflux = (np.asarray(rows[c], float) for c in ("FLUX", "DFLUX"))
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -434,7 +441,7 @@ def build_catalog(
         f"{out['EFLG'].sum()} in difficult surroundings, {(~definite).sum()} without a "
         f"position error, astrometric floor from {source}"
     )
-    return out[[c[0] for c in PSF_COLUMNS]], source
+    return out[[c[0] for c in PSF_COLUMNS]]
 
 
 def write_catalog(
@@ -455,8 +462,8 @@ def write_catalog(
     ----------
     path : str
         Output, replaced if there.
-    catalog, floor_source : QTable, str
-        See ``build_catalog``.
+    catalog : QTable
+        ``build_catalog``.
     inputs : PsfInputs
         Of the tile.
     floor : float
@@ -469,6 +476,8 @@ def write_catalog(
         Identity of the kept file.
     wing_radius : float
         Radius (px) out to which its wing law of the tile is measured.
+    floor_source : str
+        Origin of the astrometric floor, see ``read_statistics``.
     """
     path_ctab = inputs.path_tile.removesuffix(".fits") + ".full.fits.ctab"
     with named_errors(path_ctab):
@@ -485,20 +494,17 @@ def write_catalog(
         ("CSCOMMIT", CSCOMMIT, "crowdsource version"),
         ("ASTRFSRC", floor_source, "Origin of the astrometric error floor"),
     ]
-    tmp = os.path.join(os.path.dirname(path), f"tmp_{os.path.basename(path)}")
-    if os.path.exists(tmp):
-        os.remove(tmp)
-    write_source_list(
-        catalog,
-        tmp,
-        os.path.basename(inputs.path_tile),
-        fits.getheader(inputs.path_tile),
-        inputs.band,
-        [("PHOTIERR", round(float(floor), 4), "Internal photometric error (mag)")],
-        cards,
-        columns=PSF_COLUMNS,
-    )
-    os.replace(tmp, path)
+    with replacing(path) as tmp:
+        write_source_list(
+            catalog,
+            tmp,
+            os.path.basename(inputs.path_tile),
+            fits.getheader(inputs.path_tile),
+            inputs.band,
+            [("PHOTIERR", round(float(floor), 4), "Internal photometric error (mag)")],
+            cards,
+            columns=PSF_COLUMNS,
+        )
     log.info(f"Written: {path}")
 
 
@@ -520,10 +526,11 @@ def refresh_catalog(path: str, path_tile: str, floor: float) -> None:
     with named_errors(path_tile):
         header = fits.getheader(path_tile)
         photzper = header["PHOTZPER"], header.comments["PHOTZPER"]
-    tmp = os.path.join(os.path.dirname(path), f"tmp_{os.path.basename(path)}")
-    if os.path.exists(tmp):
-        os.remove(tmp)
-    with named_errors(path), fits.open(path, memmap=False) as hdul:
+    with (
+        replacing(path) as tmp,
+        named_errors(path),
+        fits.open(path, memmap=False) as hdul,
+    ):
         hdul[0].header["PHOTIERR"] = round(float(floor), 4)
         hdul[1].header["PHOTZPER"] = photzper
         data = hdul[1].data
@@ -532,5 +539,4 @@ def refresh_catalog(path: str, path_tile: str, floor: float) -> None:
         data["GOOD"] = data["VALID"] & (data["ORIGIN"] == 0) & reached
         n = int(data["GOOD"].sum())
         hdul.writeto(tmp)
-    os.replace(tmp, path)
     log.info(f"Refreshed: {path}, floor {floor:g} mag, {n} good rows")

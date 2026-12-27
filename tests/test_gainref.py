@@ -337,7 +337,6 @@ class TestGainKey(unittest.TestCase):
         _write_ldac_header(path_full, {"SEXGAIN": 10.0})  # extracted with SWarp gain
         dependents = [f"{base}.full.fits.ctab", f"{base}.cs.fits.tab"]
         dependents += [self.setup.path_coadd_sources]  # the public catalog
-        dependents += [self.setup.path_coadd_psf_sources]
         for p in dependents:
             open(p, "a").close()
         before = Path(self.setup.path_coadd).read_bytes()
@@ -345,6 +344,16 @@ class TestGainKey(unittest.TestCase):
             Pipeline._write_tile_gainref(self._pipeline_stub(), path_reused=path_full)
         for p in [path_full] + dependents:
             self.assertIn(p, str(ctx.exception))
+        # the PSF catalog counts only with the switch on
+        path_psf = self.setup.path_coadd_psf_sources
+        open(path_psf, "a").close()
+        for switch in (False, True):
+            self.setup.build_psf_photometry = switch
+            with self.assertRaisesRegex(PipelineValueError, "and rerun") as ctx:
+                Pipeline._write_tile_gainref(
+                    self._pipeline_stub(), path_reused=path_full
+                )
+            self.assertEqual(path_psf in str(ctx.exception), switch)
         self.assertEqual(Path(self.setup.path_coadd).read_bytes(), before)
 
     def test_write_tile_gainref_needs_tile_gain(self):

@@ -86,12 +86,7 @@ def pipeline_step(status_attr: str, *, message: str, guard: str | None = None):
 
 
 # Files the archive never compresses (besides the products)
-_ARCHIVE_KEEP = (
-    ".background.fits",
-    ".winsig.map.fits",
-    ".psfmix.fits",
-    ".sources.fits",
-)
+_ARCHIVE_KEEP = (".background.fits", ".winsig.map.fits")
 
 
 def _notify_on_completion(method):
@@ -1449,8 +1444,7 @@ class Pipeline:
             f"{base}.full.fits.ctab.stats",
             f"{base}.cs.fits.tab",
             self.setup.path_coadd_sources,
-            self.setup.path_coadd_psf_sources,
-        ]
+        ] + [self.setup.path_coadd_psf_sources] * self.setup.build_psf_photometry
 
     def _write_tile_gainref(self, path_reused: str | None = None) -> float:
         """Write GAINREF = K * R into the tile header (gain at SExtractor's reference
@@ -1934,8 +1928,9 @@ class Pipeline:
         # images (background), the WIN window cap (map) and the PSF catalog
         keep = set()
         if self.setup.build_psf_photometry:
-            modes = ("mjd.eff", "exptime")
-            keep = {os.path.realpath(self._path_statistics_tile(m)) for m in modes}
+            keep = {self._path_statistics_tile(m) for m in ("mjd.eff", "exptime")}
+            keep |= {self.setup.path_coadd_psfmix, self.setup.path_coadd_psf_sources}
+            keep = {os.path.realpath(p) for p in keep | {self.setup.path_coadd_sources}}
         fits_files = [
             f
             for f in fits_files

@@ -299,11 +299,11 @@ class TestMeasureWings(unittest.TestCase):
             hdul[1].data["Hmag"][hdul[1].data["Hmag"] < 7.5] = 12.0
 
         path = self.changed_file(self.path_2mass, faint)
-        with self.assertLogs("vircampype.tools.psfwing", "WARNING") as logs:
+        with self.assertLogs("vircampype.tools.psfwing", "INFO") as logs:
             hdus = measure_wings(self.inputs, path)
         radius = hdus[0].header["PSFWINGR"]
         self.assertTrue(30 <= radius < 150)
-        self.assertRegex(logs.output[0], rf"T.fits: wing law .* to {radius:g} px, ext")
+        self.assertRegex(logs.output[0], rf"T.fits: wing law .* to {radius:g} px")
         law = load_wings(hdus, "T")[0][1]
         self.assertTrue((np.diff(law(RADII[RADII > 20])) < 0).all())
         # the flux in 6-30 px sets the scale of every detector

@@ -85,6 +85,27 @@ def named_errors(where: str) -> Iterator[None]:
         raise PipelineFileNotFoundError(f"{where}: {e}") from e
     except (LookupError, OSError, TypeError, ValueError) as e:
         raise PipelineValueError(f"{where}: {e.args[0] if e.args else e}") from e
+    except Exception as e:
+        # damaged compressed pixels: astropy has no public name for this error
+        if "compress" not in type(e).__module__:
+            raise
+        raise PipelineValueError(f"{where}: {e}") from e
+
+
+@contextlib.contextmanager
+def replacing(path: str) -> Iterator[str]:
+    """Temporary name next to ``path`` to write to. The file is moved to ``path`` if all
+    went well, else removed; an older ``path`` stays then."""
+    folder, name = os.path.split(path)
+    tmp = os.path.join(folder, f"tmp_{name}")
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    try:
+        yield tmp
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
 
 
 def read_pixels(path: str, hdu: int = 0, part: Any = np.s_[:]) -> np.ndarray:

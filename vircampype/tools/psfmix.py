@@ -38,9 +38,10 @@ from vircampype.tools.psfinputs import (
     positive_card,
     read_band,
     read_pixels,
+    replacing,
 )
 from vircampype.tools.psfmodel import psf_model_at
-from vircampype.tools.psfwing import RNORM, Wing, load_wings
+from vircampype.tools.psfwing import R_TOTAL, RNORM, Wing, load_wings
 from vircampype.tools.wcstools import integer_wcs_offset
 
 __all__ = ["PsfMix", "StackPSF", "check_mix", "mix_id", "read_mix", "write_mix"]
@@ -69,6 +70,7 @@ TAPS = np.arange(-2, 3)  # grid points of the spline around a pixel
 class PsfMix:
     """Content of a kept file, placed on the tile grid."""
 
+    path: str
     stacks: tuple[StackHdu, ...]  # path and HDU are those of the weight in this file
     models: tuple[tuple[fits.Header, np.ndarray], ...]  # header and PSFEx planes
     wings: dict[int, Wing]  # by offset
@@ -180,15 +182,10 @@ def write_mix(
     h["NHDU"] = len(hdul)
     h["SHA_IMG"] = _pixel_hash(inputs.path_tile)
     h["SHA_WHT"] = _pixel_hash(inputs.path_weight)
-    tmp = os.path.join(os.path.dirname(path), f"tmp_{os.path.basename(path)}")
-    try:
-        hdul.writeto(tmp, overwrite=True, checksum=True)
+    with replacing(path) as tmp:
+        hdul.writeto(tmp, checksum=True)
         verify_mix(tmp, h["TILE"])
         read_mix(tmp, inputs.path_tile)  # everything there and usable
-        os.replace(tmp, path)
-    finally:
-        if os.path.exists(tmp):
-            os.remove(tmp)
 
 
 def verify_mix(path: str, tile: str) -> None:
@@ -225,7 +222,8 @@ def check_mix(path: str, path_tile: str, path_weight: str) -> None:
     """Stops if the kept file is missing or damaged, of another tile, or was made with
     other pixels of the tile or its weight (header changes do not matter)."""
     verify_mix(path, _tile_name(path_tile))
-    header = fits.getheader(path, 0)
+    with named_errors(path):
+        header = fits.getheader(path, 0)
     for card, other in (("SHA_IMG", path_tile), ("SHA_WHT", path_weight)):
         if header.get(card) != _pixel_hash(other):
             raise PipelineValueError(f"{path}: made with other pixels than {other}")
@@ -283,7 +281,11 @@ def read_mix(path: str, path_tile: str) -> PsfMix:
         raise PipelineValueError(f"{path}: needs one weight per stack detector")
     if set(scale) != set(keys):
         raise PipelineValueError(f"{path}: flux scales of other detectors")
-    return PsfMix(tuple(stacks), tuple(models), wings, scale, radius)
+    if radius < R_TOTAL:
+        raise PipelineValueError(
+            f"{path}: wing law measured only out to {radius:g} px, not {R_TOTAL:g}"
+        )
+    return PsfMix(path, tuple(stacks), tuple(models), wings, scale, radius)
 
 
 _OPEN: dict[tuple, fits.HDUList] = {}  # the kept file in use, see _open_weights
@@ -312,10 +314,10 @@ def _read_weight(s: StackHdu, x0: int, y0: int, size: int) -> np.ndarray | None:
     if xa >= xb or ya >= yb:
         return None
     out = np.zeros((size, size), dtype="f4")
-    data = _open_weights(s.path_weight)[s.hdu].section
-    out[ya - y0 : yb - y0, xa - x0 : xb - x0] = data[
-        ya - s.y0 : yb - s.y0, xa - s.x0 : xb - s.x0
-    ]
+    part = np.s_[ya - s.y0 : yb - s.y0, xa - s.x0 : xb - s.x0]
+    with named_errors(f"{s.path_weight}[{s.hdu}]"):
+        data = _open_weights(s.path_weight)[s.hdu].section[part]
+    out[ya - y0 : yb - y0, xa - x0 : xb - x0] = data
     out[~(np.isfinite(out) & (out > 0))] = 0
     return out if out.any() else None
 

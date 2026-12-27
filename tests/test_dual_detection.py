@@ -360,24 +360,43 @@ class TestPhotometryTileFlow(_TileCase):
             Pipeline._check_tile_background(stub)
 
     def test_archive_keeps_background(self):
-        names = ["a.background.fits", "a.winsig.map.fits", "a.psfmix.fits"]
-        names += ["a.psf.sources.fits", "a.exptime.fits", "a.weight.fits"]
-        files = [os.path.join(self.setup.folders["tile"], n) for n in names]
-        for path in files:
+        files = []
+        for name in ("a.background.fits", "a.winsig.map.fits", "a.weight.fits"):
+            path = os.path.join(self.setup.folders["tile"], name)
             fits.PrimaryHDU(np.zeros((2, 2), np.float32)).writeto(path)
+            files.append(path)
         stub = SimpleNamespace(
             setup=self.setup,
             _path_archive_marker=os.path.join(self._tmp.name, "marker"),
             shallow_clean=lambda: None,
-            _path_statistics_tile=lambda mode: files[4].replace("exptime", mode),
         )
-        # the maps that the PSF catalog reads (MJD, EXPTIME) only with the switch on
-        for switch, expected in ((False, files[4:]), (True, files[5:])):
+        with patch("vircampype.pipeline.main.compress_images") as compress:
+            Pipeline.archive.__wrapped__(stub)
+        compressed = compress.call_args[0][0]
+        self.assertIn(files[2], compressed)
+        self.assertNotIn(files[0], compressed)
+        self.assertNotIn(files[1], compressed)
+
+    def test_archive_keeps_inputs_and_output_of_the_psf_photometry(self):
+        """Only with the switch on; the archive of other runs stays as it was."""
+        folder, name = self.setup.folders["tile"], self.setup.name
+        kinds = ("psfmix", "psf.sources", "sources", "mjd.eff", "exptime")
+        psf = [os.path.join(folder, f"{name}.{k}.fits") for k in kinds]
+        other = os.path.join(folder, "other.sources.fits")
+        for path in (*psf, other):
+            fits.PrimaryHDU(np.zeros((2, 2), np.float32)).writeto(path, overwrite=True)
+        stub = SimpleNamespace(
+            setup=self.setup,
+            _path_archive_marker=os.path.join(self._tmp.name, "marker"),
+            shallow_clean=lambda: None,
+            _path_statistics_tile=lambda mode: psf[3].replace("mjd.eff", mode),
+        )
+        for switch, expected in ((False, {*psf, other}), (True, {other})):
             self.setup.build_psf_photometry = switch
             with patch("vircampype.pipeline.main.compress_images") as compress:
                 Pipeline.archive.__wrapped__(stub)
-            compressed = set(compress.call_args[0][0]) & set(files)
-            self.assertEqual(compressed, set(expected))
+            compressed = set(compress.call_args[0][0]) & {*psf, other}
+            self.assertEqual(compressed, expected)
 
 
 @unittest.skipIf(shutil.which("sex") is None, "SExtractor binary not available")
