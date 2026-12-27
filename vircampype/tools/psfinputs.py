@@ -183,6 +183,14 @@ def _same_grid(reference: fits.Header, header: fits.Header, name: str) -> None:
         raise PipelineValueError(f"{name}: not on the grid of its image")
 
 
+def _stack_headers(path: str) -> list[fits.Header]:
+    """Headers of a stack or one of its maps, which must have detector extensions."""
+    headers = read_headers(path)
+    if len(headers) < 2:
+        raise PipelineValueError(f"{os.path.basename(path)}: no detector extensions")
+    return headers
+
+
 def stack_hdus(
     paths_stacks: list[str], tile_header: fits.Header, band: str
 ) -> tuple[StackHdu, ...]:
@@ -200,12 +208,12 @@ def stack_hdus(
             raise PipelineValueError(f"{name}: no offset index in the name") from None
         path_weight = _require(path.removesuffix(".fits") + ".weight.fits")
         path_satmap = _require(saturation_map_path(path))
-        primary, *headers = read_headers(_require(path))
+        primary, *headers = _stack_headers(_require(path))
         if read_band(primary, name) != band:
             raise PipelineValueError(f"{name}: band differs from the tile ({band})")
         shapes = [_shape(h, f"{name}[{k}]") for k, h in enumerate(headers, start=1)]
         for path_other, kind in ((path_weight, "weight"), (path_satmap, "satmap")):
-            others = read_headers(path_other)[1:]
+            others = _stack_headers(path_other)[1:]
             if len(others) != len(headers):
                 raise PipelineValueError(f"{name}: {kind} has another layout")
             for idx, (header, other) in enumerate(zip(headers, others), start=1):

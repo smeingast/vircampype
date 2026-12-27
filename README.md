@@ -377,9 +377,10 @@ subtracted. Every valid SX source therefore has one row.
 other fitted sources are subtracted. The weight W is a circular Gaussian 1.5 times as wide as the PSF of the tile; it is
 taken out of the moments M with C^-1 = M^-1 - W^-1, and `FWHM` is 2.355 sqrt(a b), with the axes a and b of C. The
 following numbers were measured on CoronaAustralis_wide_4_3_A (H). Because of the wings of the PSF, stars read about 13 %
-above the card `PSF_FWHM`. Noise raises `ELLIPTICITY`: a star with a true 0.03 reads 0.13 at `SNR` 18 and 0.24 at `SNR` 9.
-A galaxy that the fit has split into pieces reads near the width of the PSF; the size of the whole galaxy is in the SX
-list. No row is left out for low S/N; use `SNR` to cut.
+above the card `PSF_FWHM`. Noise raises `ELLIPTICITY`: for artificial stars with a true 0.03, injected into the tile after
+the fit at positions without sources, the median is 0.13 at `SNR` 18 and 0.24 at `SNR` 9. A galaxy that the fit has split
+into pieces reads near the width of the PSF; the size of the whole galaxy is in the SX list. No row is left out for low
+S/N; use `SNR` to cut.
 
 Rows that are not `VALID` are published too; do not use their magnitudes. `VALID` False, `EFLG` True and a finite `MAG`
 together point to a saturated star, but do not define one: on the H tile CoronaAustralis_wide_4_3_A 1288 of the 1346

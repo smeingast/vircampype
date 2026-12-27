@@ -93,6 +93,15 @@ class TestPsfInputs(unittest.TestCase):
         first.writeto(path, overwrite=True)
         self.fails("T.full.fits.tab: ")
 
+    def test_no_detectors_is_named(self):
+        for suffix in (".satmap.fits", ".weight.fits", ".fits"):
+            path = self.stack.replace(".fits", suffix)
+            fits.PrimaryHDU(header=fits.Header({"FILTER": "J"})).writeto(
+                path, overwrite=True
+            )
+            with self.subTest(suffix):
+                self.fails(f"^{os.path.basename(path)}: no detector")
+
     def test_missing_card_is_named(self):
         maps = self.stack.replace(".fits", ".satmap.fits")
         with fits.open(maps, mode="update") as hdul:

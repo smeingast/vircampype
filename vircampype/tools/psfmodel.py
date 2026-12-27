@@ -80,6 +80,20 @@ CORR_MIN_BIN = (
 CORR_R_MAX = 5.0  # taper center radius (px; linear taper from 4.5 to 5.5 px)
 CORR_ANNULUS_INNER = 2.5  # inner radius (px) of the 4-subgrid flux-conservation annulus
 
+# Columns of the SExtractor catalog that select_psf_stars reads
+STAR_COLUMNS = (
+    "XWIN_IMAGE",
+    "YWIN_IMAGE",
+    "FWHM_IMAGE",
+    "SNR_WIN",
+    "FLAGS",
+    "FLAGS_WEIGHT",
+    "ELLIPTICITY",
+    "FLUX_RADIUS",
+    "ISOAREA_IMAGE",
+    "FLUX_MAX",
+)
+
 
 def unusable_pixels(
     data: np.ndarray, weight: np.ndarray, satmap: np.ndarray
@@ -184,18 +198,27 @@ def _write_ldac(path: str, path_source: str, hdus: list) -> None:
     astropy rewrites the header cards with NUL instead of space padding, and PSFEx
     crashes on those."""
     fits.HDUList(hdus).writeto(path, overwrite=True)
-    with fits.open(path_source) as src, fits.open(path) as out:
-        spans = []
-        for idx in range(1, len(out), 2):
-            a, b = src[idx].fileinfo(), out[idx].fileinfo()
-            if a["datSpan"] != b["datSpan"] or out[idx].name != "LDAC_IMHEAD":
-                raise PipelineValueError(f"{path}: LDAC_IMHEAD [{idx}] layout changed")
-            spans.append((a["datLoc"], b["datLoc"], a["datSpan"]))
-    with open(path_source, "rb") as fin, open(path, "r+b") as fout:
-        for loc_src, loc_out, span in spans:
-            fin.seek(loc_src)
-            fout.seek(loc_out)
-            fout.write(fin.read(span))
+    blocks = []
+    with named_errors(path_source):
+        with fits.open(path_source) as src:
+            spans = [src[idx].fileinfo() for idx in range(1, len(hdus), 2)]
+        with open(path_source, "rb") as fin:
+            for span in spans:
+                fin.seek(span["datLoc"])
+                blocks.append(fin.read(span["datSpan"]))
+    with fits.open(path) as out:
+        places = []
+        for idx, block in zip(range(1, len(out), 2), blocks, strict=True):
+            place = out[idx].fileinfo()
+            if len(block) != place["datSpan"] or out[idx].name != "LDAC_IMHEAD":
+                raise PipelineValueError(
+                    f"{path}: LDAC_IMHEAD [{idx}] has another layout than in {path_source}"
+                )
+            places.append(place["datLoc"])
+    with open(path, "r+b") as fout:
+        for place, block in zip(places, blocks, strict=True):
+            fout.seek(place)
+            fout.write(block)
 
 
 def _stack_files(path_stack: str, folder: str, cache: str) -> dict[str, str]:
@@ -222,11 +245,19 @@ def _select_stack(files: dict[str, str], path_plot: str | None) -> list[dict]:
     paths = [files[k] for k in ("image", "weight", "satmap", "background")]
     headers, *others = (read_headers(p) for p in paths)
     n_det = len(headers) - 1
+    for path, other in zip(paths[1:], others):
+        if len(other) != len(headers):
+            raise PipelineValueError(
+                f"{path}: {len(other) - 1} extensions for {n_det} detectors of {name}"
+            )
     with named_errors(files["sex"]):
-        sex = fits.open(files["sex"])
+        sex = fits.open(files["sex"], lazy_load_hdus=False)
     with sex:
-        if len(sex) != 2 * n_det + 1 or any(len(h) != n_det + 1 for h in others):
-            raise PipelineValueError(f"{name}: inputs differ in their extension layout")
+        if len(sex) != 2 * n_det + 1:
+            raise PipelineValueError(
+                f"{files['sex']}: {len(sex) - 1} extensions for {n_det} detectors, two "
+                f"each expected"
+            )
         for idx in range(1, n_det + 1):
             label = f"{name}[{idx}]"
             data, weight, satmap, background = (read_pixels(p, idx) for p in paths)
@@ -240,9 +271,13 @@ def _select_stack(files: dict[str, str], path_plot: str | None) -> list[dict]:
             unusable = unusable_pixels(data, weight, satmap)
             unusable |= ~np.isfinite(background)
             saturate = positive_card(headers[idx], "SATURATE", label)
-            with named_errors(f"{files['sex']}[{2 * idx}]"):
-                cat = sex[2 * idx].data
-                good, info = select_psf_stars(cat, saturate, unusable)
+            with named_errors(files["sex"]):
+                imhead = sex[2 * idx - 1].copy()
+                cat, columns = sex[2 * idx].data, sex[2 * idx].columns
+            missing = [c for c in STAR_COLUMNS if c not in columns.names]
+            if missing:
+                raise PipelineValueError(f"{files['sex']}[{2 * idx}]: no {missing}")
+            good, info = select_psf_stars(cat, saturate, unusable)
             if info["selected"] < MIN_STARS:
                 raise PipelineValueError(
                     f"{label}: {info['selected']} PSF stars selected, "
@@ -256,12 +291,12 @@ def _select_stack(files: dict[str, str], path_plot: str | None) -> list[dict]:
                 name="VIGNET", format="625E", dim="(25, 25)", array=vignet
             )
             objects = fits.BinTableHDU.from_columns(
-                sex[2 * idx].columns + fits.ColDefs([column]), nrows=len(stars)
+                columns + fits.ColDefs([column]), nrows=len(stars)
             )
-            for col in sex[2 * idx].columns.names:
+            for col in columns.names:
                 objects.data[col] = stars[col]
             objects.header["EXTNAME"] = "LDAC_OBJECTS"
-            hdus_out += [sex[2 * idx - 1].copy(), objects]
+            hdus_out += [imhead, objects]
             infos.append(dict(info, hdu=idx, saturate=saturate, shape=data.shape))
             points.append((np.array(cat["FWHM_IMAGE"]), np.array(cat["SNR_WIN"]), good))
         _write_ldac(files["stars"], files["sex"], hdus_out)
@@ -692,32 +727,40 @@ def _check_models(files: dict[str, str], infos: list[dict]) -> None:
     """Every detector got a finite, positive model from at least MIN_STARS accepted
     stars; adds the accepted stars, chi2, FWHM and ellipticity at the reference
     position (center of the PSF stars) to ``infos``."""
-    name = os.path.basename(files["image"])
-    if not os.path.isfile(files["model"]):
-        raise PipelineFileNotFoundError(f"{name}: PSFEx wrote no model")
-    with named_errors(files["model"]), fits.open(files["model"]) as hdul:
+    path = files["model"]
+    if not os.path.isfile(path):
+        raise PipelineFileNotFoundError(f"{path}: PSFEx wrote no model")
+    with named_errors(path):
+        hdul = fits.open(path, lazy_load_hdus=False)
+    with hdul:
         if len(hdul) - 1 != len(infos):
-            raise PipelineValueError(f"{name}: PSFEx model has another layout")
+            raise PipelineValueError(
+                f"{path}: {len(hdul) - 1} models for {len(infos)} detectors"
+            )
         for info, hdu in zip(infos, hdul[1:]):
-            label = f"{name}[{info['hdu']}]"
-            accepted = int(hdu.header["ACCEPTED"])
+            label = f"{path}[{info['hdu']}]"
+            with named_errors(label):
+                accepted = int(hdu.header["ACCEPTED"])
             if accepted < MIN_STARS:
                 raise PipelineValueError(
                     f"{label}: PSFEx accepted {accepted} stars, {MIN_STARS} needed"
                 )
-            coeffs = np.asarray(hdu.data["PSF_MASK"][0], dtype=float)
-            center = _reference_stamp(hdu)
+            with named_errors(label):
+                coeffs = np.asarray(hdu.data["PSF_MASK"][0], dtype=float)
+                center = _reference_stamp(hdu)
+                chi2 = float(hdu.header["CHI2"])
+                sampling = float(hdu.header["PSF_SAMP"])
+                corrected = bool(hdu.header.get("PSFCORR", False))
             if not (np.isfinite(coeffs).all() and center.max() > 0):
                 raise PipelineValueError(
                     f"{label}: PSFEx model not finite or not positive"
                 )
-            sampling = float(hdu.header["PSF_SAMP"])
             info.update(
                 accepted=accepted,
-                chi2=float(hdu.header["CHI2"]),
+                chi2=chi2,
                 fwhm=psf_fwhm(center, sampling),
                 ellipticity=psf_ellipticity(center, sampling),
-                corrected=bool(hdu.header.get("PSFCORR", False)),
+                corrected=corrected,
             )
 
 

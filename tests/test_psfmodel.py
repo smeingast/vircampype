@@ -304,39 +304,84 @@ class TestSelectStack(unittest.TestCase):
         with fits.open(self.files["stars"]) as hdul:
             self.assertEqual(hdul[2].data["VIGNET"].shape, (info["selected"], 25, 25))
 
+    def fails(self, message):
+        with self.assertRaisesRegex(PipelineValueError, message):
+            pm._select_stack(self.files, None)
+
+    def test_source_of_the_ldac_headers_is_named(self):
+        with fits.open(self.files["sex"]) as hdul:
+            hdus = [h.copy() for h in hdul]
+        os.truncate(self.files["sex"], 3000)
+        with self.assertRaisesRegex(PipelineValueError, f"^{self.files['sex']}: "):
+            pm._write_ldac(self.files["stars"], self.files["sex"], hdus)
+
     def test_damaged_input_is_named(self):
         for size in (300_000, 1000):  # in the pixels or the table, in the first header
             for key in ("background", "satmap", "weight", "image", "sex"):
                 with open(self.files[key], "r+b") as f:
                     whole = f.read()
                     f.truncate(min(size, len(whole) - 2880))
-                with (
-                    self.subTest(key, size=size),
-                    self.assertRaisesRegex(PipelineValueError, self.files[key]),
-                ):
-                    pm._select_stack(self.files, None)
+                with self.subTest(key, size=size):
+                    self.fails(self.files[key])
                 with open(self.files[key], "wb") as f:
                     f.write(whole)
+        with fits.open(self.files["sex"]) as hdul:
+            start = hdul[1].fileinfo()["datLoc"]
+            whole = [h.copy() for h in hdul]
+        # inside the header of extension 1, before and inside its data
+        for size in (3000, start, start + 40):
+            fits.HDUList(whole).writeto(self.files["sex"], overwrite=True)
+            os.truncate(self.files["sex"], size)
+            with self.subTest("sex", size=size):
+                self.fails(self.files["sex"])
+        fits.HDUList(whole[:2]).writeto(self.files["sex"], overwrite=True)
+        self.fails(f"^{self.files['sex']}: 1 extensions for 1 detectors")
+        columns = [c for c in whole[2].columns if c.name != "FLUX_MAX"]
+        table = fits.BinTableHDU.from_columns(columns)
+        fits.HDUList([*whole[:2], table]).writeto(self.files["sex"], overwrite=True)
+        self.fails(rf"^{self.files['sex']}\[2\]: no \['FLUX_MAX'\]")
         with fits.open(self.files["image"], mode="update") as hdul:
             del hdul[1].header["SATURATE"]
-        with self.assertRaisesRegex(PipelineValueError, r"T_01.*\[1\]: SATURATE"):
-            pm._select_stack(self.files, None)
+        self.fails(r"T_01.*\[1\]: SATURATE")
 
     def test_damaged_model_is_named(self):
         planes = np.stack([gaussian().astype("f4")] * 6)
         path, infos = self.files["model"], [{"hdu": 1}]
         hdul = fits.HDUList([fits.PrimaryHDU(), model_hdu(planes)])
+        with self.assertRaisesRegex(PipelineFileNotFoundError, f"^{path}: "):
+            pm._check_models(self.files, infos)
         hdul.writeto(path)
         pm._check_models(self.files, infos)
         self.assertEqual(infos[0]["accepted"], 100)
+        with self.assertRaisesRegex(PipelineValueError, f"^{path}: 1 models for 2"):
+            pm._check_models(self.files, infos * 2)
         del hdul[1].header["CHI2"]
         hdul.writeto(path, overwrite=True)
-        with self.assertRaisesRegex(PipelineValueError, f"{path}: .*CHI2"):
+        with self.assertRaisesRegex(PipelineValueError, rf"^{path}\[1\]: .*CHI2"):
             pm._check_models(self.files, infos)
         with open(path, "r+b") as f:
             f.truncate(1000)
         with self.assertRaisesRegex(PipelineValueError, f"{path}: "):
             pm._check_models(self.files, infos)
+
+    def test_programming_errors_keep_their_type(self):
+        """Only what is wrong with a file is a pipeline error that names it."""
+        planes = np.stack([gaussian().astype("f4")] * 6)
+        hdul = fits.HDUList([fits.PrimaryHDU(), model_hdu(planes)])
+        hdul.writeto(self.files["model"])
+        with self.assertRaises(KeyError):
+            pm._check_models(self.files, [{}])
+        for name, run in (
+            ("select_psf_stars", lambda: pm._select_stack(self.files, None)),
+            ("psf_fwhm", lambda: pm._check_models(self.files, [{"hdu": 1}])),
+            ("psf_ellipticity", lambda: pm._check_models(self.files, [{"hdu": 1}])),
+        ):
+            with (
+                self.subTest(name),
+                mock.patch.object(pm, name, side_effect=KeyError("bug")),
+                self.assertRaises(KeyError),
+            ):
+                run()
 
 
 class TestQcPlots(unittest.TestCase):
