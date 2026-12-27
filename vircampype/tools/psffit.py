@@ -39,6 +39,7 @@ from vircampype.tools.detection import detection_arrays, model_cutout, read_back
 from vircampype.tools.psfinputs import (
     PsfInputs,
     named_errors,
+    pixel_scale,
     positive_card,
     read_pixels,
     replacing,
@@ -49,7 +50,6 @@ from vircampype.tools.psfwing import RNORM, saturated_groups
 log = logging.getLogger(__name__)
 
 __all__ = [
-    "MATCH_PX",
     "SIZE",
     "SUPPORT_MIN",
     "Block",
@@ -73,7 +73,7 @@ BLIST_RADIUS = 5.0  # px, the rule of crowdsource itself in get_sizes
 SUPPORT_MIN = 0.8  # share of the PSF on usable pixels of a VALID source
 SIGMA_BAD = 1e29  # noise of pixels without data is above this
 WEIGHT_OFF_MAX = 0.1  # share of pixels with stack and tile weight more than 1 % apart
-MATCH_PX = 0.9  # two rows closer than this are the same source
+MATCH_RADIUS = 0.3  # arcsec; two rows closer than this are the same source
 MIN_BLANK = 5000  # blank pixels needed to measure a noise width
 MAD_FACTOR = 1.0 / 0.6744897501960817  # MAD of a normal distribution to its sigma
 
@@ -610,6 +610,9 @@ class TileFit:
             flux_max=flux_max,
             satstars=np.array(satstars),
         )
+        with named_errors(inputs.path_tile):
+            scale = pixel_scale(fits.getheader(inputs.path_tile, 0))
+        self.match_px = MATCH_RADIUS / scale
         self.blocks = make_blocks(inputs.shape)
         self.n_workers = n_workers
         self._stack = contextlib.ExitStack()
@@ -711,7 +714,7 @@ class TileFit:
         if sorted(cats) != sorted(by_number):
             raise PipelineError(f"{self.tile.name}: not every block came back once")
         cat = vstack([cats[n] for n in sorted(cats)], metadata_conflicts="silent")
-        double = _double_rows(cat, MATCH_PX)
+        double = _double_rows(cat, self.match_px)
         cat = cat[~double]
         with named_errors(self.tile.path_tile), warnings.catch_warnings():
             warnings.simplefilter("ignore", FITSFixedWarning)

@@ -4354,7 +4354,7 @@ class Tile(SkyImages):
                 k_sigma, blocks = fit.noise()
                 cat = fit.fit(k_sigma, blocks, path_images)
                 zp = psfrows.zero_point(fit.tile.name, cat, header, reference)
-                added = psfrows.assign_sources(sx, cat, fit.tile.fwhm)
+                added = psfrows.assign_sources(sx, cat, fit.tile.fwhm, fit.match_px)
                 forced = psfrows.forced_rows(
                     fit, sx["X"][added], sx["Y"][added], k_sigma, path_images
                 )

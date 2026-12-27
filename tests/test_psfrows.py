@@ -223,7 +223,7 @@ class TestAssignSources(unittest.TestCase):
         c = Table(
             {"X_TILE": x, "Y_TILE": np.zeros(len(x)), "VALID": valid, "FLUX": flux}
         )
-        added = assign_sources(s, c, 2.2)
+        added = assign_sources(s, c, 2.2, 0.9)
         return c["SX_ROW"].tolist(), c["SX_MATCH"].tolist(), added.tolist()
 
     def test_match_link_and_forced(self):
@@ -235,6 +235,13 @@ class TestAssignSources(unittest.TestCase):
             (50.0, True, 1.0),
         ]
         self.assertEqual(self.assign(sx, cat), ([0, 1, 3, -1], [1, 2, 1, 0], [2]))
+
+    def test_match_radius(self):
+        args = Table({"X": [0.0], "Y": [0.0], "SX_VALID": [True], "SX_ID": ["S0"]})
+        cat = Table({"X_TILE": [0.8], "Y_TILE": [0.0], "VALID": [True], "FLUX": [1.0]})
+        for radius, match in ((0.9, 1), (0.7, 2)):  # 2: only a link
+            assign_sources(args, cat, 2.2, radius)
+            self.assertEqual(cat["SX_MATCH"].tolist(), [match])
 
     def test_valid_ones_are_matched_first(self):
         # the invalid SX source is closer, and the row that is not valid is closer

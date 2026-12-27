@@ -8,12 +8,15 @@ raises, naming the file.
 
 import contextlib
 import os
+import warnings
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 from astropy.io import fits
+from astropy.wcs import WCS, FITSFixedWarning
+from astropy.wcs.utils import proj_plane_pixel_scales
 
 from vircampype.pipeline.errors import PipelineFileNotFoundError, PipelineValueError
 from vircampype.tools.satmap import saturation_map_path
@@ -24,10 +27,12 @@ __all__ = [
     "PsfInputs",
     "StackHdu",
     "named_errors",
+    "pixel_scale",
     "positive_card",
     "psf_inputs",
     "read_band",
     "read_pixels",
+    "replacing",
     "stack_hdus",
 ]
 
@@ -123,6 +128,14 @@ def read_band(header: fits.Header, name: str) -> str:
     if len(bands) != 1 or None in bands:
         raise PipelineValueError(f"{name}: no unique J/H/Ks band in {sorted(values)}")
     return bands.pop()
+
+
+def pixel_scale(header: fits.Header) -> float:
+    """Mean pixel scale (arcsec / px) from the WCS."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", FITSFixedWarning)
+        wcs = WCS(header)
+    return float(np.mean(proj_plane_pixel_scales(wcs))) * 3600
 
 
 def positive_card(header: fits.Header, key: str, name: str) -> float:

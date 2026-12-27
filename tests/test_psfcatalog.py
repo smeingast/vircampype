@@ -21,7 +21,7 @@ from vircampype.tools.psfcatalog import (
     read_statistics,
     write_catalog,
 )
-from vircampype.tools.psfinputs import PsfInputs
+from vircampype.tools.psfinputs import PsfInputs, pixel_scale
 from vircampype.tools.sdpcheck import check_product
 from vircampype.tools.tabletools import SOURCE_COLUMNS
 
@@ -217,6 +217,8 @@ class TestCatalog(unittest.TestCase):
         rows = join_rows(rows, self.files.forced(added), self.files.sx, added)
         t = self.files.build(rows)
         self.assertEqual(np.flatnonzero(t["EFLG"]).tolist(), [5])
+        header = fits.getheader(self.files.inputs.path_tile)
+        self.assertAlmostEqual(pixel_scale(header), 1 / 3)  # 20 arcsec are 60 px
         fits.writeto(self.files.inputs.path_satmap, np.zeros((9, 9)), overwrite=True)
         t = self.files.build()
         self.assertEqual(np.flatnonzero(t["EFLG"]).tolist(), [5])

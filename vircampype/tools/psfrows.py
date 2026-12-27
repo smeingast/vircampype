@@ -20,13 +20,11 @@ from astropy.io import fits
 from astropy.stats import sigma_clip
 from astropy.table import Table, vstack
 from astropy.wcs import WCS, FITSFixedWarning
-from astropy.wcs.utils import proj_plane_pixel_scales
 from scipy.spatial import cKDTree
 
 from vircampype.pipeline.errors import PipelineError, PipelineValueError
 from vircampype.tools.photometry import get_zeropoint
 from vircampype.tools.psffit import (
-    MATCH_PX,
     SIZE,
     SUPPORT_MIN,
     Block,
@@ -34,7 +32,7 @@ from vircampype.tools.psffit import (
     read_window,
     window_psf,
 )
-from vircampype.tools.psfinputs import BANDS, named_errors
+from vircampype.tools.psfinputs import BANDS, named_errors, pixel_scale
 
 log = logging.getLogger(__name__)
 
@@ -186,13 +184,12 @@ def zero_point(
         np.asarray(cat[c], float)
         for c in ("X_TILE", "Y_TILE", "RA", "DEC", "FLUX", "DFLUX")
     )
-    scale = float(np.mean(proj_plane_pixel_scales(_wcs(header)))) * 3600  # arcsec / px
     use = np.asarray(cat["VALID"], bool) & (np.asarray(cat["SUPPORT"]) > ZP_SUPPORT)
     use &= np.isfinite(ra) & np.isfinite(dec)
     with np.errstate(invalid="ignore", divide="ignore"):
         mag = np.where(flux > 0, -2.5 * np.log10(flux), np.nan)
         err = np.hypot(FLUX_SCALE * 2.5 / np.log(10) * dflux / flux, ZP_WEIGHT_FLOOR)
-        use &= _neighbor_share(x, y, flux, ISO_RADIUS / scale) < ISO_SHARE
+        use &= _neighbor_share(x, y, flux, ISO_RADIUS / pixel_scale(header)) < ISO_SHARE
     use &= np.isfinite(mag) & np.isfinite(err)
     window = (ref.mag >= ref.limits[0]) & (ref.mag <= ref.limits[1])
 
@@ -313,21 +310,23 @@ def read_sx(path_sources: str, path_ctab: str, header: fits.Header) -> Table:
     return t
 
 
-def _match(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Mutual nearest neighbors within MATCH_PX; indices into a and b."""
+def _match(
+    a: np.ndarray, b: np.ndarray, radius: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Mutual nearest neighbors within ``radius``; indices into a and b."""
     if len(a) == 0 or len(b) == 0:
         return np.zeros(0, int), np.zeros(0, int)
     d, ib = cKDTree(b).query(a)
     ia = cKDTree(a).query(b)[1]
-    ok = (d <= MATCH_PX) & (ia[ib] == np.arange(len(a)))
+    ok = (d <= radius) & (ia[ib] == np.arange(len(a)))
     return np.flatnonzero(ok), ib[ok]
 
 
-def assign_sources(sx: Table, cat: Table, fwhm: float) -> np.ndarray:
+def assign_sources(sx: Table, cat: Table, fwhm: float, radius: float) -> np.ndarray:
     """
     Give every valid SX source a row of the PSF catalog, one to one.
 
-    First the mutual nearest neighbors within MATCH_PX: the valid SX sources before the
+    First the mutual nearest neighbors within ``radius``: the valid SX sources before the
     others, for both the valid rows before the others. A valid SX source left over takes
     a valid row closer than ``fwhm`` that no SX source has, the closest pairs first, then
     the brighter row, then the SX identifier.
@@ -341,6 +340,8 @@ def assign_sources(sx: Table, cat: Table, fwhm: float) -> np.ndarray:
         (0 = none, 1 = same source, 2 = link).
     fwhm : float
         Of the tile (px).
+    radius : float
+        Match radius (px), ``TileFit.match_px``.
 
     Returns
     -------
@@ -357,7 +358,7 @@ def assign_sources(sx: Table, cat: Table, fwhm: float) -> np.ndarray:
                 np.flatnonzero(good & (row < 0)),
                 np.flatnonzero(of & (owner < 0)),
             )
-            i, j = _match(p[left], c[free])
+            i, j = _match(p[left], c[free], radius)
             row[left[i]], owner[free[j]] = free[j], left[i]
     kind = np.where(owner >= 0, 1, 0).astype("i2")
 

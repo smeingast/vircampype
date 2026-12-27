@@ -215,6 +215,7 @@ class TestTileFit(unittest.TestCase):
             self.assertEqual(dict(os.environ), before)
         (k_sigma, cat, path), (k_two, cat_two, path_two) = results
         self.assertAlmostEqual(k_sigma, 1, delta=0.1)
+        self.assertAlmostEqual(fit.match_px, 0.3 / (9.26e-5 * 3600))  # 0.3 arcsec
         self.assertEqual(len(blocks), 4)
 
         # number of processes: the same bytes

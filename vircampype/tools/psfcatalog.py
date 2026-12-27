@@ -23,7 +23,7 @@ from vircampype.external.crowdsource import CSCOMMIT
 from vircampype.fits.tables.sextractor import _sample_statistics_grid
 from vircampype.pipeline.errors import PipelineValueError
 from vircampype.tools.miscellaneous import skycoord2visionsid
-from vircampype.tools.psfinputs import PsfInputs, named_errors, replacing
+from vircampype.tools.psfinputs import PsfInputs, named_errors, pixel_scale, replacing
 from vircampype.tools.psfrows import FLUX_SCALE, _wcs, magnitude
 from vircampype.tools.tabletools import SOURCE_COLUMNS, write_source_list
 
@@ -42,7 +42,7 @@ GOOD_SNR = 6.0  # with the error floor
 FLOOR_ARCMIN = 10.0  # farthest SX row with an astrometric floor: one cell of its map
 NO_GRADIENT = 1e10  # px; crowdsource writes 1e20 as error of such a position
 EFLG_EXCESS = 0.5  # background above the median, in SEXBKDEV
-EFLG_PX = 60.0  # distance to a saturated pixel
+EFLG_RADIUS = 20.0  # arcsec, distance to a saturated pixel
 MAG_SNR = 2.5 / np.log(10)
 
 _AS_SX = {c[0]: c for c in SOURCE_COLUMNS}
@@ -296,9 +296,12 @@ def _position_errors(cov: np.ndarray) -> dict[str, np.ndarray]:
 # ---------------------------------------------------------------- surroundings
 
 
-def _surroundings(cat, rows: Table, path_ctab: str, path_satmap: str) -> np.ndarray:
+def _surroundings(
+    cat, rows: Table, path_ctab: str, path_satmap: str, scale: float
+) -> np.ndarray:
     """EFLG: the background at the nearest SX source is EFLG_EXCESS x SEXBKDEV above the
-    median of the tile, or a saturated pixel is within EFLG_PX."""
+    median of the tile, or a saturated pixel is within EFLG_RADIUS. ``scale`` is the
+    pixel scale (arcsec / px)."""
     with named_errors(path_ctab):
         cards = fits.getdata(path_ctab, 1)["Field Header Card"][0]
         header = fits.Header.fromstring("".join(str(c).ljust(80) for c in cards))
@@ -319,7 +322,7 @@ def _surroundings(cat, rows: Table, path_ctab: str, path_satmap: str) -> np.ndar
     if len(x):
         tree = cKDTree(np.column_stack([x, y]).astype(float))
         out |= tree.query(np.column_stack([rows["X_TILE"], rows["Y_TILE"]]))[0] <= (
-            EFLG_PX
+            EFLG_RADIUS / scale
         )
     return out
 
@@ -392,7 +395,8 @@ def build_catalog(
     out["RA_ICRS"], out["DEC_ICRS"] = ra, dec
 
     # position errors; a forced row has the position of its SX source and its errors
-    cd = _wcs(fits.getheader(inputs.path_tile)).pixel_scale_matrix
+    header = fits.getheader(inputs.path_tile)
+    cd = _wcs(header).pixel_scale_matrix
     limits = _astrometric_floor(cat, stats, ra, dec, f"{path_ctab}.stats")
     cov = _covariance(rows["DX"], rows["DY"], cd, limits)
     row = np.asarray(rows["SX_ROW"])
@@ -420,7 +424,9 @@ def build_catalog(
     for c in ("MAG", "MAGERR"):
         if (valid & ~np.isfinite(out[c])).any():
             raise PipelineValueError(f"{name}: valid rows without {c}")
-    out["EFLG"] = _surroundings(cat, rows, path_ctab, inputs.path_satmap)
+    out["EFLG"] = _surroundings(
+        cat, rows, path_ctab, inputs.path_satmap, pixel_scale(header)
+    )
 
     has = row >= 0
     out["ORIGIN"] = np.asarray(rows["ORIGIN"], "i2")
