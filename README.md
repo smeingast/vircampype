@@ -402,9 +402,10 @@ with S/N of several hundred the PSF model leaves residuals, and the fit can make
 `GOOD` rows on CoronaAustralis_deep_H_1 and 0.30 % on deep_Ks_1 lie within 1 arcsec of a star brighter than 16 mag that
 is at least 2 mag brighter than the row (0.11 % on wide_4_3_A). None has an SX source, and all but one have `FRACFLUX`
 below 0.7. On the mirrored image (clean sky) these two deep tiles have more false detections than SX, by 0.4 % of the
-`GOOD` rows; the wide H tiles, deep_J_1 and the VHS Ks tile have fewer. Sources that are not clearly stars are too faint
-in `MAG`: at 16 to 18 mag by 25 to 490 mmag against SX (medians per magnitude bin, deep and VHS tiles), at most by 670
-mmag (deep_Ks_1, 15 to 16 mag). Use `SX_MAGTOT` for them.
+`GOOD` rows; three wide H tiles (CoronaAustralis_wide_4_3_A, 1_1_A and 1_2_A), deep_J_1 and the VHS Ks tile named under
+Range have fewer. Sources that are not clearly stars are too faint in `MAG`: at 16 to 18 mag by 25 to 490 mmag against
+SX (medians per magnitude bin, the three deep tiles and the VHS tile), at most by 670 mmag (deep_Ks_1, 15 to 16 mag).
+Use `SX_MAGTOT` for them.
 
 **Range.** A star at the seeing of the tile saturates at the magnitude in the card `ABMAGSAT` (AB; minus 1.39 for H in
 Vega): H = 12.6 on CoronaAustralis_wide_4_3_A, 11.8 to 13.1 on the 73 H tiles of that field checked, median 12.5. Some
