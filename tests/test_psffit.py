@@ -263,6 +263,15 @@ class TestTileFit(unittest.TestCase):
         pull = (found["X_TILE"] - tile.x) / found["DX"]  # DX belongs to X
         self.assertAlmostEqual(1.4826 * np.median(np.abs(pull)), 1, delta=0.4)
         np.testing.assert_allclose(found["SNR"], found["FLUX"] / found["DFLUX"])
+        # a star has the size of its PSF
+        psf = window_psf(fit.blocks[0], self.window()[1])
+        own = np.asarray(psf(np.array([600.0]), np.array([600.0]), stampsz=19), float)
+        zero, all_ = np.zeros(1), np.ones_like(own, bool)
+        size = psffit.source_shapes(own, own, all_, zero, zero, fit.tile.fwhm)[0]
+        bright = found[found["SNR"] > 100]
+        np.testing.assert_allclose(bright["FWHM"], size[0], rtol=0.05)
+        self.assertAlmostEqual(np.median(bright["FWHM"]) / size[0], 1, delta=0.005)
+        self.assertLess(np.median(bright["ELLIPTICITY"]), 0.02)
         self.assertAlmostEqual(np.median(sky), SKY, delta=1)
         i, j = np.rint(tile.y).astype(int), np.rint(tile.x).astype(int)
         self.assertGreater(np.corrcoef(model[i, j], tile.flux)[0, 1], 0.95)
@@ -327,9 +336,10 @@ class TestTileFit(unittest.TestCase):
         self.assertFalse(model.any())
         self.assertTrue(np.isfinite(sky).all())
         full = psffit._fit_block(block, 1.0)[0]
-        self.assertEqual(cat.dtype, full.dtype)
-        # and without any noise there is no width
         with mock.patch.object(psffit, "read_window", return_value=win):
+            none = psffit._fit_block(block, 1.0)[0]
+            self.assertEqual((len(none), none.dtype), (0, full.dtype))
+            # and without any noise there is no width
             self.assertEqual(psffit.noise_width(block), (True, None))
 
     def test_window_at_the_limit_of_crowdsource(self):
@@ -415,6 +425,69 @@ class TestTileFit(unittest.TestCase):
                     PipelineValueError, "in only 1 of 4 blocks"
                 ):
                     fit.noise()
+
+
+class TestShapes(unittest.TestCase):
+    FWHM = 2.4  # px, of the tile
+
+    @staticmethod
+    def gauss(a, b, angle, dy=0.0, dx=0.0) -> np.ndarray:
+        """Stamp of 19 x 19 px, sigmas a and b, the major axis at an angle to x."""
+        y, x = np.mgrid[-9:10, -9:10] - np.array([dy, dx])[:, None, None]
+        c, s = np.cos(np.radians(angle)), np.sin(np.radians(angle))
+        return np.exp(-(((c * x + s * y) / a) ** 2 + ((c * y - s * x) / b) ** 2) / 2)
+
+    def shapes(self, stamps, own=None, good=None, dy=0.0, dx=0.0) -> tuple:
+        stamps = stamps.reshape(-1, 19, 19)
+        n = len(stamps)
+        own = np.zeros_like(stamps) if own is None else own
+        good = np.ones(stamps.shape, bool) if good is None else good
+        shift = np.full(n, dy), np.full(n, dx)
+        return psffit.source_shapes(stamps, own, good, *shift, self.FWHM)
+
+    def empty(self, *args, **kw) -> None:
+        self.assertEqual(
+            [np.isnan(v).tolist() for v in self.shapes(*args, **kw)], [[True]] * 2
+        )
+
+    def test_gaussians(self):
+        """Also turned and between pixels, up to twice as wide as the PSF."""
+        for a, b in ((1.0, 1.0), (1.6, 1.1), (2.2, 1.5)):
+            for angle in (0, 30, 90, 135):
+                for dy, dx in ((0, 0), (0.5, -0.5), (-0.3, 0.2)):
+                    stamp = 50 * self.gauss(a, b, angle, dy, dx)
+                    size, e = self.shapes(stamp, dy=dy, dx=dx)
+                    expected = 2.35482 * np.sqrt(a * b)
+                    self.assertAlmostEqual(size[0] / expected, 1, delta=0.002)
+                    self.assertAlmostEqual(e[0], 1 - b / a, delta=0.002)
+
+    def test_masked_pixels_are_filled(self):
+        """Whatever they contain, NaN too."""
+        stamp = self.gauss(1.4, 1.1, 20)
+        full = self.shapes(stamp)
+        for value in (np.nan, np.inf, -500.0, 3e4):
+            bad = stamp.copy()
+            bad[8:10, 10:12] = value
+            good = bad == stamp
+            np.testing.assert_allclose(
+                self.shapes(bad, stamp[None], good[None]), full, rtol=1e-12
+            )
+        self.empty(np.where(good, stamp, np.nan))  # not masked
+
+    def test_no_usable_moments(self):
+        stamp = self.gauss(1.2, 1.2, 0)
+        self.empty(-stamp)  # negative flux
+        self.empty(np.zeros((19, 19)))
+        self.empty(np.full((19, 19), np.nan), np.full((1, 19, 19), np.nan))
+        y, x = np.mgrid[-9:10, -9:10]
+        self.empty(1.0 + 0.1 * (x**2 + y**2))  # wider than any source
+        self.empty((np.hypot(x, y) == 0).astype(float))  # one pixel
+        noise = np.random.default_rng(1).normal(0, 1, (500, 19, 19))
+        size, e = self.shapes(noise)
+        np.testing.assert_array_equal(np.isnan(size), np.isnan(e))
+        self.assertGreater(np.isnan(size).sum(), 250)
+        q = np.isfinite(e)
+        self.assertTrue(((e[q] >= 0) & (e[q] < 1) & (size[q] > 0)).all())
 
 
 class TestHooks(unittest.TestCase):

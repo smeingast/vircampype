@@ -23,6 +23,7 @@ from vircampype.external.crowdsource import CSCOMMIT
 from vircampype.fits.tables.sextractor import _sample_statistics_grid
 from vircampype.pipeline.errors import PipelineValueError
 from vircampype.tools.miscellaneous import skycoord2visionsid
+from vircampype.tools.psffit import SHAPES
 from vircampype.tools.psfinputs import PsfInputs, named_errors, pixel_scale, replacing
 from vircampype.tools.psfrows import FLUX_SCALE, STATISTICS, _wcs, magnitude
 from vircampype.tools.tabletools import SOURCE_COLUMNS, write_source_list
@@ -137,6 +138,10 @@ PSF_COLUMNS = (
         "stat.error;src.morph.param",
         "Error of SPREAD_MODEL",
         "F8.5",
+    ),
+    _like_sx("FWHM", "Gaussian-equivalent FWHM of the component, neighbors subtracted"),
+    _like_sx(
+        "ELLIPTICITY", "1 - b/a of the component from moments, neighbors subtracted"
     ),
     _like_sx("MJD"),
     _like_sx("EXPTIME"),
@@ -467,6 +472,9 @@ def build_catalog(
     for c in STATISTICS:
         v = np.where(measured, np.asarray(rows[c], float), np.nan)
         out["SPREADERR" if c == "DSPREAD_MODEL" else c] = v.astype("f4")
+    for c, unit in zip(SHAPES, (pixel_scale(header), 1), strict=True):  # arcsec / px
+        v = np.where(valid, np.asarray(rows[c], float) * unit, np.nan)
+        out[c] = v.astype("f4")
     out["MJD"], exptime = _epochs(inputs, ra, dec)
     out["EXPTIME"] = exptime.astype("f4")
     out["SURVEY"] = np.full(len(out), survey, dtype="U10")

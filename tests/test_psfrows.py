@@ -317,7 +317,7 @@ class TestForcedRows(unittest.TestCase):
         pull = stars["SPREAD_MODEL"] / stars["DSPREAD_MODEL"]
         self.assertLess(abs(np.median(pull)), 0.4)
         self.assertAlmostEqual(1.4826 * np.median(np.abs(pull)), 1, delta=0.35)
-        for name in ("FLUX", "DFLUX", "SNR", *psfrows.STATISTICS):
+        for name in ("FLUX", "DFLUX", "SNR", *psfrows.STATISTICS, *psffit.SHAPES):
             self.assertTrue(np.isnan(no_data[name]))
         self.assertFalse(no_data["VALID"] or saturated["VALID"])
         self.assertLess(saturated["SUPPORT"], 0.8)
@@ -336,6 +336,36 @@ class TestForcedRows(unittest.TestCase):
         t = psfrows._forced_block(block, tile.x[k], tile.y[k], 1.0, images)
         np.testing.assert_allclose(t["FRACFLUX"], 1 / 3, rtol=1e-4)
 
+    def test_shapes_of_both_kinds_of_rows(self):
+        """The same source in the fit or not, with a neighbor that is subtracted or none."""
+        tile, images = self.tile, self.tile.path("shapes.images.fits")
+        fit = tile.fit()
+        psffit._load(fit.tile)
+        block = fit.blocks[0]
+        k = np.flatnonzero(block.in_core(tile.x, tile.y))[:40]
+        x, y, flux = tile.x[k], tile.y[k], tile.flux[k]
+        plain, crowded = psffit.read_window(block), psffit.read_window(block)
+        psf = psffit.window_psf(block, plain)
+        stars, neighbors = np.zeros((2, *tile.inputs.shape), "f4")
+        for image, shift, f in ((stars, 0, flux), (neighbors, 3, 2 * flux)):
+            i, j = (np.round(v).astype(int) for v in (y, x + shift))
+            for a, c, s in zip(i, j, psf(y, x + shift, stampsz=19) * f[:, None, None]):
+                image[a - 9 : a + 10, c - 9 : c + 10] += s
+        crowded.image = plain.image + neighbors
+        sky = np.full(tile.inputs.shape, 20.0, "f4")
+        forced = []
+        for win, model in ((plain, 0 * sky), (crowded, neighbors)):
+            hdus = [fits.PrimaryHDU(model), fits.ImageHDU(sky, name="SKY")]
+            fits.HDUList(hdus).writeto(images, overwrite=True)
+            with mock.patch.object(psfrows, "read_window", return_value=win):
+                forced.append(psfrows._forced_block(block, x, y, 1.0, images))
+        residual = crowded.image - sky - neighbors - stars
+        fitted = psffit._fitted_shapes(residual, crowded.good, x, y, flux, psf)
+        for c, v in zip(psffit.SHAPES, fitted):
+            self.assertTrue(np.isfinite(v).all())
+            np.testing.assert_allclose(forced[1][c], forced[0][c], atol=1e-3)
+            np.testing.assert_allclose(v, forced[0][c], atol=1e-3)
+
     def test_window_without_pixels(self):
         fit = self.tile.fit()
         psffit._load(fit.tile)
@@ -347,7 +377,7 @@ class TestForcedRows(unittest.TestCase):
             t = psfrows._forced_block(block, x, y, 1.0, "")
         np.testing.assert_array_equal(t["X_TILE"], x)
         self.assertFalse(t["VALID"].any() or t["SUPPORT"].any())
-        for name in ("FLUX", "DFLUX", "SNR", *psfrows.STATISTICS):
+        for name in ("FLUX", "DFLUX", "SNR", *psfrows.STATISTICS, *psffit.SHAPES):
             self.assertTrue(np.isnan(t[name]).all())
 
 

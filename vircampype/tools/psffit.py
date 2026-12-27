@@ -29,6 +29,7 @@ from typing import Any
 
 import numpy as np
 from astropy.io import fits
+from astropy.stats import gaussian_fwhm_to_sigma, gaussian_sigma_to_fwhm
 from astropy.table import Table, vstack
 from astropy.wcs import WCS, FITSFixedWarning
 from scipy import ndimage
@@ -51,6 +52,7 @@ from vircampype.tools.psfwing import RNORM, saturated_groups
 log = logging.getLogger(__name__)
 
 __all__ = [
+    "SHAPES",
     "SIZE",
     "SUPPORT_MIN",
     "Block",
@@ -58,6 +60,7 @@ __all__ = [
     "keep_output",
     "make_blocks",
     "read_window",
+    "source_shapes",
     "window_psf",
 ]
 
@@ -74,6 +77,9 @@ PEAK_BRIGHT = 100.0  # significance of the peak pixel above which a star is brig
 DEBLEND_RADIUS = 12.0  # px around saturated pixels where peaks are not split
 BLIST_RADIUS = 5.0  # px, the rule of crowdsource itself in get_sizes
 SUPPORT_MIN = 0.8  # share of the PSF on usable pixels of a VALID source
+SHAPES = ("FWHM", "ELLIPTICITY")  # px, 1 - b/a; see source_shapes
+SHAPE_WEIGHT = 1.5  # sigma of the weight of the moments / sigma of the tile PSF
+SHAPE_RANGE = 0.3, 30.0  # px, sigmas of a source that its stamp can measure
 SIGMA_BAD = 1e29  # noise of pixels without data is above this
 WEIGHT_OFF_MAX = 0.1  # share of pixels with stack and tile weight more than 1 % apart
 MATCH_RADIUS = 0.3  # arcsec; two rows closer than this are the same source
@@ -421,6 +427,84 @@ def _fit_errors(
     return dflux, support
 
 
+def source_shapes(
+    stamps: np.ndarray, own: np.ndarray, good: np.ndarray, dy, dx, fwhm: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Size and ellipticity of sources from second moments with a Gaussian weight.
+
+    The weight is a circular Gaussian at the position of the source, SHAPE_WEIGHT times as
+    wide as the PSF of the tile. Its effect is taken out again: C^-1 = M^-1 - W^-1, with
+    the moments M, the covariance W of the weight and C of the source; this is exact for a
+    Gaussian.
+
+    Parameters
+    ----------
+    stamps : ndarray
+        Image without sky and all other sources (n, size, size).
+    own : ndarray
+        Flux times PSF of the source, used where a pixel is not good.
+    good : ndarray
+        Usable pixels.
+    dy, dx : ndarray
+        Position minus central pixel (px).
+    fwhm : float
+        FWHM of the tile (px).
+
+    Returns
+    -------
+    tuple[ndarray, ndarray]
+        FWHM (px) of the Gaussian with the area of the source and 1 - b/a; both NaN where
+        the moments give no ellipse within SHAPE_RANGE.
+    """
+    grid = np.arange(stamps.shape[1]) - stamps.shape[1] // 2
+    y = grid[:, None] - np.asarray(dy)[:, None, None]
+    x = grid - np.asarray(dx)[:, None, None]
+    w = (SHAPE_WEIGHT * fwhm * gaussian_fwhm_to_sigma) ** 2
+    low, high = SHAPE_RANGE
+    with np.errstate(all="ignore"):
+        p = np.where(good, stamps, own) * np.exp(-0.5 * (y**2 + x**2) / w)
+        total = p.sum((1, 2))
+        my, mx, yy, xx, xy = (
+            (p * q).sum((1, 2)) / total for q in (y, x, y * y, x * x, x * y)
+        )
+        yy, xx, xy = yy - my**2, xx - mx**2, xy - mx * my
+        det = yy * xx - xy**2
+        # inverse of C, then the squared semi-axes
+        iyy, ixx, ixy = xx / det - 1 / w, yy / det - 1 / w, -xy / det
+        idet = iyy * ixx - ixy**2
+        mean = (iyy + ixx) / (2 * idet)
+        half = np.hypot((iyy - ixx) / 2, ixy) / idet
+        a2, b2 = mean + half, mean - half
+        ok = (total > 0) & (det > 0) & (idet > 0) & (iyy > 0)
+        ok &= (b2 > low**2) & (a2 < high**2)  # False for NaN
+        size = (a2 * b2) ** 0.25 * gaussian_sigma_to_fwhm
+        return np.where(ok, size, np.nan), np.where(ok, 1 - np.sqrt(b2 / a2), np.nan)
+
+
+def _fitted_shapes(
+    residual: np.ndarray, good: np.ndarray, x, y, flux, psf: StackPSF
+) -> tuple[np.ndarray, np.ndarray]:
+    """``source_shapes`` of fitted sources: the source is put back on the residual image
+    of the window."""
+    half = STAMP_FAINT // 2
+    residual, good = np.pad(residual, half), np.pad(good, half)
+    out = np.full((2, len(x)), np.nan)
+    for part in np.array_split(np.arange(len(x)), len(x) // 2000 + 1):
+        i, j = np.round(y[part]).astype(int), np.round(x[part]).astype(int)
+        own = np.asarray(psf(y[part], x[part], stampsz=STAMP_FAINT), dtype=float)
+        own *= flux[part, None, None]
+        r, g = (
+            np.array(
+                [q[a : a + STAMP_FAINT, c : c + STAMP_FAINT] for a, c in zip(i, j)]
+            ).reshape(own.shape)
+            for q in (residual, good)
+        )
+        dy, dx = y[part] - i, x[part] - j
+        out[:, part] = source_shapes(r + own, own, g, dy, dx, _TILE[0].fwhm)
+    return out[0], out[1]
+
+
 def _catalog(
     b: Block, win: Window, stars: np.ndarray, sizes: np.ndarray, w, psf: StackPSF
 ) -> Table:
@@ -522,8 +606,14 @@ def _fit_block(
 ) -> tuple[Table, np.ndarray, np.ndarray, dict[str, int]]:
     """The fit of a window, cut to the core of its block."""
     win = read_window(b)
-    cat, model, sky, numbers = fit_window(b, win, window_psf(b, win), k_sigma)
+    psf = window_psf(b, win)
+    cat, model, sky, numbers = fit_window(b, win, psf, k_sigma)
     cat = cat[b.in_core(cat["X_TILE"], cat["Y_TILE"])]
+    x, y, flux = (np.asarray(cat[c], float) for c in ("X_TILE", "Y_TILE", "FLUX"))
+    residual = win.image - sky - model
+    shapes = _fitted_shapes(residual, win.good, x - b.x0, y - b.y0, flux, psf)
+    for name, v in zip(SHAPES, shapes, strict=True):
+        cat[name] = v
     return cat, model[b.core].copy(), sky[b.core].copy(), numbers
 
 

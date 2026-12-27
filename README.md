@@ -371,6 +371,14 @@ subtracted. Every valid SX source therefore has one row.
 | `FRACFLUX` | share of the light under the PSF that belongs to the source; small in blends |
 | `RCHI2` | reduced chi2 weighted with the PSF. The noise includes the correlation of neighboring pixels, so faint stars have about 0.6, and bright stars well above 1 |
 | `SPREAD_MODEL`, `SPREADERR` | star/galaxy measure (0 for a star, above 0 for extended sources) and its error |
+| `FWHM`, `ELLIPTICITY` | size (arcsec) and 1 - b/a of the fitted component after all other sources are subtracted, see below; empty if the row is not `VALID` or the moments give no usable size |
+
+**Sizes.** `FWHM` and `ELLIPTICITY` come from second moments on 19 x 19 px with a circular Gaussian weight 1.5 times as
+wide as the PSF of the tile; the weight W is taken out of the moments M with C^-1 = M^-1 - W^-1, and `FWHM` is
+2.355 sqrt(a b), with the axes a and b of C. Because of the wings of the PSF, stars read about 13 % above the card
+`PSF_FWHM`. A galaxy that the fit has split into pieces reads near the width of the PSF; the size of the whole galaxy is
+in the SX list. Noise raises `ELLIPTICITY`: a star with a true 0.03 reads 0.13 at `SNR` 18 and 0.24 at `SNR` 9. No row is
+left out for low S/N; use `SNR` to cut.
 
 Rows that are not `VALID` are published too; do not use their magnitudes. `VALID` False, `EFLG` True and a finite `MAG`
 together point to a saturated star, but do not define one: on the H tile CoronaAustralis_wide_4_3_A 1288 of the 1346

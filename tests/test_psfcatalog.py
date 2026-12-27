@@ -128,6 +128,8 @@ class Files:
         t["SUPPORT"] = [1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0]
         for c in STATISTICS:
             t[c] = np.array([0.5, 0.25, 1, 1, 0, 1, 1], "f4")  # 0: not measured
+        t["FWHM"] = [2.4, np.nan, 3.0, 2.4, 2.4, 2.4, 2.4]  # px
+        t["ELLIPTICITY"] = [0.1, np.nan, 0.3, 0.1, 0.1, 0.1, 0.1]
         t["SX_ROW"] = [0, 1, -1, -1, -1, -1, -1]
         t["SX_MATCH"] = np.array([1, 2, 0, 0, 0, 0, 0], "i2")
         return t
@@ -138,6 +140,7 @@ class Files:
         t["VALID"], t["FLUX"], t["DFLUX"], t["SUPPORT"] = True, 1e3, 10.0, 0.9
         for c in STATISTICS:
             t[c] = np.arange(len(added)) + 2.0
+        t["FWHM"], t["ELLIPTICITY"] = 3.6, 0.2
         return t
 
     def build(self, rows: Table | None = None, floor: float = 0.01):
@@ -206,6 +209,11 @@ class TestCatalog(unittest.TestCase):
         for c in ("FRACFLUX", "RCHI2", "SPREAD_MODEL", "SPREADERR"):
             expected = [0.5, 0.25, 1, 1, np.nan, 1, 1, 2, 3]
             np.testing.assert_array_equal(np.asarray(t[c]), expected, c)
+        # sizes in arcsec, only of valid rows
+        size = [0.8, np.nan, 1, np.nan, np.nan, 0.8, 0.8, 1.2, 1.2]
+        np.testing.assert_allclose(np.asarray(t["FWHM"]), size, rtol=1e-6)
+        e = [0.1, np.nan, 0.3, np.nan, np.nan, 0.1, 0.1, 0.2, 0.2]
+        np.testing.assert_allclose(np.asarray(t["ELLIPTICITY"]), e, rtol=1e-6)
         # forced rows: everything of the position from SX
         np.testing.assert_allclose(t["RA_ICRS"][7:], self.files.sx["RA"][2:])
         for c in ("RAERR", "DECERR", "RADECCORR", "ERRMAJ", "ERRMIN", "ERRPA"):
@@ -411,7 +419,7 @@ class TestCatalog(unittest.TestCase):
         """Same name, same type and unit."""
         old = {c[0]: c for c in SOURCE_COLUMNS}
         shared = [c for c in PSF_COLUMNS if c[0] in old]
-        self.assertEqual(len(shared), 14)
+        self.assertEqual(len(shared), 16)
         for c in shared:
             self.assertEqual(c[:4], old[c[0]][:4])
         self.assertLessEqual(max(len(c[4]) for c in PSF_COLUMNS), 68)

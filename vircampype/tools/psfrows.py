@@ -26,12 +26,15 @@ from vircampype.external.crowdsource import crowdsource_base as cb
 from vircampype.pipeline.errors import PipelineError, PipelineValueError
 from vircampype.tools.photometry import get_zeropoint
 from vircampype.tools.psffit import (
+    _TILE,
+    SHAPES,
     SIZE,
     SUPPORT_MIN,
     Block,
     TileFit,
     keep_output,
     read_window,
+    source_shapes,
     window_psf,
 )
 from vircampype.tools.psfinputs import BANDS, named_errors, pixel_scale
@@ -390,7 +393,7 @@ def _forced_table(x: np.ndarray, y: np.ndarray, block: int, **values) -> Table:
     empty = np.full(n, np.nan)
     columns = {"VALID": np.zeros(n, bool), "FLUX": empty, "DFLUX": empty, "SNR": empty}
     columns |= {"SUPPORT": np.zeros(n), "PSF_FALLBACK": np.zeros(n)}
-    columns |= dict.fromkeys(STATISTICS, empty)
+    columns |= dict.fromkeys((*STATISTICS, *SHAPES), empty)
     t = Table({"X_TILE": x, "Y_TILE": y, "BLOCK": np.full(n, block, dtype="i4")})
     for name, v in (columns | values).items():
         t[name] = v
@@ -439,6 +442,7 @@ def _forced_block(
         c: np.where(bad, np.nan, np.asarray(stats[f"{c.lower()}_b0"], float))
         for c in STATISTICS
     }
+    shapes = source_shapes(r, star, v > 0, yw - i, xw - j, _TILE[0].fwhm)
     flux[bad] = dflux[bad] = np.nan
     support = total(p, v > 0) / p.sum(axis=(1, 2))
     return _forced_table(
@@ -452,6 +456,7 @@ def _forced_block(
         SUPPORT=support,
         PSF_FALLBACK=psf.fallback(yw, xw),
         **stats,
+        **dict(zip(SHAPES, shapes, strict=True)),
     )
 
 
@@ -475,9 +480,9 @@ def forced_rows(
     Returns
     -------
     Table
-        X_TILE, Y_TILE, BLOCK, VALID, FLUX, DFLUX, SNR, SUPPORT, PSF_FALLBACK and
-        STATISTICS, one row per position in the order given; fluxes and statistics are
-        NaN where no good pixel is under the PSF.
+        X_TILE, Y_TILE, BLOCK, VALID, FLUX, DFLUX, SNR, SUPPORT, PSF_FALLBACK,
+        STATISTICS and SHAPES, one row per position in the order given; fluxes and
+        statistics are NaN where no good pixel is under the PSF.
     """
     x, y = np.asarray(x, float), np.asarray(y, float)
     with named_errors(path_images), fits.open(path_images) as f:
