@@ -4,6 +4,7 @@ import logging
 import os
 import tempfile
 import unittest
+import unittest.mock
 
 import numpy as np
 from astropy.io import fits
@@ -37,7 +38,23 @@ class TestStatisticsTablesMef(unittest.TestCase):
         """Pawprints: the statistics images live in their own folder."""
         self._run(separate_folder=True)
 
-    def _run(self, separate_folder):
+    def test_origin_of_the_astrometric_floor(self):
+        """Measured against Gaia, too few stars, failed measurement."""
+
+        def calibrate(idx_hdu_position, **kwargs):
+            arrays = [kwargs[f"astrms_{k}"] for k in ("sources1", "sources2")]
+            arrays.append(kwargs["astrms_corr_sources"])
+            if idx_hdu_position == 2:
+                raise ValueError("no epoch")
+            return arrays if idx_hdu_position else [a + 0.5 for a in arrays]
+
+        name = "_self_calibrate_astrms"
+        with unittest.mock.patch.object(
+            PhotometricCalibratedSextractorCatalogs, name, side_effect=calibrate
+        ):
+            self._run(floors=(("GAIA", 10.5), ("SCAMP", 10.0), ("SCAMP", 10.0)))
+
+    def _run(self, separate_folder=False, floors=(("SCAMP", 10.0),) * 3):
         with tempfile.TemporaryDirectory() as tmp:
             setup = make_test_setup(tmp)
             path_ctab = os.path.join(tmp, "stack.full.fits.ctab")
@@ -85,6 +102,8 @@ class TestStatisticsTablesMef(unittest.TestCase):
                     self.assertTrue(
                         np.allclose(table["MJDEFF"], 59000.0 + k / 10, atol=1e-9)
                     )
+                    source = hdul[idx_hdu].header["HIERARCH PYPE ASTRMS SRC"]
+                    self.assertEqual((source, table["ASTRMS1"][0]), floors[k])
 
 
 if __name__ == "__main__":

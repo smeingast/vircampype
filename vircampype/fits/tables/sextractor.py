@@ -2322,7 +2322,9 @@ class PhotometricCalibratedSextractorCatalogs(AstrometricCalibratedSextractorCat
     def build_statistics_tables(self, astrms_fallback, statistics_bases=None):
         """
         Write ``<catalog>.stats``: per source MJDEFF, EXPTIME, NIMG and the
-        astrometric floor ASTRMS1/2/ASTRMS_CORR, one table per catalog table.
+        astrometric floor ASTRMS1/2/ASTRMS_CORR, one table per catalog table. The
+        card ``HIERARCH PYPE ASTRMS SRC`` says where the floor comes from: GAIA
+        (measured against Gaia) or SCAMP (its flat value, if that failed).
 
         The statistics images are ``<base>.mjd.eff.fits``, ``<base>.exptime.fits``
         and ``<base>.nimg.fits``; *statistics_bases* gives one base per catalog
@@ -2472,6 +2474,7 @@ class PhotometricCalibratedSextractorCatalogs(AstrometricCalibratedSextractorCat
                 # epoch-warped Gaia, overwriting the flat-SCAMP scalar. Any failure
                 # (sparse Gaia, missing epoch, legacy master, ...) is logged and
                 # keeps the flat-SCAMP floor -- it never aborts the tile.
+                flat = astrms_sources1
                 try:
                     (
                         astrms_sources1,
@@ -2533,6 +2536,11 @@ class PhotometricCalibratedSextractorCatalogs(AstrometricCalibratedSextractorCat
 
                 hdul_out[idx_hdu_self] = fits.BinTableHDU.from_columns(
                     new_cols, header=hdul_in[idx_hdu_self].header
+                )
+                # Not measured against Gaia: the arrays of the flat floor come back
+                hdul_out[idx_hdu_self].header["HIERARCH PYPE ASTRMS SRC"] = (
+                    "SCAMP" if astrms_sources1 is flat else "GAIA",
+                    "Origin of the astrometric floor",
                 )
 
             # Write to new output file
