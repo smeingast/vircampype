@@ -223,6 +223,10 @@ class TestMeasureWings(unittest.TestCase):
         np.testing.assert_allclose(t["MAG"][order], self.mag)
         self.assertEqual(t["npix"].sum(), self.satmap.sum())
 
+    def test_other_band(self):
+        with self.assertRaisesRegex(PipelineValueError, "band Y is not one of"):
+            measure_wings(replace(self.inputs, band="Y"), self.path_2mass)
+
     def test_profile_of_a_star(self):
         field = psfwing._read_field(self.inputs, self.path_2mass)
         tree = cKDTree(np.c_[field.x, field.y])

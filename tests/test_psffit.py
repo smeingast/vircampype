@@ -178,6 +178,22 @@ class TestDoubleRows(unittest.TestCase):
         self.assertEqual(np.flatnonzero(double).tolist(), [1, 2, 10, 12])
         self.assertEqual(len(psffit._double_rows(cat[:0], 0.9)), 0)
 
+    def test_two_sources_of_one_block_near_a_row_of_the_other(self):
+        """0.6 px from the row of the other block, 1.2 px from each other."""
+
+        def double(y, block, valid=True):
+            cat = Table({"X_TILE": np.where(np.array(block) == block[0], -0.1, 0.1)})
+            cat["Y_TILE"], cat["BLOCK"], cat["VALID"] = y, block, valid
+            return np.flatnonzero(psffit._double_rows(cat, 0.9)).tolist()
+
+        self.assertEqual(double([0.0, -0.6, 0.59], [1, 2, 2]), [2])  # the nearest
+        self.assertEqual(double([0.0, -0.6, 0.6], [1, 2, 2]), [1])
+        # the other numbers: the two rows have priority, the single one goes
+        self.assertEqual(double([0.0, -0.6, 0.6], [2, 1, 1]), [0])
+        self.assertEqual(double([0.0, -0.6, 0.6], [2, 1, 1], [True, False, False]), [1])
+        # two sources in both blocks: each has its partner
+        self.assertEqual(double([0.0, 0.8, 0.3, 0.9], [1, 1, 2, 2]), [2, 3])
+
 
 class TestTileFit(unittest.TestCase):
     @classmethod

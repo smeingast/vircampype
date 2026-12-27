@@ -354,9 +354,9 @@ up to 5 GB in globular clusters.
 With `build_stacks: true` the PSF is made anew from the stacks of the run, without it the `psfmix` file of an earlier
 run is used; it must belong to the tile. `archive` keeps both files uncompressed.
 
-**Rows.** `ORIGIN` 0: found by the fit. `ORIGIN` 1: a source of the SX list (`CFLG` False) that the fit did not find;
-its flux is the one of a PSF at the SX position, after sky and all fitted sources are subtracted. Every SX source with
-`CFLG` False therefore has one row.
+**Rows.** `ORIGIN` 0: found by the fit. `ORIGIN` 1: a valid source of the SX list (`CFLG` False and a finite `MAG`)
+that the fit did not find; its flux is the one of a PSF at the SX position, after sky and all fitted sources are
+subtracted. Every valid SX source therefore has one row.
 
 | Column | Meaning |
 |---|---|
@@ -372,17 +372,22 @@ its flux is the one of a PSF at the SX position, after sky and all fitted source
 | `RCHI2` | reduced chi2 weighted with the PSF. The noise includes the correlation of neighboring pixels, so faint stars have about 0.6, and bright stars well above 1 |
 | `SPREAD_MODEL`, `SPREADERR` | star/galaxy measure (0 for a star, above 0 for extended sources) and its error |
 
-Rows that are not `VALID` are published too; do not use their magnitudes. A saturated star is a row with `VALID`
-False, `EFLG` True and a magnitude.
+Rows that are not `VALID` are published too; do not use their magnitudes. `VALID` False, `EFLG` True and a finite `MAG`
+together point to a saturated star, but do not define one: on the H tile CoronaAustralis_wide_4_3_A 1288 of the 1346
+such rows lie within 1 arcsec of a star that SX flags as saturated. Of the 1332 stars flagged there, 44 have no row and
+one is `VALID`. The SX list (bit 4 of `CFLG_REASON`) says which stars are saturated.
 
 **Errors.** `MAGERR` is `sqrt((1.0857 / SNR)^2 + floor^2)` with `photometric_error_floor`; `--refresh-photometry` updates
-it together with `GOOD`. The position errors contain the astrometric floor of the tile. These are repeat errors: they
-describe the scatter between observations of the same field. Against artificial stars brighter than H = 16 they are too
-small by a factor of 1.2 to 1.45. All of this was measured in H and is used unchanged for J and Ks.
+it together with `GOOD`. It is a repeat error: it describes the scatter between observations of the same field. Against
+artificial stars brighter than H = 16 in clean sky, `MAGERR` is too small by a factor of 1.2 to 1.45. That
+factor is for `MAGERR` only. The position errors are repeat errors too and contain the astrometric floor of the tile.
+The scales of both errors were measured in H and are used unchanged for J and Ks.
 
-**Range.** In H, stars are measured up to where they saturate, 11.1 to 11.5 mag. The zero point uses stars fainter than
-the card `REFMAGLO` (about 12 mag); brighter magnitudes are extrapolated, their scatter was tested up to H = 11.5. J
-and Ks were not tested.
+**Range.** A star at the seeing of the tile saturates at the magnitude in the card `ABMAGSAT` (AB; minus 1.39 for H in
+Vega): H = 12.6 on CoronaAustralis_wide_4_3_A, 11.8 to 13.1 on the 73 H tiles of that field checked, median 12.5. Some
+brighter stars do not saturate and are `VALID`, the brightest at H = 11.1 to 11.5; they are few. The zero point uses
+stars fainter than the card `REFMAGLO` (about 12 mag); brighter magnitudes are extrapolated, their scatter was tested up
+to H = 11.5. J and Ks were not tested.
 
 ## Logging
 

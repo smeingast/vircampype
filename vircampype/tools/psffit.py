@@ -531,15 +531,23 @@ def _fit_block(
 
 
 def _double_rows(cat: Table, radius: float) -> np.ndarray:
-    """Rows of a source that two blocks fitted, on their common edge: closer than
-    ``radius`` (px) to a row of another block that is preferred. A VALID row is preferred
-    to one that is not, then the one of the block with the lower number."""
+    """Rows of a source that two blocks fitted, on their common edge. The rows of two
+    blocks are paired one to one, the closest first, up to ``radius`` (px): two rows of
+    one block are two sources. Of a pair the VALID row stays, then the one of the block
+    with the lower number."""
     xy = np.column_stack([cat["X_TILE"], cat["Y_TILE"]])
     if len(xy) == 0:
         return np.zeros(0, bool)
     valid, block = np.asarray(cat["VALID"], bool), np.asarray(cat["BLOCK"])
-    pairs = cKDTree(xy).query_pairs(radius, output_type="ndarray")
-    pairs = pairs[block[pairs[:, 0]] != block[pairs[:, 1]]]
+    near = cKDTree(xy).query_pairs(radius, output_type="ndarray")
+    near = near[block[near[:, 0]] != block[near[:, 1]]]
+    distance = np.hypot(*(xy[near[:, 0]] - xy[near[:, 1]]).T)
+    taken, pairs = set(), []  # row and the block it has a partner in
+    for a, b in near[np.lexsort((near[:, 1], near[:, 0], distance))]:
+        if taken.isdisjoint(ends := {(a, block[b]), (b, block[a])}):
+            taken |= ends
+            pairs.append((a, b))
+    pairs = np.array(pairs, dtype=int).reshape(-1, 2)
     double = np.zeros(len(xy), bool)
     # best rows first, so that a row that goes does not take others with it
     rank = np.empty(len(xy), int)

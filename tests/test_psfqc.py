@@ -104,6 +104,11 @@ class TestPlots(unittest.TestCase):
         with self.assertRaisesRegex(PipelineValueError, "T.sources.fits: without"):
             self.compare()
 
+    def test_empty_source_list(self):
+        self.sources = self.sources[:0]
+        with self.assertRaisesRegex(PipelineValueError, "T.sources.fits: no sources"):
+            self.compare()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -42,8 +42,15 @@ from scipy import ndimage
 from scipy.interpolate import PchipInterpolator
 from scipy.spatial import cKDTree
 
+from vircampype.fits.tables.sources import MasterPhotometry2Mass
 from vircampype.pipeline.errors import PipelineValueError
-from vircampype.tools.psfinputs import PsfInputs, StackHdu, named_errors, read_pixels
+from vircampype.tools.psfinputs import (
+    BANDS,
+    PsfInputs,
+    StackHdu,
+    named_errors,
+    read_pixels,
+)
 
 log = logging.getLogger(__name__)
 
@@ -74,7 +81,6 @@ N_UNSAT = 600  # unsaturated stars used at most
 R_TOTAL = 30.0  # px; the laws of the stacks agree there
 R_LIGHT = (6.4, 11.9)  # median radii of the rings used for single detectors (px)
 MIN_STARS = 15  # per detector, else dev = 0
-COLUMN_2MASS = {"J": "Jmag", "H": "Hmag", "Ks": "Kmag"}  # by band of the tile
 R_2MASS = 9.0  # 2MASS star of a group of saturated pixels (px)
 
 
@@ -159,6 +165,11 @@ def saturated_stars(
 
 
 def _read_field(inputs: PsfInputs, path_2mass: str) -> _Field:
+    if inputs.band not in BANDS:
+        raise PipelineValueError(
+            f"{inputs.path_tile}: band {inputs.band} is not one of {BANDS}"
+        )
+    column = MasterPhotometry2Mass.translate_passband(inputs.band)
     satmap = read_pixels(inputs.path_satmap)
     with named_errors(inputs.path_catalog), fits.open(inputs.path_catalog) as f:
         cat = f[2].data
@@ -178,7 +189,7 @@ def _read_field(inputs: PsfInputs, path_2mass: str) -> _Field:
         flux_max=flux_max,
         flags=flags,
         ellipticity=ellipticity,
-        sat=saturated_stars(satmap, header, path_2mass, COLUMN_2MASS[inputs.band]),
+        sat=saturated_stars(satmap, header, path_2mass, column),
     )
 
 
@@ -447,8 +458,8 @@ def measure_wings(inputs: PsfInputs, path_2mass: str) -> list[fits.BinTableHDU]:
     inputs : PsfInputs
         Tile and stacks, with saturation maps.
     path_2mass : str
-        2MASS master of the tile (columns RAJ2000, DEJ2000 and the band of the tile,
-        COLUMN_2MASS, in extension 1).
+        2MASS master of the tile (columns RAJ2000, DEJ2000 and the magnitude in the
+        band of the tile, in extension 1).
 
     Returns
     -------

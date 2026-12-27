@@ -148,6 +148,8 @@ def plot_compare(
         ids = np.char.strip(np.asarray(d["ID"], "U20"))
         mag, cls = np.asarray(d["MAG"], float), np.asarray(d["CLS"], float)
         star = ~np.asarray(d["CFLG"], bool) & (cls > CLS_STAR)
+    if len(ids) == 0:
+        raise PipelineValueError(f"{path_sources}: no sources")
     use = np.asarray(catalog["VALID"]) & (np.asarray(catalog["SX_MATCH"]) == 1)
     order = np.argsort(ids)
     row = order[np.searchsorted(ids, catalog["SX_ID"][use], sorter=order) % len(ids)]
