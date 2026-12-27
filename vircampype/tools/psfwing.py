@@ -6,8 +6,10 @@ r <= 6 px, measured from the azimuthal medians (neighbors masked) around
 
 - unsaturated stars (peak 0.2-0.75 SATURATE), whose flux inside 6 px is measured: they
   fix the absolute scale;
-- isolated saturated stars, 2MASS H < 11.5;
-- the same with H < 7.5 out to 415 px, which reach the outer halo.
+- isolated saturated stars, brighter than 11.5 mag in 2MASS;
+- the same brighter than 7.5 mag out to 415 px, which reach the outer halo.
+
+The 2MASS magnitudes are those of the band of the tile.
 
 Every star has a flux F and a constant sky c, fitted to the current law; the law is the
 median of (profile - c) / F over the stars that are bright enough in a ring; repeated
@@ -72,6 +74,7 @@ N_UNSAT = 600  # unsaturated stars used at most
 R_TOTAL = 30.0  # px; the laws of the stacks agree there
 R_LIGHT = (6.4, 11.9)  # median radii of the rings used for single detectors (px)
 MIN_STARS = 15  # per detector, else dev = 0
+COLUMN_2MASS = {"J": "Jmag", "H": "Hmag", "Ks": "Kmag"}  # by band of the tile
 R_2MASS = 9.0  # 2MASS star of a group of saturated pixels (px)
 
 
@@ -137,22 +140,22 @@ def saturated_groups(
 
 
 def saturated_stars(
-    satmap: np.ndarray, header: fits.Header, path_2mass: str, column: str = "Hmag"
+    satmap: np.ndarray, header: fits.Header, path_2mass: str, column: str
 ) -> Table:
-    """The groups of saturated pixels (x, y, npix), and H_2MASS, the magnitude ``column``
-    of the brightest star of the 2MASS master within 9 px (NaN if none)."""
+    """The groups of saturated pixels (x, y, npix), and MAG, the magnitude ``column`` of
+    the brightest star of the 2MASS master within 9 px (NaN if none)."""
     x, y, npix = saturated_groups(satmap)
     with named_errors(path_2mass):
         ref = fits.getdata(path_2mass, 1)
-        ra, dec, hmag = (ref[c] for c in ("RAJ2000", "DEJ2000", column))
+        ra, dec, mag = (ref[c] for c in ("RAJ2000", "DEJ2000", column))
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", FITSFixedWarning)
         rx, ry = WCS(header).all_world2pix(ra, dec, 0)
     ok = np.isfinite(rx) & np.isfinite(ry)
     hits = cKDTree(np.c_[rx, ry][ok]).query_ball_point(np.c_[x, y], R_2MASS)
-    hmag = np.asarray(hmag, dtype=float)[ok]
-    h = [np.nanmin(hmag[i]) if len(i) else np.nan for i in hits]
-    return Table({"x": x, "y": y, "npix": npix, "H_2MASS": h})
+    mag = np.asarray(mag, dtype=float)[ok]
+    m = [np.nanmin(mag[i]) if len(i) else np.nan for i in hits]
+    return Table({"x": x, "y": y, "npix": npix, "MAG": m})
 
 
 def _read_field(inputs: PsfInputs, path_2mass: str) -> _Field:
@@ -175,7 +178,7 @@ def _read_field(inputs: PsfInputs, path_2mass: str) -> _Field:
         flux_max=flux_max,
         flags=flags,
         ellipticity=ellipticity,
-        sat=saturated_stars(satmap, header, path_2mass),
+        sat=saturated_stars(satmap, header, path_2mass, COLUMN_2MASS[inputs.band]),
     )
 
 
@@ -232,16 +235,16 @@ def _profile(
 
 
 def _measure_profiles(t: _Field) -> dict[str, np.ndarray]:
-    """Stars of the three samples (0 = unsaturated, 1 = H < 11.5, 2 = H < 7.5, far) with
-    their profiles, as arrays over the stars."""
-    sx, sy, h = (np.asarray(t.sat[k], dtype=float) for k in ("x", "y", "H_2MASS"))
+    """Stars of the three samples (0 = unsaturated, 1 = brighter than 11.5 mag, 2 = brighter
+    than 7.5 mag, far) with their profiles, as arrays over the stars."""
+    sx, sy, mag = (np.asarray(t.sat[k], dtype=float) for k in ("x", "y", "MAG"))
     fmax = np.asarray(t.flux_max, dtype=float)
     tree = cKDTree(np.c_[t.x, t.y])
     rows: list[tuple] = []
 
-    def isolated(xx: float, yy: float, h_max: float, radius: float, own: float) -> bool:
+    def isolated(xx: float, yy: float, faint: float, radius: float, own: float) -> bool:
         d = np.hypot(sx - xx, sy - yy)
-        return not ((d < radius) & (d > own) & (h < h_max)).any()
+        return not ((d < radius) & (d > own) & (mag < faint)).any()
 
     good = np.isin(t.flags, [0, 2]) & (fmax > 0.2 * t.saturate)
     good &= (fmax < 0.75 * t.saturate) & (t.ellipticity < 0.15)
@@ -262,21 +265,21 @@ def _measure_profiles(t: _Field) -> dict[str, np.ndarray]:
             n += 1
         if n == N_UNSAT:
             break
-    for xx, yy, hh, npix in zip(sx, sy, h, np.asarray(t.sat["npix"], dtype=float)):
-        if not hh < 11.5:
+    for xx, yy, m, npix in zip(sx, sy, mag, np.asarray(t.sat["npix"], dtype=float)):
+        if not m < 11.5:
             continue
         own = 14 + np.sqrt(npix)
-        if isolated(xx, yy, hh + 2, 260, 5):
+        if isolated(xx, yy, m + 2, 260, 5):
             p = _profile(t, tree, xx, yy, HALF_NEAR, own, 0.02)
             if p is not None:
-                rows.append((1, xx, yy, hh, npix, *p))
-        if hh < 7.5 and isolated(xx, yy, hh + 1.5, 420, 5):
+                rows.append((1, xx, yy, m, npix, *p))
+        if m < 7.5 and isolated(xx, yy, m + 1.5, 420, 5):
             p = _profile(t, tree, xx, yy, HALF_FAR, own, 0.3)
             if p is not None:
-                rows.append((2, xx, yy, hh, npix, *p))
+                rows.append((2, xx, yy, m, npix, *p))
     if not {0, 1} <= {r[0] for r in rows}:
         raise PipelineValueError("wing law: no unsaturated or no saturated star usable")
-    keys = ("sample", "x", "y", "H", "npix", "profile", "f6", "n6")
+    keys = ("sample", "x", "y", "mag", "npix", "profile", "f6", "n6")
     return {k: np.array([r[i] for r in rows]) for i, k in enumerate(keys)}
 
 
@@ -303,7 +306,7 @@ def _fit_stars(
         if ring.sum() < 8:
             continue
         # errors: 5 % of the star's own profile and 0.3 adu of sky structure
-        f = 10 ** (-0.4 * (d["H"][i] - 25))
+        f = 10 ** (-0.4 * (d["mag"][i] - 25))
         for _ in range(5):
             w = 1 / np.hypot(0.05 * f * s[ring], 0.3)
             a = np.c_[s[ring] * w, w]
@@ -323,18 +326,18 @@ def _stack_law(d: dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray, np.nda
 def _iterate_law(
     d: dict[str, np.ndarray],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    prof, sample, h = d["profile"], d["sample"], d["H"]
+    prof, sample, mag = d["profile"], d["sample"], d["mag"]
     # rings that a saturated star can be used in: outside its masked core
     usable = np.where(
         sample[:, None] > 0, RADII[None, :] > 5 + np.sqrt(d["npix"])[:, None], True
     )
     # start: the brightest stars scaled by their 2MASS magnitude
     far = sample == 2
-    f0 = 10 ** (-0.4 * (h[far] - 25.0))[:, None]
+    f0 = 10 ** (-0.4 * (mag[far] - 25.0))[:, None]
     p0 = prof[far] - np.nanmedian(prof[far][:, RADII > 330], axis=1)[:, None]
     s = np.nanmedian(np.where(usable[far], p0 / f0, np.nan), axis=0)
     near = sample == 1
-    f0 = 10 ** (-0.4 * (h[near] - 25.0))[:, None]
+    f0 = 10 ** (-0.4 * (mag[near] - 25.0))[:, None]
     ring = (RADII > 110) & (RADII < 150)
     p0 = prof[near] - np.nanmedian(prof[near][:, ring], axis=1)[:, None]
     inner = np.nanmedian(p0 / f0, axis=0)
@@ -444,7 +447,8 @@ def measure_wings(inputs: PsfInputs, path_2mass: str) -> list[fits.BinTableHDU]:
     inputs : PsfInputs
         Tile and stacks, with saturation maps.
     path_2mass : str
-        2MASS master of the tile (columns RAJ2000, DEJ2000, Hmag in extension 1).
+        2MASS master of the tile (columns RAJ2000, DEJ2000 and the band of the tile,
+        COLUMN_2MASS, in extension 1).
 
     Returns
     -------
@@ -500,6 +504,11 @@ def measure_wings(inputs: PsfInputs, path_2mass: str) -> list[fits.BinTableHDU]:
             f"Wing law of stack {offset}: {n_unsat} unsaturated stars, {dropped} dropped, "
             f"flux in 6-30 px {w_stack:.4f} (tile {w_tile:.4f})"
         )
+    few = sum(r[4] < MIN_STARS for r in rows)
+    log.info(
+        f"{few} of {len(rows)} detectors have fewer than {MIN_STARS} unsaturated stars "
+        f"and get the flux scale of their stack"
+    )
     names = ("OFFSET", "DETECTOR", "G", "W_STACK", "NSTARS", "DEV", "DEV_ERR")
     scales = fits.BinTableHDU(Table(rows=rows, names=names), name="SCALE")
     scales.header["W_TILE"], scales.header["R_TOTAL"] = w_tile, R_TOTAL

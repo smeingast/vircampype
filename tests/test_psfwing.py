@@ -136,7 +136,7 @@ class TestStackLaw(unittest.TestCase):
         profile[sample < 2] = np.where(RADII < 155, profile[sample < 2], np.nan)
         n6 = np.full(sample.size, 113)
         d = dict(sample=sample, npix=np.where(sample > 0, 100, 0), profile=profile)
-        d |= dict(H=25 - 2.5 * np.log10(flux), f6=flux + n6 * sky, n6=n6)
+        d |= dict(mag=25 - 2.5 * np.log10(flux), f6=flux + n6 * sky, n6=n6)
         s, found, c = psfwing._stack_law(d)
         r = (RADII > 3.5) & (RADII < 90)
         np.testing.assert_allclose(s[r], law(RADII[r]), rtol=0.01)
@@ -214,13 +214,13 @@ class TestMeasureWings(unittest.TestCase):
 
     def test_saturated_stars(self):
         header = fits.getheader(self.path_tile)
-        t = saturated_stars(self.satmap, header, self.path_2mass)
+        t = saturated_stars(self.satmap, header, self.path_2mass, "Hmag")
         self.assertEqual(len(t), 10)
         order = np.lexsort((t["x"], np.rint(t["y"] / 400)))
         np.testing.assert_allclose(t["x"][order], self.x[-10:], atol=0.5)
         np.testing.assert_allclose(t["y"][order], self.y[-10:], atol=0.5)
         # one of them has two 2MASS stars: the brighter one
-        np.testing.assert_allclose(t["H_2MASS"][order], self.mag)
+        np.testing.assert_allclose(t["MAG"][order], self.mag)
         self.assertEqual(t["npix"].sum(), self.satmap.sum())
 
     def test_profile_of_a_star(self):
@@ -293,6 +293,28 @@ class TestMeasureWings(unittest.TestCase):
         ):
             measure_wings(replace(self.inputs, stacks=stacks), self.path_2mass)
 
+    def test_magnitudes_of_the_band_of_the_tile(self):
+        """In Ks the stars are chosen by Kmag; their H is no use then."""
+
+        def red(hdul):
+            table = Table(hdul[1].data)
+            table["Kmag"] = table["Hmag"]
+            table["Hmag"] = 13.0
+            hdul[1] = fits.BinTableHDU(table)
+
+        path = self.changed_file(self.path_2mass, red)
+        with self.assertLogs("vircampype.tools.psfwing", "INFO") as logs:
+            old = measure_wings(self.inputs, self.path_2mass)
+        n = old[0].data["NSTARS"]
+        expected = f"{(n < 15).sum()} of 2 detectors have fewer than 15 unsaturated"
+        self.assertIn(expected, "".join(logs.output))
+        new = measure_wings(replace(self.inputs, band="Ks"), path)
+        for a, b in zip(new, old):
+            for c in a.data.names:
+                np.testing.assert_array_equal(a.data[c], b.data[c])
+        with self.assertRaisesRegex(PipelineValueError, "no saturated star usable"):
+            measure_wings(self.inputs, path)
+
     def test_law_not_measured_far_enough(self):
         # without the stars of H < 7.5 there is no halo to measure: extrapolated
         def faint(hdul):
@@ -332,7 +354,8 @@ class TestMeasureWings(unittest.TestCase):
                 measure_wings(replace(self.inputs, **changes), self.path_2mass)
         header = fits.getheader(self.path_tile)
         with self.assertRaisesRegex(PipelineFileNotFoundError, "none.fits"):
-            saturated_stars(self.satmap, header, os.path.join(self.folder, "none.fits"))
+            path = os.path.join(self.folder, "none.fits")
+            saturated_stars(self.satmap, header, path, "Hmag")
         with self.assertRaisesRegex(PipelineValueError, "T_2mass.fits: .*Jmag"):
             saturated_stars(self.satmap, header, self.path_2mass, column="Jmag")
 
