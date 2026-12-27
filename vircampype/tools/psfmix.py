@@ -31,7 +31,7 @@ from astropy.io import fits
 from scipy.ndimage import distance_transform_edt, spline_filter, spline_filter1d
 
 from vircampype.pipeline.errors import PipelineFileNotFoundError, PipelineValueError
-from vircampype.tools.psfinputs import PsfInputs, StackHdu, read_band
+from vircampype.tools.psfinputs import PsfInputs, StackHdu, named_errors, read_band
 from vircampype.tools.psfmodel import psf_model_at
 from vircampype.tools.psfwing import RNORM, Wing, load_wings
 from vircampype.tools.wcstools import integer_wcs_offset
@@ -73,12 +73,19 @@ def _tile_name(path_tile: str) -> str:
 
 
 def _pixel_hash(path: str) -> str:
-    """SHA-256 of the pixels of the first image of a file, whatever its header says."""
+    """SHA-256 of shape, type and pixels of the first image of a file, whatever its
+    header says."""
     digest = hashlib.sha256()
-    with fits.open(path, memmap=True) as hdul:
-        data = next(h.data for h in hdul if h.header.get("NAXIS", 0) == 2)
+    image = (fits.PrimaryHDU, fits.ImageHDU, fits.CompImageHDU)
+    with named_errors(path), fits.open(path, memmap=True) as hdul:
+        images = [h for h in hdul if isinstance(h, image) and h.header["NAXIS"] == 2]
+        if not images:
+            raise PipelineValueError("no image")
+        data = images[0].data
+        dtype = data.dtype.newbyteorder("<")
+        digest.update(f"{data.shape} {dtype.str}".encode())
         for k in range(0, len(data), 1000):
-            digest.update(data[k : k + 1000].astype("<f4").tobytes())
+            digest.update(data[k : k + 1000].astype(dtype).tobytes())
     return digest.hexdigest()
 
 
@@ -102,11 +109,14 @@ def _pack_weight(weight: np.ndarray, where: str) -> fits.CompImageHDU:
 
 
 def _read_model(hdu: fits.BinTableHDU, where: str) -> tuple[fits.Header, np.ndarray]:
-    if hdu.header["PSF_SAMP"] != SAMPLING:
-        raise PipelineValueError(f"{where}: PSF_SAMP is not {SAMPLING}")
-    planes = np.array(hdu.data["PSF_MASK"][0], dtype=float)
-    if planes.shape[1:] != (2 * CORE + 1,) * 2:
-        raise PipelineValueError(f"{where}: planes of shape {planes.shape}")
+    with named_errors(where):
+        if hdu.header["PSF_SAMP"] != SAMPLING:
+            raise PipelineValueError(f"PSF_SAMP is not {SAMPLING}")
+        planes = np.array(hdu.data["PSF_MASK"][0], dtype=float)
+        if planes.shape[1:] != (2 * CORE + 1,) * 2:
+            raise PipelineValueError(f"planes of shape {planes.shape}")
+        if not np.isfinite(planes).all():
+            raise PipelineValueError("PSF model not finite")
     return hdu.header.copy(), planes
 
 
@@ -145,9 +155,10 @@ def write_mix(
         models[-1].name = f"PSF_{key}"
         with fits.open(s.path_weight) as f:
             hdu = _pack_weight(f[s.hdu].data, f"{s.path_weight}[{s.hdu}]")
-        header = fits.getheader(s.path, s.hdu)
-        for card in (*WCS_CARDS, "SATURATE", "GAIN"):
-            hdu.header[card] = header[card]
+        with named_errors(f"{s.path}[{s.hdu}]"):
+            header = fits.getheader(s.path, s.hdu)
+            for card in (*WCS_CARDS, "SATURATE", "GAIN"):
+                hdu.header[card] = header[card]
         hdu.header["OFFSET_I"], hdu.header["DETECTOR"] = s.offset, s.detector
         hdu.name = f"WEIGHT_{key}"
         weights.append(hdu)
@@ -162,6 +173,7 @@ def write_mix(
     try:
         hdul.writeto(tmp, overwrite=True, checksum=True)
         _verify(tmp, h["TILE"])
+        read_mix(tmp, inputs.path_tile)  # everything there and usable
         os.replace(tmp, path)
     finally:
         if os.path.exists(tmp):
@@ -220,25 +232,23 @@ def mix_id(path: str) -> str:
 
 
 def read_mix(path: str, path_tile: str) -> PsfMix:
-    """Stack detectors, PSF models and wing laws for the grid of a tile."""
+    """Stack detectors, PSF models and wing laws for the grid of a tile. The pixels of
+    the file and of the tile are not tested here: ``check_mix`` must have run before
+    (once per step, it reads everything)."""
     tile, header = _tile_name(path_tile), fits.getheader(path_tile, 0)
     stacks, models = [], []
-    with fits.open(path) as f:
+    with named_errors(path), fits.open(path) as f:
         card, wanted = f[0].header, (tile, read_band(header, tile))
         if (card["TILE"], card["BAND"]) != wanted:
-            raise PipelineValueError(
-                f"{path}: of {card['TILE']} {card['BAND']}, not {wanted}"
-            )
+            raise PipelineValueError(f"of {card['TILE']} {card['BAND']}, not {wanted}")
+    with fits.open(path) as f:
         for k, hdu in enumerate(f):
             if not hdu.name.startswith("WEIGHT_"):
                 continue
             h = hdu.header
-            try:
+            with named_errors(f"{path}[{hdu.name}]"):
                 x0, y0 = integer_wcs_offset(header, h)
-            except PipelineValueError as e:
-                raise PipelineValueError(f"{path}[{hdu.name}]: {e}") from None
-            stacks.append(
-                StackHdu(
+                stack = StackHdu(
                     path=path,
                     hdu=k,
                     path_weight=path,
@@ -251,13 +261,14 @@ def read_mix(path: str, path_tile: str) -> PsfMix:
                     saturate=h["SATURATE"],
                     gain=h["GAIN"],
                 )
-            )
-            name = hdu.name.replace("WEIGHT_", "PSF_")
-            models.append(_read_model(f[name], f"{path}[{name}]"))
-        wings, scale = load_wings(f)
-    if not stacks:
-        raise PipelineValueError(f"{path}: no stack weights")
-    if set(scale) != {(s.offset, s.detector) for s in stacks}:
+                model = f[hdu.name.replace("WEIGHT_", "PSF_")]
+            stacks.append(stack)
+            models.append(_read_model(model, f"{path}[{model.name}]"))
+        wings, scale = load_wings(f, path)
+    keys = [(s.offset, s.detector) for s in stacks]
+    if not keys or len(set(keys)) != len(keys):
+        raise PipelineValueError(f"{path}: needs one weight per stack detector")
+    if set(scale) != set(keys):
         raise PipelineValueError(f"{path}: flux scales of other detectors")
     return PsfMix(tuple(stacks), tuple(models), wings, scale)
 
@@ -298,6 +309,17 @@ def _read_weight(s: StackHdu, x0: int, y0: int, size: int) -> np.ndarray | None:
 
 # --------------------------------------------------------------------- the PSF
 # Convention of crowdsource: x is the first axis of image and stamps, y the second
+
+
+def _arguments(x, y, stampsz: int | None) -> tuple[np.ndarray, np.ndarray, int]:
+    """Positions of one shape and the stamp size, checked."""
+    size = STAMP_DEFAULT if stampsz is None else int(stampsz)
+    if size % 2 == 0 or not 1 <= size <= STAMP_MAX:
+        raise PipelineValueError(f"PSF stamp size {size} (odd, <= {STAMP_MAX})")
+    x, y = np.broadcast_arrays(np.asarray(x, dtype=float), np.asarray(y, dtype=float))
+    if not (np.isfinite(x).all() and np.isfinite(y).all()):
+        raise PipelineValueError("PSF: source position not finite")
+    return x, y, size
 
 
 def _b3(t: np.ndarray) -> np.ndarray:
@@ -341,16 +363,9 @@ class GridPSF:
         return self(0, 0, stampsz=STAMP_DEFAULT)
 
     def __call__(self, x, y, stampsz: int | None = None, deriv: bool = False):
-        size = STAMP_DEFAULT if stampsz is None else int(stampsz)
-        if size % 2 == 0 or not 1 <= size <= STAMP_MAX:
-            raise PipelineValueError(f"PSF stamp size {size} (odd, <= {STAMP_MAX})")
-        x, y = np.broadcast_arrays(
-            np.asarray(x, dtype=float), np.asarray(y, dtype=float)
-        )
+        x, y, size = _arguments(x, y, stampsz)
         shape = x.shape
         sx, sy = (np.atleast_1d(q - np.round(q)) for q in (x, y))
-        if not (np.isfinite(sx).all() and np.isfinite(sy).all()):
-            raise PipelineValueError("PSF: source position not finite")
         n = len(sx)
         # grid index of stamp pixel i for a shift s: center + 2 i - 2 s
         tx, ty = (-2 * s[:, None] - TAPS for s in (sx, sy))
@@ -519,8 +534,7 @@ class StackPSF:
         return core, share
 
     def __call__(self, x, y, stampsz: int | None = None, deriv: bool = False):
-        x, y = np.broadcast_arrays(np.asarray(x, float), np.asarray(y, float))
-        size = STAMP_DEFAULT if stampsz is None else int(stampsz)
+        x, y, size = _arguments(x, y, stampsz)
         a, b = x.ravel(), y.ravel()
         out = [np.zeros((len(a), size, size), "f4") for _ in range(3 if deriv else 1)]
         n = min(size, STAMP_CORE)

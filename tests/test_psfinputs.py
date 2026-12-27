@@ -49,7 +49,7 @@ class TestPsfInputs(unittest.TestCase):
 
     def _catalog(self, names):
         cols = [fits.Column(name=n, format="E", array=np.arange(3.0)) for n in names]
-        path = self.tile.replace(".fits", ".full.fits.ctab")
+        path = self.tile.replace(".fits", ".full.fits.tab")
         fits.HDUList(
             [fits.PrimaryHDU(), fits.BinTableHDU(), fits.BinTableHDU.from_columns(cols)]
         ).writeto(path, overwrite=True)

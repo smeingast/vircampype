@@ -41,7 +41,7 @@ from scipy.interpolate import PchipInterpolator
 from scipy.spatial import cKDTree
 
 from vircampype.pipeline.errors import PipelineValueError
-from vircampype.tools.psfinputs import PsfInputs, StackHdu
+from vircampype.tools.psfinputs import PsfInputs, StackHdu, named_errors
 
 log = logging.getLogger(__name__)
 
@@ -63,6 +63,7 @@ R_FAR = 290.0  # outer end of the tile table; power law beyond (S there is 1e-8)
 MIN_SIGNAL = 2.0  # a star counts in a ring above this expected surface brightness (adu)
 N_UNSAT = 600  # unsaturated stars used at most
 R_TOTAL = 30.0  # px; the laws of the stacks agree there
+R_LAW = 150.0  # px; half the largest stamp, the law of a tile must be measured to here
 R_LIGHT = (6.4, 11.9)  # median radii of the rings used for single detectors (px)
 MIN_STARS = 15  # per detector, else dev = 0
 R_2MASS = 9.0  # 2MASS star of a group of saturated pixels (px)
@@ -89,9 +90,14 @@ class Wing:
     table, power law beyond its ends."""
 
     def __init__(self, r: np.ndarray, s: np.ndarray):
-        if not (len(r) >= 5 and np.isfinite(s).all() and (s > 0).all()):
-            raise PipelineValueError("wing law: needs 5 or more finite positive values")
         self.r, self.s = np.asarray(r, dtype=float), np.asarray(s, dtype=float)
+        if not (self.r.ndim == 1 and self.r.shape == self.s.shape and len(self.r) >= 5):
+            raise PipelineValueError("wing law: needs 5 or more pairs of values")
+        for v in (self.r, self.s):
+            if not (np.isfinite(v).all() and (v > 0).all()):
+                raise PipelineValueError("wing law: needs finite positive values")
+        if not (np.diff(self.r) > 0).all():
+            raise PipelineValueError("wing law: radii do not increase")
         self._f = PchipInterpolator(np.log(self.r), np.log(self.s))
         lr, ls = np.log(self.r), np.log(self.s)
         self._low = (ls[1] - ls[0]) / (lr[1] - lr[0])
@@ -122,13 +128,15 @@ def saturated_stars(
     npix = np.bincount(ids, minlength=n + 1)[1:]
     x = np.bincount(ids, xs, minlength=n + 1)[1:] / npix
     y = np.bincount(ids, ys, minlength=n + 1)[1:] / npix
-    ref = fits.getdata(path_2mass, 1)
+    with named_errors(path_2mass):
+        ref = fits.getdata(path_2mass, 1)
+        ra, dec, hmag = (ref[c] for c in ("RAJ2000", "DEJ2000", column))
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", FITSFixedWarning)
-        rx, ry = WCS(header).all_world2pix(ref["RAJ2000"], ref["DEJ2000"], 0)
+        rx, ry = WCS(header).all_world2pix(ra, dec, 0)
     ok = np.isfinite(rx) & np.isfinite(ry)
     hits = cKDTree(np.c_[rx, ry][ok]).query_ball_point(np.c_[x, y], R_2MASS)
-    hmag = np.asarray(ref[column], dtype=float)[ok]
+    hmag = np.asarray(hmag, dtype=float)[ok]
     h = [np.nanmin(hmag[i]) if len(i) else np.nan for i in hits]
     return Table({"x": x, "y": y, "npix": npix, "H_2MASS": h})
 
@@ -136,7 +144,7 @@ def saturated_stars(
 def _read_field(inputs: PsfInputs, path_2mass: str) -> _Field:
     image, header = fits.getdata(inputs.path_tile, header=True)
     satmap = fits.getdata(inputs.path_satmap)
-    with fits.open(inputs.path_catalog) as f:
+    with named_errors(inputs.path_catalog), fits.open(inputs.path_catalog) as f:
         cat = f[2].data
         x, y = (np.asarray(cat[k], float) - 1 for k in ("XWIN_IMAGE", "YWIN_IMAGE"))
         flux_max, flags, ellipticity = (
@@ -335,8 +343,18 @@ def _iterate_law(
     return s, flux, sky
 
 
+def _reached(s: np.ndarray) -> float:
+    """Radius (px) out to which a law on RADII is measured without a gap."""
+    bad = (RADII > R_NEAR) & ~(np.isfinite(s) & (s > 0))
+    return float(EDGES[np.argmax(bad)] if bad.any() else EDGES[-1])
+
+
 def _tile_law(t: _Field) -> Wing:
     s, _, _ = _stack_law(_measure_profiles(t))
+    if _reached(s) < R_LAW:
+        raise PipelineValueError(
+            f"wing law measured only out to {_reached(s):g} px, not {R_LAW:g}"
+        )
     ok = np.isfinite(s) & (s > 0) & (RADII > R_NEAR) & (RADII < R_FAR)
     return Wing(RADII[ok], s[ok])
 
@@ -364,7 +382,9 @@ def _paste(
     return image, weight, good
 
 
-def _drop_bad_stars(d: dict[str, np.ndarray], good: np.ndarray) -> dict:
+def _drop_bad_stars(
+    d: dict[str, np.ndarray], good: np.ndarray
+) -> dict[str, np.ndarray]:
     """Without the unsaturated stars that have a pixel inside r <= 6 px that is not good
     in the stack, or no positive flux there above the sky at 19-30 px: their flux sets
     the law."""
@@ -418,27 +438,32 @@ def measure_wings(inputs: PsfInputs, path_2mass: str) -> list[fits.BinTableHDU]:
         SCALE, one row per detector with its scale G, and ``I_<offset>``, the law (R, S)
         of every stack; see ``load_wings``.
     """
+    if not inputs.stacks:
+        raise PipelineValueError(f"{inputs.path_tile}: no stacks")
+    if None in (inputs.path_satmap, *(s.path_satmap for s in inputs.stacks)):
+        raise PipelineValueError(f"{inputs.path_tile}: no saturation maps given")
     field = _read_field(inputs, path_2mass)
-    try:
+    with named_errors(inputs.path_tile):
         tile_law = _tile_law(field)
-    except PipelineValueError as e:
-        raise PipelineValueError(f"{inputs.path_tile}: {e}") from None
     w_tile = tile_law.flux(RNORM, R_TOTAL)
     rows, laws = [], []
     for offset in sorted({s.offset for s in inputs.stacks}):
         own = [s for s in inputs.stacks if s.offset == offset]
         image, weight, good = _paste(own, inputs.shape)
-        try:
+        with named_errors(own[0].path):
             found = _measure_profiles(replace(field, image=image, weight=weight))
-        except PipelineValueError as e:
-            raise PipelineValueError(f"{own[0].path}: {e}") from None
         d = _drop_bad_stars(found, good)
         n_unsat = int((d["sample"] == 0).sum())
+        if n_unsat == 0:
+            raise PipelineValueError(
+                f"{own[0].path}: wing law: no unsaturated star with good pixels"
+            )
         s, flux, sky = _stack_law(d)
         ok = (RADII > R_NEAR) & (RADII < R_TOTAL + 5)
         if not (np.isfinite(s[ok]).all() and (s[ok] > 0).all()):
             raise PipelineValueError(
-                f"{own[0].path}: wing law not measured out to {R_TOTAL} px"
+                f"{own[0].path}: wing law measured only out to {_reached(s):g} px, not "
+                f"{R_TOTAL + 5:g}"
             )
         w_stack = Wing(RADII[ok], s[ok]).flux(RNORM, R_TOTAL)
         g = (1 + w_tile) / (1 + w_stack)
@@ -466,18 +491,27 @@ def measure_wings(inputs: PsfInputs, path_2mass: str) -> list[fits.BinTableHDU]:
 
 
 def load_wings(
-    hdul: fits.HDUList | list[fits.BinTableHDU],
+    hdul: fits.HDUList | list[fits.BinTableHDU], where: str
 ) -> tuple[dict[int, Wing], dict[tuple[int, int], float]]:
     """({offset: law}, {(offset, detector): scale}) from the tables of
-    ``measure_wings``."""
-    tables = {h.name: h.data for h in hdul if h.name == "SCALE" or h.name[:2] == "I_"}
-    t = tables.pop("SCALE")
-    scale = {
-        (int(a), int(b)): float(g)
-        for a, b, g in zip(t["OFFSET"], t["DETECTOR"], t["G"])
-    }
-    wings = {
-        int(name.removeprefix("I_")): Wing(np.array(d["R"]), np.array(d["S"]))
-        for name, d in tables.items()
-    }
+    ``measure_wings``; ``where`` is the file named in errors."""
+    tables = [h for h in hdul if h.name == "SCALE" or h.name[:2] == "I_"]
+    names = [h.name for h in tables]
+    if names.count("SCALE") != 1 or len(set(names)) != len(names):
+        raise PipelineValueError(f"{where}: needs one SCALE and one I_<o> per stack")
+    wings, scale = {}, {}
+    for h in tables:
+        with named_errors(f"{where}[{h.name}]"):
+            if h.name != "SCALE":
+                offset = int(h.name.removeprefix("I_"))
+                wings[offset] = Wing(np.array(h.data["R"]), np.array(h.data["S"]))
+                continue
+            for a, b, g in zip(h.data["OFFSET"], h.data["DETECTOR"], h.data["G"]):
+                if (int(a), int(b)) in scale or not (np.isfinite(g) and g > 0):
+                    raise PipelineValueError(f"stack {a}, detector {b}: twice or bad G")
+                scale[int(a), int(b)] = float(g)
+    if set(wings) != {offset for offset, _ in scale}:
+        raise PipelineValueError(
+            f"{where}: wing laws of stacks {sorted(wings)}, scales of other stacks"
+        )
     return wings, scale

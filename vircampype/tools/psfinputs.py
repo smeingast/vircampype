@@ -6,7 +6,9 @@ own SATURATE and GAIN, and have the band of the tile. Anything missing or incons
 raises, naming the file.
 """
 
+import contextlib
 import os
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 import numpy as np
@@ -16,7 +18,15 @@ from vircampype.pipeline.errors import PipelineFileNotFoundError, PipelineValueE
 from vircampype.tools.satmap import saturation_map_path
 from vircampype.tools.wcstools import integer_wcs_offset
 
-__all__ = ["BANDS", "PsfInputs", "StackHdu", "psf_inputs", "read_band", "stack_hdus"]
+__all__ = [
+    "BANDS",
+    "PsfInputs",
+    "StackHdu",
+    "named_errors",
+    "psf_inputs",
+    "read_band",
+    "stack_hdus",
+]
 
 BANDS = ("J", "H", "Ks")
 
@@ -54,7 +64,24 @@ class PsfInputs:
     saturate: float
     gain: float
     n_sources: int
-    stacks: tuple[StackHdu, ...]
+    stacks: tuple[StackHdu, ...]  # by offset and detector, in whatever order given
+
+    def __post_init__(self):
+        # sums over the stacks depend on their order in the last digit
+        stacks = tuple(sorted(self.stacks, key=lambda s: (s.offset, s.detector)))
+        object.__setattr__(self, "stacks", stacks)
+
+
+@contextlib.contextmanager
+def named_errors(where: str) -> Iterator[None]:
+    """A missing file, HDU, card or column, or a value that cannot be used, is a pipeline
+    error that names ``where`` (file, HDU)."""
+    try:
+        yield
+    except FileNotFoundError as e:
+        raise PipelineFileNotFoundError(f"{where}: {e}") from e
+    except (LookupError, OSError, TypeError, ValueError) as e:
+        raise PipelineValueError(f"{where}: {e.args[0] if e.args else e}") from e
 
 
 def read_band(header: fits.Header, name: str) -> str:
@@ -86,10 +113,8 @@ def _require(path: str) -> str:
 
 def _offset(reference: fits.Header, header: fits.Header, name: str) -> tuple[int, int]:
     """integer_wcs_offset with the file named in the error."""
-    try:
+    with named_errors(name):
         return integer_wcs_offset(reference, header)
-    except PipelineValueError as e:
-        raise PipelineValueError(f"{name}: {e}") from None
 
 
 def _same_grid(reference: fits.Header, header: fits.Header, name: str) -> None:
@@ -164,9 +189,10 @@ def psf_inputs(
 ) -> PsfInputs:
     """
     Collect and check the inputs of one tile: ``<tile>.fits`` with ``.weight.fits``,
-    ``.satmap.fits`` (if ``satmaps``) and ``.full.fits.ctab`` next to it, and the
-    stacks. ``stacks`` replaces the stack MEFs by an explicit list (development runs
-    on stacks built outside the pipeline).
+    ``.satmap.fits`` (if ``satmaps``) and ``.full.fits.tab`` next to it, and the
+    stacks. The catalog is the one before the calibration, which sets bad values (e.g.
+    a negative ellipticity) to NaN. ``stacks`` replaces the stack MEFs by an explicit
+    list (development runs on stacks built outside the pipeline).
     """
     name = os.path.basename(path_tile)
     header = fits.getheader(_require(path_tile), 0)
@@ -177,7 +203,7 @@ def psf_inputs(
     if satmaps:
         path_satmap = _require(saturation_map_path(path_tile))
         _same_grid(header, fits.getheader(path_satmap, 0), f"{name} satmap")
-    path_catalog = _require(path_tile.removesuffix(".fits") + ".full.fits.ctab")
+    path_catalog = _require(path_tile.removesuffix(".fits") + ".full.fits.tab")
     cat_header = fits.getheader(path_catalog, 2)
     columns = {cat_header[f"TTYPE{i}"] for i in range(1, cat_header["TFIELDS"] + 1)}
     required = CATALOG_COLUMNS + (("IMAFLAGS_ISO",) if satmaps else ())

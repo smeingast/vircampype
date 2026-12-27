@@ -20,7 +20,7 @@ vendored (basisspline, util_efs).
 """
 
 UPSTREAM = "e648ee9b7a5d80701788efdbe88a58de8af72910"
-VERSION = f"{UPSTREAM[:7]}+2 patches"  # header card CSCOMMIT
+CSCOMMIT = f"{UPSTREAM[:7]}+2 patches"  # header card of the products
 SHA256 = {
     "LICENSE": "c0548f0412ee2ca4aeb5fa4e56a798b76c93d5be09118e3c35baac696d414885",
     "crowdsource_base.py": "16363d1990151f4d8e5d6cd64ecb98ce544ef7493e9aa4dab1be4ccf481f6963",

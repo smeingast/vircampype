@@ -161,6 +161,62 @@ class TestKeptFile(Files):
             most = np.where(weight < step / 2, step, 0.501 * step)
             self.assertTrue((np.abs(kept - weight) <= most).all())
 
+    def test_order_of_the_stacks_does_not_matter(self):
+        self.write()
+        first = mix_id(self.mix)
+        self.write(stacks=self.inputs.stacks[::-1])
+        self.assertEqual(mix_id(self.mix), first)
+        keys = [(s.offset, s.detector) for s in read_mix(self.mix, self.tile).stacks]
+        self.assertEqual(keys, sorted(keys))
+
+    def test_content_that_is_not_complete(self):
+        self.write()
+        before = mix_id(self.mix)
+
+        def changed(change) -> None:
+            with fits.open(self.mix) as f:
+                change(f)
+                f.writeto(self.mix, overwrite=True, checksum=True)
+
+        for change, message in (
+            (lambda f: f.pop(f.index_of("I_2")), r"psfmix.fits: wing laws of stacks"),
+            (lambda f: f.pop(f.index_of("SCALE")), "psfmix.fits: needs one SCALE"),
+            (
+                lambda f: f.pop(f.index_of("PSF_01_02")),
+                r"\[WEIGHT_01_02\]: .*PSF_01_02",
+            ),
+            (lambda f: f.pop(f.index_of("WEIGHT_02_01")), "scales of other detectors"),
+            (lambda f: f["WEIGHT_01_01"].header.remove("GAIN"), "_01_01.*GAIN"),
+            (lambda f: f[0].header.remove("BAND"), "psfmix.fits: .*BAND"),
+        ):
+            with self.subTest(message):
+                changed(change)
+                with self.assertRaisesRegex(PipelineValueError, message):
+                    read_mix(self.mix, self.tile)
+                self.write()
+        # nothing unusable replaces a good file
+        wings = _wings()
+        wings[0].data["G"][1] = np.nan
+        with self.assertRaisesRegex(PipelineValueError, r"\[SCALE\]: .*bad G"):
+            write_mix(self.mix, self.inputs, self.folder, wings)
+        self.assertEqual(mix_id(self.mix), before)
+
+    def test_pixel_hash(self):
+        def digest(*hdus) -> str:
+            path = self.path("hash.fits")
+            fits.HDUList([fits.PrimaryHDU(), *hdus]).writeto(path, overwrite=True)
+            return psfmix._pixel_hash(path)
+
+        data = np.arange(12.0).reshape(3, 4)
+        first = digest(fits.ImageHDU(data))
+        table = fits.BinTableHDU(Table({"A": [1.0]}))
+        self.assertEqual(digest(table, fits.ImageHDU(data)), first)
+        tiny = data + 1e-12 * (data == 5)  # lost in 32 bits
+        for other in (tiny, data.reshape(4, 3), data.astype("f4")):
+            self.assertNotEqual(digest(fits.ImageHDU(other)), first)
+        with self.assertRaisesRegex(PipelineValueError, "hash.fits"):
+            digest(table)
+
     def test_file_written_twice_has_the_same_identity(self):
         self.write()
         first = mix_id(self.mix)
@@ -254,6 +310,11 @@ class TestKeptFile(Files):
         with self.assertRaisesRegex(PipelineValueError, r"psf\[2\]: PSF_SAMP"):
             self.write()
         with fits.open(path, mode="update") as f:
+            f[2].header["PSF_SAMP"] = 0.5
+            f[1].data["PSF_MASK"][0, 1, 3, 3] = np.nan
+        with self.assertRaisesRegex(PipelineValueError, r"psf\[1\]: .*not finite"):
+            self.write()
+        with fits.open(path, mode="update") as f:
             del f[2]
         with self.assertRaisesRegex(PipelineValueError, "1 models, other than"):
             self.write()
@@ -327,6 +388,19 @@ class TestStackPSF(Files):
         np.testing.assert_allclose(gap, near, atol=1e-6)
         with self.assertRaisesRegex(PipelineValueError, "no stack at tile window"):
             StackPSF(self.read, 10000, 0, SIZE, "T window")
+
+    def test_arguments(self):
+        for x, size, message in (
+            (np.nan, 19, "not finite"),
+            (30.0, 20, "stamp size 20"),
+            (30.0, 301, "stamp size 301"),
+            (30.0, 0, "stamp size 0"),
+        ):
+            with (
+                self.subTest(message),
+                self.assertRaisesRegex(PipelineValueError, message),
+            ):
+                self.psf(np.array([40.0, x]), 40.0, stampsz=size)
 
     def test_derivatives(self):
         at = (np.array([30.2, 130.3]), np.array([130.4, 60.1]))
