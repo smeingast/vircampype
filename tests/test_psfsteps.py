@@ -117,9 +117,16 @@ class TestPsfCatalog(StepCase):
         names = ("read_statistics", "join_rows", "build_catalog", "write_catalog")
         for n in names:
             self.patch("psfcatalog", **{n: getattr(calls, n)})
+        plots = {n: getattr(calls, n) for n in ("plot_reference", "plot_compare")}
+        for f in plots.values():  # drawn while model and sky are there
+            f.side_effect = lambda **_: self.assertTrue(
+                os.path.exists(self.setup.path_coadd_psf_images)
+            )
+        self.patch("psfqc", **plots)
 
     def test_catalog(self):
         calls, setup = self.calls, self.setup
+        self.fit.tile.name = setup.name
         Tile.build_psf_catalog(self.tile)
         path_ctab = self.path.replace(".fits", ".full.fits.ctab")
         inputs = calls.psf_inputs.return_value
@@ -155,6 +162,19 @@ class TestPsfCatalog(StepCase):
             floor_source="GAIA",
         )
         self.assertFalse(os.path.exists(setup.path_coadd_psf_images))
+        for f, kind in (
+            (calls.plot_reference, "phot.1D"),
+            (calls.plot_compare, "compare"),
+        ):
+            path = f"{setup.folders['qc_photometry']}{setup.name}.psf.{kind}.pdf"
+            self.assertEqual(f.call_args[1]["path"], path)
+
+    def test_no_plots(self):
+        self.setup.qc_plots = False
+        Tile.build_psf_catalog(self.tile)
+        self.calls.write_catalog.assert_called_once()
+        self.calls.plot_reference.assert_not_called()
+        self.calls.plot_compare.assert_not_called()
 
     def test_inputs_before_the_fit(self):
         for name in ("read_reference", "read_sx", "read_statistics"):

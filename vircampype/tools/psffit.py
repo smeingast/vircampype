@@ -17,6 +17,7 @@ import contextlib
 import io
 import logging
 import os
+import time
 import traceback
 import warnings
 from collections.abc import Callable, Iterator
@@ -66,6 +67,7 @@ SIZE = CORE + 2 * MARGIN  # window (px)
 
 THRESHOLD = 5.0  # detection, sigma
 MAX_STARS = 40000  # per window
+MAX_ITER = 10  # passes of crowdsource, one more for the final numbers
 SHARP_FACTOR = 0.35  # psfvalsharpcutfac of fit_im, applied to all pixels
 STAMP_FAINT, STAMP_BRIGHT, STAMP_SAT = 19, 59, 299  # px
 PEAK_BRIGHT = 100.0  # significance of the peak pixel above which a star is bright
@@ -492,6 +494,7 @@ def fit_window(
             refit_psf=False,
             blist=blist,
             maxstars=MAX_STARS,
+            maxiter=MAX_ITER,
             threshold=THRESHOLD,
             psfvalsharpcutfac=SHARP_FACTOR,
         )
@@ -507,6 +510,7 @@ def fit_window(
         raise PipelineValueError(f"{win.where}: model or sky not finite")
     numbers = {
         "iterations": len(res["iter_history"]) + 1,
+        "at_limit": int(len(res["iter_history"]) >= MAX_ITER),
         "not_sharp": hooks.not_sharp,
         "masked_peaks": hooks.masked_peaks,
     }
@@ -641,7 +645,7 @@ class TileFit:
     ) -> Iterator[tuple[int, Any]]:
         """Yields (block number, func(*job)) in the order the jobs finish. All jobs run to
         the end, then an error names those that failed."""
-        failed = {}
+        failed, start = {}, time.monotonic()
         try:
             futures = {self._pool.submit(func, *job): n for n, job in jobs.items()}
             for f in as_completed(futures):
@@ -668,6 +672,7 @@ class TileFit:
                 f"{self.tile.name}, {what}: {len(failed)} blocks failed: {names}; first: "
                 f"{failed[min(failed)]}"
             )
+        log.info(f"{what}: {len(jobs)} blocks in {time.monotonic() - start:.0f} s")
 
     def noise(self) -> tuple[float, list[Block]]:
         """(K_SIGMA, blocks with good pixels in the core)."""
@@ -680,8 +685,9 @@ class TileFit:
                 f"{len(self.blocks)} blocks"
             )
         k_sigma = float(np.median(widths))
+        low, high = np.percentile(widths, [5, 95])
         log.info(
-            f"PSF noise scale {k_sigma:.4f}, {min(widths):.3f} to {max(widths):.3f} in "
+            f"PSF noise scale {k_sigma:.4f}, 5-95 %: {low:.3f} to {high:.3f} in "
             f"{len(widths)} blocks"
         )
         return k_sigma, [b for b in self.blocks if res[b.number][0]]
@@ -732,7 +738,8 @@ class TileFit:
         log.info(
             f"PSF fit of {self.tile.name}: {len(cat)} sources, {valid.sum()} valid, "
             f"{len(blocks)} of {len(self.blocks)} blocks, {double.sum()} double rows at "
-            f"their edges removed, at most {most} iterations, "
+            f"their edges removed, at most {most} iterations, {total['at_limit']} "
+            f"blocks at the limit, "
             f"{total['not_sharp']} peaks not sharp, {total['masked_peaks']} on masked "
             f"pixels; {(away > 0).sum()} valid sources with the PSF of another pixel, up "
             f"to {away.max(initial=0):.1f} px away"

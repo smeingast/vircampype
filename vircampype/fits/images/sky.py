@@ -4327,9 +4327,10 @@ class Tile(SkyImages):
         """
         PSF photometry of the tile with the PSF of ``<tile>.psfmix.fits``: fit, zero
         point, a row for every valid source of the source list, and the catalog
-        ``<tile>.psf.sources.fits`` (tools/psffit.py, psfrows.py, psfcatalog.py).
+        ``<tile>.psf.sources.fits`` (tools/psffit.py, psfrows.py, psfcatalog.py), and
+        its two QC plots (tools/psfqc.py).
         """
-        from vircampype.tools import psfcatalog, psfrows
+        from vircampype.tools import psfcatalog, psfqc, psfrows
         from vircampype.tools.psffit import TileFit
         from vircampype.tools.psfinputs import psf_inputs
         from vircampype.tools.psfmix import mix_id, read_mix
@@ -4341,7 +4342,8 @@ class Tile(SkyImages):
         path_ctab = path_tile.removesuffix(".fits") + ".full.fits.ctab"
 
         # All inputs before the fit, which takes long
-        mix = read_mix(path_mix, path_tile)
+        mix, identity = read_mix(path_mix, path_tile), mix_id(path_mix)
+        logging.getLogger(__name__).info(f"PSF from {path_mix}, ID {identity}")
         inputs = psf_inputs(path_tile, [], stacks=mix.stacks)
         header = fits.getheader(path_tile)
         master = self.get_master_photometry()
@@ -4375,10 +4377,28 @@ class Tile(SkyImages):
                 floor=floor,
                 zero_point=zp,
                 k_sigma=k_sigma,
-                mix_id=mix_id(path_mix),
+                mix_id=identity,
                 wing_radius=mix.wing_radius,
                 floor_source=statistics[2],
             )
+            if setup.qc_plots:
+                base = f"{setup.folders['qc_photometry']}{fit.tile.name}.psf"
+                psfqc.plot_reference(
+                    path=f"{base}.phot.1D.pdf",
+                    catalog=catalog,
+                    ref=reference,
+                    band=inputs.band,
+                    dpi=setup.qc_plot_dpi,
+                )
+                psfqc.plot_compare(
+                    path=f"{base}.compare.pdf",
+                    catalog=catalog,
+                    path_sources=setup.path_coadd_sources,
+                    ref=reference,
+                    inputs=inputs,
+                    path_images=path_images,
+                    dpi=setup.qc_plot_dpi,
+                )
         finally:
             remove_file(path_images)
 

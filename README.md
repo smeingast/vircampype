@@ -195,7 +195,8 @@ Processes raw science frames through to final co-added products:
 14. **QC summary table** — aggregates the Phase 3 header values of pawprints, stacks and tile (`photzp`, `photzper`, `photzp_scatter` (std of the per-detector PHOTZP of a stack or pawprint), `psf_fwhm`, `ellipticity`, `abmaglim`, `abmagsat`, `comp90`, `comp50`) into `qc/qc_summary.ecsv`. `PHOTZPER` is the formal zero-point uncertainty (median per-aperture zero-point error and zero-point scatter over the apertures, added in quadrature); `photometric_error_floor` does not enter it and is applied only to the source-list `MAGERR` (recorded as `PHOTIERR`)
 15. **Completeness** — artificial star injection/recovery to measure detection completeness per sub-tile (optional, via `build_completeness`). Each finished sub-tile is checkpointed in the completeness `psf/` temp folder, so an interrupted run resumes with the remaining sub-tiles (identical results); the checkpoints are removed once the results are written. After a crash, make sure no worker processes of the old run are left before restarting
 16. **Source lists** — `<product>.sources.fits` (ESO SCIENCE.SRCTBL) for the tile, every stack and every pawprint product (optional tiers), from the catalog, statistics and classification of each; one table per data array (1 for the tile, 16 for stacks and pawprints). For the tile and the stacks, the source list is compared with Gaia in two QC plots in `qc/astrometry/`: `<name>.sources.fits_astr_refscatter.pdf` (catalog minus Gaia offsets) and `<name>.sources.fits_astr_pixerror1d.pdf` (the offsets as a function of pixel X and Y)
-17. **Finalization** — Phase 3 check (`sdpcheck`), then PRODCATG, associations and checksums on every product (tile, stacks and pawprints with their weights, exposure map and source lists)
+17. **PSF photometry** — `<name>.psf.sources.fits`, a second catalog of the tile from fits of the point spread function (optional, via `build_psf_photometry`; see [PSF photometry of the tile](#psf-photometry-of-the-tile))
+18. **Finalization** — Phase 3 check (`sdpcheck`), then PRODCATG, associations and checksums on every product (tile, stacks and pawprints with their weights, exposure map and source lists)
 
 ---
 
@@ -220,6 +221,7 @@ loaders warn and ignore them for compatibility with existing configurations.
 | `build_stacks` | `false` | Build per-offset stacks (ESO SCIENCE.MEFIMAGE) with their weights, statistics, classification and source lists |
 | `build_pawprints` | `false` | Build one single-exposure pawprint product per raw exposure (`products/pawprints/<name>_NN.pawprint.fits`, ESO SCIENCE.MEFIMAGE, with its weight map and source list) from the resampled pawprints. The pawprint catalogs, their photometric calibration (formerly `calibrate_pawprints`, now deprecated), statistics and classification run if and only if this is set. Enabling it on an existing run: reset the status from `pawprints` (`PipelineStatus.reset_from("pawprints")`), which also rebuilds the QC summary and re-runs the finalizer |
 | `build_tile` | `true` | Build the final co-added tile with its exposure map, catalogs, classification and source list |
+| `build_psf_photometry` | `false` | PSF photometry of the tile in addition to the SExtractor source list, which it does not change; needs `build_tile` (see [PSF photometry of the tile](#psf-photometry-of-the-tile)) |
 | `reference` | `2023A&A...673A..59M` | Publication written to the REFERENC keyword (ADS bibcode or `doi:...`); default: the vircampype pipeline paper (VISIONS II) |
 | `build_completeness` | `false` | Run completeness analysis on tile |
 | `bpm_noise_mask` | `true` | Add pixels with excess temporal noise (from pairs of linearity darks) to the master bad pixel mask |
@@ -334,6 +336,53 @@ Every source list (`<product>.sources.fits`) carries three flag columns:
 
 In the vicinity of bright stars, the classification (`CLS`) and the photometry of faint sources are less reliable
 (the stellar halo distorts their shapes and backgrounds); they are not flagged.
+
+## PSF photometry of the tile
+
+With `build_psf_photometry: true` the tile gets a second source list, made by fitting the PSF to all sources at the
+same time ([crowdsource](https://github.com/schlafly/crowdsource), a fixed version with two small changes is part of
+the package). The products of SExtractor (SX) stay as they are. The fit runs in `n_jobs_sex` processes of 2-3 GB each,
+up to 5 GB in globular clusters.
+
+| File | Content |
+|---|---|
+| `products/tile/<name>.psf.sources.fits` | the catalog, in the layout of an ESO source list |
+| `products/tile/<name>.psfmix.fits` | the PSF of the tile: PSF models, weights and positions of the stacks and the measured PSF wings. Keep it: the catalog can then be made again without the stacks |
+| `qc/photometry/<name>.psf.phot.1D.pdf` | difference to 2MASS, as for SX |
+| `qc/photometry/<name>.psf.compare.pdf` | difference to the SX magnitudes, and the tile without sky and fitted sources |
+
+With `build_stacks: true` the PSF is made anew from the stacks of the run, without it the `psfmix` file of an earlier
+run is used; it must belong to the tile. `archive` keeps both files uncompressed.
+
+**Rows.** `ORIGIN` 0: found by the fit. `ORIGIN` 1: a source of the SX list (`CFLG` False) that the fit did not find;
+its flux is the one of a PSF at the SX position, after sky and all fitted sources are subtracted. Every SX source with
+`CFLG` False therefore has one row.
+
+| Column | Meaning |
+|---|---|
+| `MAG`, `MAGERR` | PSF magnitude (Vega, own zero point `PSFZP`) and its error, see below |
+| `SNR` | flux over its error, without the error floor |
+| `VALID` | usable measurement: positive flux, good center pixel, at least 80 % of the PSF on good pixels |
+| `GOOD` | found by the fit, `VALID`, and S/N of 6 or more with the error floor |
+| `EFLG` | difficult surroundings: bright background, or a saturated pixel within 20 arcsec. The background is compared with the median of the tile, so on a tile that is mostly nebula too few rows are flagged. `GOOD` does not use it |
+| `SX_ID`, `SX_MATCH`, `SX_SEP` | the SX source of the row, how it was found (0 none, 1 same source within 0.3 arcsec, 2 nearest one within the FWHM, 3 `ORIGIN` 1) and its distance |
+| `SX_MAGTOT` | total magnitude of SX (Kron); use it for galaxies, whose PSF magnitude is too faint |
+| `SUPPORT` | share of the PSF (19 x 19 px) on good pixels |
+| `FRACFLUX` | share of the light under the PSF that belongs to the source; small in blends |
+| `RCHI2` | reduced chi2 weighted with the PSF. The noise includes the correlation of neighboring pixels, so faint stars have about 0.6, and bright stars well above 1 |
+| `SPREAD_MODEL`, `SPREADERR` | star/galaxy measure (0 for a star, above 0 for extended sources) and its error |
+
+Rows that are not `VALID` are published too; do not use their magnitudes. A saturated star is a row with `VALID`
+False, `EFLG` True and a magnitude.
+
+**Errors.** `MAGERR` is `sqrt((1.0857 / SNR)^2 + floor^2)` with `photometric_error_floor`; `--refresh-photometry` updates
+it together with `GOOD`. The position errors contain the astrometric floor of the tile. These are repeat errors: they
+describe the scatter between observations of the same field. Against artificial stars brighter than H = 16 they are too
+small by a factor of 1.2 to 1.45. All of this was measured in H and is used unchanged for J and Ks.
+
+**Range.** In H, stars are measured up to where they saturate, 11.1 to 11.5 mag. The zero point uses stars fainter than
+the card `REFMAGLO` (about 12 mag); brighter magnitudes are extrapolated, their scatter was tested up to H = 11.5. J
+and Ks were not tested.
 
 ## Logging
 

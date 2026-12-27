@@ -476,6 +476,12 @@ def build_catalog(
         f"{out['EFLG'].sum()} in difficult surroundings, {(~definite).sum()} without a "
         f"position error, astrometric floor from {source}"
     )
+    n = [int((out["SX_MATCH"] == k).sum()) for k in range(4)]
+    log.info(
+        f"PSF catalog of {name}: {n[1]} rows are also SX sources, {n[2]} linked to the "
+        f"nearest one, {n[3]} added for SX sources without a row, {n[0]} not in SX; "
+        f"{np.isnan(out['MAG']).sum()} rows without a magnitude"
+    )
     return out[[c[0] for c in PSF_COLUMNS]]
 
 
