@@ -393,11 +393,25 @@ artificial stars brighter than H = 16 in clean sky, `MAGERR` is too small by a f
 factor is for `MAGERR` only. The position errors are repeat errors too and contain the astrometric floor of the tile.
 The scales of both errors were measured in H and are used unchanged for J and Ks.
 
+**Reliability.** Rows without an SX source (`SX_MATCH` 0) are less certain. On CoronaAustralis_wide_1_2 (H, six epochs)
+they are 6.6 % of the `GOOD` rows, and 37.5 % of them are not found in at least 2 of the 5 other epochs, against 1.2 %
+of the rows with an SX source and 6.2 % of the valid SX sources. Those found again scatter 1.2 to 2.3 times more, and
+their `MAGERR` is too small by a factor of 1.1 to 2.2. Not found again are also 40.8 % of the `GOOD` rows with
+`FRACFLUX` below 0.7 (5.4 % of all; the others 1.5 %) and 15.3 % of those with `EFLG` (the others 2.8 %). Around stars
+with S/N of several hundred the PSF model leaves residuals, and the fit can make false companions of them: 0.20 % of the
+`GOOD` rows on CoronaAustralis_deep_H_1 and 0.30 % on deep_Ks_1 lie within 1 arcsec of a star brighter than 16 mag that
+is at least 2 mag brighter than the row (0.11 % on wide_4_3_A). None has an SX source, and all but one have `FRACFLUX`
+below 0.7. On the mirrored image (clean sky) these two deep tiles have more false detections than SX, by 0.4 % of the
+`GOOD` rows; the wide H tiles, deep_J_1 and the VHS Ks tile have fewer. Sources that are not clearly stars are too faint
+in `MAG`: at 16 to 18 mag by 25 to 490 mmag against SX (medians per magnitude bin, deep and VHS tiles), at most by 670
+mmag (deep_Ks_1, 15 to 16 mag). Use `SX_MAGTOT` for them.
+
 **Range.** A star at the seeing of the tile saturates at the magnitude in the card `ABMAGSAT` (AB; minus 1.39 for H in
 Vega): H = 12.6 on CoronaAustralis_wide_4_3_A, 11.8 to 13.1 on the 73 H tiles of that field checked, median 12.5. Some
 brighter stars do not saturate and are `VALID`, the brightest at H = 11.1 to 11.5; they are few. The zero point uses
 stars fainter than the card `REFMAGLO` (about 12 mag); brighter magnitudes are extrapolated, their scatter was tested up
-to H = 11.5. J and Ks were not tested.
+to H = 11.5. CoronaAustralis_deep_J_1, deep_H_1, deep_Ks_1 and the VHS tile P95A_Str25_GPS_RA_XXX_302_1_1_14_Ks were run
+with the same parameters: the zero point agrees with SX within 2.2 mmag and every valid SX source has a row.
 
 ## Logging
 
