@@ -14,6 +14,10 @@ Changes, all in crowdsource_base.py and each marked with a ``vircampype`` commen
   them by 0, so sources from the last detection pass stayed on integer pixels.
 - Imports (lines 22 and 1589): psf and galconv are imported from this package.
 
+After an update of upstream, check again what vircampype replaces or calls inside it: the
+functions exchanged during a fit in ``psffit.crowdsource_hooks`` (``get_sizes``,
+``peakfind``, ``psfvalsharpcut``) and ``compute_stats``, called in ``psfrows.py``.
+
 ``SHA256`` holds the hashes of the files as committed here (tests/test_crowdsource.py),
 so an edit cannot go unnoticed. Unused parts of the files need modules that are not
 vendored (basisspline, util_efs).

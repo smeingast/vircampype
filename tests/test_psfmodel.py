@@ -5,10 +5,12 @@ plots and the setup switch. The SExtractor and PSFEx runs are checked on real st
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 from astropy.io import fits
 
+from tests.test_cube import make_test_setup
 from vircampype.pipeline.errors import PipelineFileNotFoundError, PipelineValueError
 from vircampype.tools import psfmodel as pm
 
@@ -272,10 +274,102 @@ class TestPlots(unittest.TestCase):
                 self.assertTrue(os.path.getsize(os.path.join(d, f"{name}.png")) > 0)
 
 
+class TestSelectStack(unittest.TestCase):
+    """``_select_stack`` and ``_check_models`` on files as SExtractor and PSFEx write
+    them."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = tmp.name
+        image = os.path.join(self.folder, "T_01.stack.fits")
+        self.files = pm._stack_files(image, self.folder, self.folder)
+        for key in ("image", "weight", "satmap", "background"):
+            value = 1 if key == "weight" else 0
+            data = np.full((500, 500), value, "u1" if key == "satmap" else "f4")
+            hdu = fits.ImageHDU(data, fits.Header({"SATURATE": 1000.0}))
+            fits.HDUList([fits.PrimaryHDU(), hdu]).writeto(self.files[key])
+        head = fits.Column(name="Field Header Card", format="80A", array=["END"])
+        hdus = [fits.BinTableHDU.from_columns([head], name="LDAC_IMHEAD")]
+        hdus.append(fits.BinTableHDU(catalog(), name="LDAC_OBJECTS"))
+        fits.HDUList([fits.PrimaryHDU(), *hdus]).writeto(self.files["sex"])
+
+    def test_selection(self):
+        with mock.patch.object(pm, "plot_stack_selection") as plot:
+            (info,) = pm._select_stack(self.files, None)
+            plot.assert_not_called()
+            pm._select_stack(self.files, "selection.png")
+            self.assertEqual(plot.call_args[0][3], "selection.png")
+        self.assertGreaterEqual(info["selected"], pm.MIN_STARS)
+        with fits.open(self.files["stars"]) as hdul:
+            self.assertEqual(hdul[2].data["VIGNET"].shape, (info["selected"], 25, 25))
+
+    def test_damaged_input_is_named(self):
+        for size in (300_000, 1000):  # in the pixels or the table, in the first header
+            for key in ("background", "satmap", "weight", "image", "sex"):
+                with open(self.files[key], "r+b") as f:
+                    whole = f.read()
+                    f.truncate(min(size, len(whole) - 2880))
+                with (
+                    self.subTest(key, size=size),
+                    self.assertRaisesRegex(PipelineValueError, self.files[key]),
+                ):
+                    pm._select_stack(self.files, None)
+                with open(self.files[key], "wb") as f:
+                    f.write(whole)
+        with fits.open(self.files["image"], mode="update") as hdul:
+            del hdul[1].header["SATURATE"]
+        with self.assertRaisesRegex(PipelineValueError, r"T_01.*\[1\]: SATURATE"):
+            pm._select_stack(self.files, None)
+
+    def test_damaged_model_is_named(self):
+        planes = np.stack([gaussian().astype("f4")] * 6)
+        path, infos = self.files["model"], [{"hdu": 1}]
+        hdul = fits.HDUList([fits.PrimaryHDU(), model_hdu(planes)])
+        hdul.writeto(path)
+        pm._check_models(self.files, infos)
+        self.assertEqual(infos[0]["accepted"], 100)
+        del hdul[1].header["CHI2"]
+        hdul.writeto(path, overwrite=True)
+        with self.assertRaisesRegex(PipelineValueError, f"{path}: .*CHI2"):
+            pm._check_models(self.files, infos)
+        with open(path, "r+b") as f:
+            f.truncate(1000)
+        with self.assertRaisesRegex(PipelineValueError, f"{path}: "):
+            pm._check_models(self.files, infos)
+
+
+class TestQcPlots(unittest.TestCase):
+    def test_only_with_qc_plots(self):
+        """The programs are replaced, SExtractor by one that leaves empty files."""
+
+        def run(cmds, label, **_):
+            for cmd in cmds if label == "PSF star detection" else ():
+                for option in ("-CATALOG_NAME", "-CHECKIMAGE_NAME"):
+                    open(cmd.split(f"{option} ")[1].split()[0], "w").close()
+
+        plots = ("plot_stack_models", "plot_stack_variation", "plot_stack_summary")
+        others = ("_check_models", "_correct_stack_models", "_select_stack")
+        others += ("SextractorSetup", "PSFExSetup", "yml2config")
+        new = dict.fromkeys(plots + others, mock.DEFAULT)
+        for on in (True, False):
+            with self.subTest(qc_plots=on), tempfile.TemporaryDirectory() as d:
+                setup = make_test_setup(d, build_psf_photometry=True, qc_plots=on)
+                stack = os.path.join(d, "T_01.stack.fits")
+                for suffix in (".fits", ".weight.fits", ".satmap.fits"):
+                    open(stack.replace(".fits", suffix), "w").close()
+                with mock.patch.multiple(
+                    pm, run_commands_shell_parallel=run, **new
+                ) as mocks:
+                    mocks["_select_stack"].return_value = [{"hdu": 1}]
+                    pm.build_stack_psf_models([stack], setup)
+                self.assertEqual([mocks[n].called for n in plots], [on] * 3)
+                path = mocks["_select_stack"].call_args[0][1]
+                self.assertEqual(path is not None, on)
+
+
 class TestSetupSwitch(unittest.TestCase):
     def test_needs_tile(self):
-        from tests.test_cube import make_test_setup
-
         with tempfile.TemporaryDirectory() as d:
             with self.assertRaisesRegex(PipelineValueError, "needs build_tile"):
                 make_test_setup(d, build_psf_photometry=True, build_tile=False)

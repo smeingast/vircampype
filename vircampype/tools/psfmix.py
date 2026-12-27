@@ -373,10 +373,6 @@ class GridPSF:
             self._cache[stampsz] = planes.astype("f4")
         return self._cache[stampsz]
 
-    @property
-    def stamp(self) -> np.ndarray:
-        return self(0, 0, stampsz=STAMP_DEFAULT)
-
     def __call__(self, x, y, stampsz: int | None = None, deriv: bool = False):
         x, y, size = _arguments(x, y, stampsz)
         shape = x.shape

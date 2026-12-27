@@ -76,14 +76,52 @@ class TestPsfInputs(unittest.TestCase):
         self.assertEqual((s.saturate, s.gain), (5000.0, 40.0))
         self.assertTrue(s.path_satmap.endswith("T_01.stack.satmap.fits"))
 
-    def test_without_satmaps(self):
-        os.remove(self.tile.replace(".fits", ".satmap.fits"))
-        with self.assertRaises(PipelineFileNotFoundError):
+    def fails(self, message, error=PipelineValueError):
+        with self.assertRaisesRegex(error, message):
             psf_inputs(self.tile, [self.stack])
-        self._catalog(("NUMBER", "XWIN_IMAGE", "YWIN_IMAGE"))
-        inp = psf_inputs(self.tile, [self.stack], satmaps=False)
-        self.assertIsNone(inp.path_satmap)
-        self.assertIsNone(inp.stacks[0].path_satmap)
+
+    def test_missing_file_is_named(self):
+        os.remove(self.stack.replace(".fits", ".weight.fits"))
+        self.fails("T_01.stack.weight.fits", PipelineFileNotFoundError)
+        os.remove(self.tile.replace(".fits", ".satmap.fits"))
+        self.fails("T.satmap.fits", PipelineFileNotFoundError)
+
+    def test_missing_extension_is_named(self):
+        with fits.open(self.tile.replace(".fits", ".full.fits.tab")) as hdul:
+            path = hdul.filename()
+            first = fits.HDUList([h.copy() for h in hdul[:2]])
+        first.writeto(path, overwrite=True)
+        self.fails("T.full.fits.tab: ")
+
+    def test_missing_card_is_named(self):
+        maps = self.stack.replace(".fits", ".satmap.fits")
+        with fits.open(maps, mode="update") as hdul:
+            hdul[2] = fits.ImageHDU()  # NAXIS = 0, no NAXIS1 and NAXIS2
+        self.fails(r"T_01.stack.fits satmap\[2\]: .*NAXIS2")
+        with fits.open(self.stack, mode="update") as hdul:
+            hdul[2].data = None
+        self.fails(r"T_01.stack.fits\[2\]: .*NAXIS2")
+        fits.PrimaryHDU(header=fits.Header({"FILTER": "J"})).writeto(
+            self.tile, overwrite=True
+        )
+        self.fails("T.fits: .*NAXIS2")
+
+    def test_unreadable_file_is_named(self):
+        tile, stack = (p.removesuffix(".fits") for p in (self.tile, self.stack))
+        # damaged in the reverse order of reading: the newest one is found first
+        for path in (
+            f"{stack}.satmap.fits",
+            f"{stack}.weight.fits",
+            f"{stack}.fits",
+            f"{tile}.full.fits.tab",
+            f"{tile}.satmap.fits",
+            f"{tile}.weight.fits",
+            f"{tile}.fits",
+        ):
+            with open(path, "r+b") as f:
+                f.truncate(1000)
+            with self.subTest(path):
+                self.fails(f"{path}: ")
 
     def test_fail_loud(self):
         self._catalog(("NUMBER", "XWIN_IMAGE", "YWIN_IMAGE"))

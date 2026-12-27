@@ -31,6 +31,7 @@ __all__ = [
     "positive_card",
     "psf_inputs",
     "read_band",
+    "read_headers",
     "read_pixels",
     "replacing",
     "stack_hdus",
@@ -39,7 +40,7 @@ __all__ = [
 BANDS = ("J", "H", "Ks")
 
 # Catalog columns every later step relies on (others are checked where they are used)
-CATALOG_COLUMNS = ("NUMBER", "XWIN_IMAGE", "YWIN_IMAGE")
+CATALOG_COLUMNS = ("NUMBER", "XWIN_IMAGE", "YWIN_IMAGE", "IMAFLAGS_ISO")
 
 
 @dataclass(frozen=True)
@@ -49,7 +50,7 @@ class StackHdu:
     path: str
     hdu: int
     path_weight: str
-    path_satmap: str | None
+    path_satmap: str | None  # None: read from the kept file, which has none
     offset: int
     detector: int
     x0: int  # 0-based tile column of the stack pixel (1, 1)
@@ -66,7 +67,7 @@ class PsfInputs:
     band: str
     path_tile: str
     path_weight: str
-    path_satmap: str | None
+    path_satmap: str
     path_catalog: str
     shape: tuple[int, int]  # (rows, columns)
     saturate: float
@@ -119,6 +120,12 @@ def read_pixels(path: str, hdu: int = 0, part: Any = np.s_[:]) -> np.ndarray:
         return np.array(f[hdu].data[part])
 
 
+def read_headers(path: str) -> list[fits.Header]:
+    """Headers of all HDUs."""
+    with named_errors(path), fits.open(path, memmap=True) as f:
+        return [h.header for h in f]
+
+
 def read_band(header: fits.Header, name: str) -> str:
     """Band from FILTER and/or HIERARCH ESO INS FILT1 NAME (J, H or Ks)."""
     keys = ("FILTER", "HIERARCH ESO INS FILT1 NAME")
@@ -161,9 +168,15 @@ def _offset(reference: fits.Header, header: fits.Header, name: str) -> tuple[int
         return integer_wcs_offset(reference, header)
 
 
+def _shape(header: fits.Header, name: str) -> tuple[int, int]:
+    """(rows, columns) of an image."""
+    with named_errors(name):
+        return header["NAXIS2"], header["NAXIS1"]
+
+
 def _same_grid(reference: fits.Header, header: fits.Header, name: str) -> None:
     """Same shape and WCS as the reference (offset 0)."""
-    shape = (header["NAXIS2"], header["NAXIS1"])
+    shape = _shape(header, name)
     if shape != (reference["NAXIS2"], reference["NAXIS1"]):
         raise PipelineValueError(f"{name}: shape {shape} differs from its image")
     if _offset(reference, header, name) != (0, 0):
@@ -171,12 +184,12 @@ def _same_grid(reference: fits.Header, header: fits.Header, name: str) -> None:
 
 
 def stack_hdus(
-    paths_stacks: list[str], tile_header: fits.Header, band: str, satmaps: bool = True
+    paths_stacks: list[str], tile_header: fits.Header, band: str
 ) -> tuple[StackHdu, ...]:
     """
     All detector extensions of the stack MEFs (``<name>_NN.stack.fits``, NN = offset;
-    extension k = detector k) with their weights (``.weight.fits``) and, if
-    ``satmaps``, saturation maps (``.satmap.fits``), placed on the tile grid.
+    extension k = detector k) with their weights (``.weight.fits``) and saturation maps
+    (``.satmap.fits``), placed on the tile grid.
     """
     out = []
     for path in paths_stacks:
@@ -186,20 +199,17 @@ def stack_hdus(
         except (IndexError, ValueError):
             raise PipelineValueError(f"{name}: no offset index in the name") from None
         path_weight = _require(path.removesuffix(".fits") + ".weight.fits")
-        path_satmap = _require(saturation_map_path(path)) if satmaps else None
-        with fits.open(_require(path), memmap=True) as hdul:
-            headers = [h.header for h in hdul[1:]]
-            if read_band(hdul[0].header, name) != band:
-                raise PipelineValueError(f"{name}: band differs from the tile ({band})")
-        others = [(path_weight, "weight")]
-        if path_satmap is not None:
-            others.append((path_satmap, "satmap"))
-        for path_other, kind in others:
-            with fits.open(path_other, memmap=True) as hdul:
-                if len(hdul) - 1 != len(headers):
-                    raise PipelineValueError(f"{name}: {kind} has another layout")
-                for idx, header in enumerate(headers, start=1):
-                    _same_grid(header, hdul[idx].header, f"{name} {kind}[{idx}]")
+        path_satmap = _require(saturation_map_path(path))
+        primary, *headers = read_headers(_require(path))
+        if read_band(primary, name) != band:
+            raise PipelineValueError(f"{name}: band differs from the tile ({band})")
+        shapes = [_shape(h, f"{name}[{k}]") for k, h in enumerate(headers, start=1)]
+        for path_other, kind in ((path_weight, "weight"), (path_satmap, "satmap")):
+            others = read_headers(path_other)[1:]
+            if len(others) != len(headers):
+                raise PipelineValueError(f"{name}: {kind} has another layout")
+            for idx, (header, other) in enumerate(zip(headers, others), start=1):
+                _same_grid(header, other, f"{name} {kind}[{idx}]")
         for idx, header in enumerate(headers, start=1):
             label = f"{name}[{idx}]"
             if header.get("OFFSET_I") != offset:
@@ -215,7 +225,7 @@ def stack_hdus(
                     detector=idx,
                     x0=x0,
                     y0=y0,
-                    shape=(header["NAXIS2"], header["NAXIS1"]),
+                    shape=shapes[idx - 1],
                     saturate=positive_card(header, "SATURATE", label),
                     gain=positive_card(header, "GAIN", label),
                 )
@@ -228,36 +238,34 @@ def stack_hdus(
 def psf_inputs(
     path_tile: str,
     paths_stacks: list[str],
-    satmaps: bool = True,
     stacks: tuple[StackHdu, ...] | None = None,
 ) -> PsfInputs:
     """
     Collect and check the inputs of one tile: ``<tile>.fits`` with ``.weight.fits``,
-    ``.satmap.fits`` (if ``satmaps``) and ``.full.fits.tab`` next to it, and the
-    stacks. The catalog is the one before the calibration, which sets bad values (e.g.
-    a negative ellipticity) to NaN. ``stacks`` replaces the stack MEFs by an explicit
-    list (development runs on stacks built outside the pipeline).
+    ``.satmap.fits`` and ``.full.fits.tab`` next to it, and the stacks. The catalog is
+    the one before the calibration, which sets bad values (e.g. a negative ellipticity)
+    to NaN. ``stacks`` replaces the stack MEFs by an explicit list (those of the kept
+    file).
     """
     name = os.path.basename(path_tile)
-    header = fits.getheader(_require(path_tile), 0)
-    band = read_band(header, name)
+    header = read_headers(_require(path_tile))[0]
+    band, shape = read_band(header, name), _shape(header, name)
     path_weight = _require(path_tile.removesuffix(".fits") + ".weight.fits")
-    _same_grid(header, fits.getheader(path_weight, 0), f"{name} weight")
-    path_satmap = None
-    if satmaps:
-        path_satmap = _require(saturation_map_path(path_tile))
-        _same_grid(header, fits.getheader(path_satmap, 0), f"{name} satmap")
+    _same_grid(header, read_headers(path_weight)[0], f"{name} weight")
+    path_satmap = _require(saturation_map_path(path_tile))
+    _same_grid(header, read_headers(path_satmap)[0], f"{name} satmap")
     path_catalog = _require(path_tile.removesuffix(".fits") + ".full.fits.tab")
-    cat_header = fits.getheader(path_catalog, 2)
-    columns = {cat_header[f"TTYPE{i}"] for i in range(1, cat_header["TFIELDS"] + 1)}
-    required = CATALOG_COLUMNS + (("IMAFLAGS_ISO",) if satmaps else ())
-    missing = [c for c in required if c not in columns]
+    with named_errors(path_catalog):
+        h = fits.getheader(path_catalog, 2)
+        columns = {h[f"TTYPE{i}"] for i in range(1, h["TFIELDS"] + 1)}
+        n_sources = int(h["NAXIS2"])
+    missing = [c for c in CATALOG_COLUMNS if c not in columns]
     if missing:
         raise PipelineValueError(f"{os.path.basename(path_catalog)}: no {missing}")
     if stacks is not None and paths_stacks:
         raise PipelineValueError("Give either stack files or a stack list, not both")
     if stacks is None:
-        stacks = stack_hdus(paths_stacks, header, band, satmaps=satmaps)
+        stacks = stack_hdus(paths_stacks, header, band)
     if not stacks:
         raise PipelineValueError(f"{name}: no stacks")
     return PsfInputs(
@@ -266,9 +274,9 @@ def psf_inputs(
         path_weight=path_weight,
         path_satmap=path_satmap,
         path_catalog=path_catalog,
-        shape=(header["NAXIS2"], header["NAXIS1"]),
+        shape=shape,
         saturate=positive_card(header, "SATURATE", name),
         gain=positive_card(header, "GAIN", name),
-        n_sources=int(cat_header["NAXIS2"]),
+        n_sources=n_sources,
         stacks=stacks,
     )

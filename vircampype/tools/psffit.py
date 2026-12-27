@@ -525,7 +525,7 @@ def _catalog(
     t["SNR"] = np.where(ok, flux / dflux, 0.0)
     for name, of in (("DX", "dy"), ("DY", "dx")):
         t[name] = stars[of]
-    for name in ("rchi2", "fracflux", "spread_model", "dspread_model", "passno"):
+    for name in ("rchi2", "fracflux", "spread_model", "dspread_model"):
         t[name.upper()] = stars[name]
     t["STAMPSZ"], t["SUPPORT"] = sizes, support
     # distance (px) to the pixel whose stack mixture was used, 0 = the source's own
@@ -684,8 +684,6 @@ class TileFit:
     def __init__(
         self, inputs: PsfInputs, path_background: str, mix: PsfMix, n_workers: int
     ):
-        if inputs.path_satmap is None:
-            raise PipelineValueError(f"{inputs.path_tile}: no saturation map given")
         check_mix(mix.path, inputs.path_tile, inputs.path_weight)
         if mix.wing_radius < STAMP_SAT / 2:
             log.warning(

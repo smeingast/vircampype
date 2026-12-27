@@ -392,8 +392,7 @@ def _forced_table(x: np.ndarray, y: np.ndarray, block: int, **values) -> Table:
     n = len(x)
     empty = np.full(n, np.nan)
     columns = {"VALID": np.zeros(n, bool), "FLUX": empty, "DFLUX": empty, "SNR": empty}
-    columns |= {"SUPPORT": np.zeros(n), "PSF_FALLBACK": np.zeros(n)}
-    columns |= dict.fromkeys((*STATISTICS, *SHAPES), empty)
+    columns |= {"SUPPORT": np.zeros(n)} | dict.fromkeys((*STATISTICS, *SHAPES), empty)
     t = Table({"X_TILE": x, "Y_TILE": y, "BLOCK": np.full(n, block, dtype="i4")})
     for name, v in (columns | values).items():
         t[name] = v
@@ -454,7 +453,6 @@ def _forced_block(
         DFLUX=dflux,
         SNR=flux / dflux,
         SUPPORT=support,
-        PSF_FALLBACK=psf.fallback(yw, xw),
         **stats,
         **dict(zip(SHAPES, shapes, strict=True)),
     )
@@ -480,9 +478,9 @@ def forced_rows(
     Returns
     -------
     Table
-        X_TILE, Y_TILE, BLOCK, VALID, FLUX, DFLUX, SNR, SUPPORT, PSF_FALLBACK,
-        STATISTICS and SHAPES, one row per position in the order given; fluxes and
-        statistics are NaN where no good pixel is under the PSF.
+        X_TILE, Y_TILE, BLOCK, VALID, FLUX, DFLUX, SNR, SUPPORT, STATISTICS and
+        SHAPES, one row per position in the order given; fluxes and statistics are NaN
+        where no good pixel is under the PSF.
     """
     x, y = np.asarray(x, float), np.asarray(y, float)
     with named_errors(path_images), fits.open(path_images) as f:

@@ -27,6 +27,12 @@ from scipy.ndimage import (
 
 from vircampype.pipeline.errors import PipelineFileNotFoundError, PipelineValueError
 from vircampype.tools.astromatic import PSFExSetup, SextractorSetup
+from vircampype.tools.psfinputs import (
+    named_errors,
+    positive_card,
+    read_headers,
+    read_pixels,
+)
 from vircampype.tools.satmap import saturation_map_path
 from vircampype.tools.systemtools import (
     make_folder,
@@ -206,40 +212,37 @@ def _stack_files(path_stack: str, folder: str, cache: str) -> dict[str, str]:
     )
 
 
-def _select_stack(files: dict[str, str], path_plot: str) -> list[dict]:
+def _select_stack(files: dict[str, str], path_plot: str | None) -> list[dict]:
     """Select the PSF stars of every detector of one stack, write the PSFEx input
     catalog (LDAC, one extension pair per detector, plus a VIGNET column of cutouts)
-    and plot the selection."""
+    and plot the selection, if there is a path for it."""
     name = os.path.basename(files["image"])
     hdus_out = [fits.PrimaryHDU()]
     infos, points = [], []
-    with (
-        fits.open(files["sex"]) as sex,
-        fits.open(files["image"], memmap=True) as img,
-        fits.open(files["weight"], memmap=True) as wei,
-        fits.open(files["satmap"], memmap=True) as sat,
-        fits.open(files["background"], memmap=True) as bkg,
-    ):
-        n_det = len(img) - 1
-        if not (
-            len(sex) == 2 * n_det + 1 and len(wei) == len(sat) == len(bkg) == len(img)
-        ):
+    paths = [files[k] for k in ("image", "weight", "satmap", "background")]
+    headers, *others = (read_headers(p) for p in paths)
+    n_det = len(headers) - 1
+    with named_errors(files["sex"]):
+        sex = fits.open(files["sex"])
+    with sex:
+        if len(sex) != 2 * n_det + 1 or any(len(h) != n_det + 1 for h in others):
             raise PipelineValueError(f"{name}: inputs differ in their extension layout")
         for idx in range(1, n_det + 1):
             label = f"{name}[{idx}]"
-            shapes = {h[idx].shape for h in (img, wei, sat, bkg)}
+            data, weight, satmap, background = (read_pixels(p, idx) for p in paths)
+            shapes = {a.shape for a in (data, weight, satmap, background)}
             if len(shapes) != 1:
                 raise PipelineValueError(
                     f"{label}: image, weight, satmap and "
                     f"background differ in shape {shapes}"
                 )
-            data = np.asarray(img[idx].data, dtype="f4")
-            background = np.asarray(bkg[idx].data, dtype="f4")
-            unusable = unusable_pixels(data, wei[idx].data, sat[idx].data)
+            data, background = (np.asarray(a, dtype="f4") for a in (data, background))
+            unusable = unusable_pixels(data, weight, satmap)
             unusable |= ~np.isfinite(background)
-            saturate = float(img[idx].header["SATURATE"])
-            cat = sex[2 * idx].data
-            good, info = select_psf_stars(cat, saturate, unusable)
+            saturate = positive_card(headers[idx], "SATURATE", label)
+            with named_errors(f"{files['sex']}[{2 * idx}]"):
+                cat = sex[2 * idx].data
+                good, info = select_psf_stars(cat, saturate, unusable)
             if info["selected"] < MIN_STARS:
                 raise PipelineValueError(
                     f"{label}: {info['selected']} PSF stars selected, "
@@ -262,7 +265,8 @@ def _select_stack(files: dict[str, str], path_plot: str) -> list[dict]:
             infos.append(dict(info, hdu=idx, saturate=saturate, shape=data.shape))
             points.append((np.array(cat["FWHM_IMAGE"]), np.array(cat["SNR_WIN"]), good))
         _write_ldac(files["stars"], files["sex"], hdus_out)
-    plot_stack_selection(infos, points, f"{name} PSF star selection", path_plot)
+    if path_plot is not None:
+        plot_stack_selection(infos, points, f"{name} PSF star selection", path_plot)
     return infos
 
 
@@ -691,7 +695,7 @@ def _check_models(files: dict[str, str], infos: list[dict]) -> None:
     name = os.path.basename(files["image"])
     if not os.path.isfile(files["model"]):
         raise PipelineFileNotFoundError(f"{name}: PSFEx wrote no model")
-    with fits.open(files["model"]) as hdul:
+    with named_errors(files["model"]), fits.open(files["model"]) as hdul:
         if len(hdul) - 1 != len(infos):
             raise PipelineValueError(f"{name}: PSFEx model has another layout")
         for info, hdu in zip(infos, hdul[1:]):
@@ -720,8 +724,8 @@ def _check_models(files: dict[str, str], infos: list[dict]) -> None:
 def build_stack_psf_models(paths_stacks: list[str], setup) -> dict[str, list[dict]]:
     """
     PSF models of all detector stacks: ``<folders['psf']>/<stack>.psf`` (PSFEx, one
-    extension per detector) and ``<stack>.cat`` (the PSF stars given to PSFEx); QC
-    plots ``<stack>.{selection,models,fwhm,ellipticity}.png`` in
+    extension per detector) and ``<stack>.cat`` (the PSF stars given to PSFEx); with
+    ``qc_plots`` also ``<stack>.{selection,models,fwhm,ellipticity}.png`` in
     ``<folders['qc_psf']>/stacks/`` and ``stack_models.png`` in ``qc_psf``. Existing
     outputs are replaced.
 
@@ -776,7 +780,8 @@ def build_stack_psf_models(paths_stacks: list[str], setup) -> dict[str, list[dic
         for key in ("sex", "background"):
             if not os.path.isfile(files[key]):
                 raise PipelineFileNotFoundError(f"SExtractor wrote no {files[key]}")
-        stats[files["image"]] = _select_stack(files, qc[files["image"]]["selection"])
+        path_plot = qc[files["image"]]["selection"] if setup.qc_plots else None
+        stats[files["image"]] = _select_stack(files, path_plot)
         for key in ("sex", "background"):
             remove_file(files[key])
 
@@ -796,14 +801,15 @@ def build_stack_psf_models(paths_stacks: list[str], setup) -> dict[str, list[dic
         _correct_stack_models(files)
         _check_models(files, stats[files["image"]])
 
-    # QC plots
-    for files in stacks:
-        infos, paths = stats[files["image"]], qc[files["image"]]
-        plot_stack_models(files["model"], infos, paths["models"])
-        plot_stack_variation(
-            files["model"], files["weight"], files["stars"], infos, paths
-        )
-    plot_stack_summary(stats, os.path.join(setup.folders["qc_psf"], "stack_models.png"))
+    if setup.qc_plots:
+        for files in stacks:
+            infos, paths = stats[files["image"]], qc[files["image"]]
+            plot_stack_models(files["model"], infos, paths["models"])
+            plot_stack_variation(
+                files["model"], files["weight"], files["stars"], infos, paths
+            )
+        path_plot = os.path.join(setup.folders["qc_psf"], "stack_models.png")
+        plot_stack_summary(stats, path_plot)
     for path, infos in stats.items():
         for info in infos:
             log.info(f"PSF model {os.path.basename(path)}[{info['hdu']}]: {info}")

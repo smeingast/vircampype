@@ -262,7 +262,8 @@ class TestCatalog(unittest.TestCase):
         with self.assertRaisesRegex(PipelineValueError, " 1 with more than one"):
             join_rows(fitted, files.forced(added), files.sx, added)
         files.sx["SX_VALID"][2:] = False
-        rows = join_rows(files.fitted(), None, files.sx, np.zeros(0, int))
+        none = np.zeros(0, int)
+        rows = join_rows(files.fitted(), files.forced(none), files.sx, none)
         self.assertEqual(len(rows), 7)
         self.assertEqual(len(files.build(rows)), 7)
 

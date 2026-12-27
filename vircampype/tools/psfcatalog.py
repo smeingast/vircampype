@@ -152,7 +152,7 @@ PSF_COLUMNS = (
 # ------------------------------------------------------------------------ rows
 
 
-def join_rows(fitted: Table, forced: Table | None, sx: Table, added) -> Table:
+def join_rows(fitted: Table, forced: Table, sx: Table, added) -> Table:
     """
     Fitted rows followed by the forced ones.
 
@@ -160,8 +160,8 @@ def join_rows(fitted: Table, forced: Table | None, sx: Table, added) -> Table:
     ----------
     fitted : Table
         ``TileFit.fit`` after ``assign_sources``.
-    forced : Table | None
-        ``forced_rows`` for ``added``; None if there are none.
+    forced : Table
+        ``forced_rows`` for ``added``.
     sx : Table
         ``read_sx``.
     added : ndarray
@@ -173,7 +173,7 @@ def join_rows(fitted: Table, forced: Table | None, sx: Table, added) -> Table:
         All columns of the fit, empty (NaN) in forced rows where they have none, with
         ORIGIN, SX_ROW and SX_MATCH.
     """
-    if (0 if forced is None else len(forced)) != len(added):
+    if len(forced) != len(added):
         raise PipelineValueError(f"{len(added)} sources without a forced row each")
     out = fitted.copy()
     out["ORIGIN"] = np.zeros(len(out), dtype="i2")

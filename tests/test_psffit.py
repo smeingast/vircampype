@@ -51,8 +51,8 @@ class SmallTile:
 
         # stack and kept file: Gaussian of 1 px, power law wing
         hdus = [fits.PrimaryHDU(header=header), fits.ImageHDU(weight, header)]
-        for name in ("T_01.stack.fits", "T_01.stack.weight.fits"):
-            fits.HDUList(hdus).writeto(self.path(name))
+        for name in (".fits", ".weight.fits", ".satmap.fits"):
+            fits.HDUList(hdus).writeto(self.path(f"T_01.stack{name}"))
         fits.writeto(paths[1], weight, header)
         blank = np.zeros((SIZE, SIZE), "f4")
         fits.writeto(self.path_tile, blank, header)
@@ -73,7 +73,7 @@ class SmallTile:
             saturate=SATURATE,
             gain=100.0,
             n_sources=0,
-            stacks=stack_hdus([self.path("T_01.stack.fits")], header, "H", False),
+            stacks=stack_hdus([self.path("T_01.stack.fits")], header, "H"),
         )
         tables = [fits.BinTableHDU(t, name=n) for t, n in tables]
         tables[0].header["PSFWINGR"] = 300.0
@@ -375,13 +375,6 @@ class TestTileFit(unittest.TestCase):
     def test_inputs_are_named(self):
         tile = self.tile
         mix = psfmix.read_mix(tile.path_mix, tile.path_tile)
-        with self.assertRaisesRegex(PipelineValueError, "T.fits: no saturation map"):
-            TileFit(
-                replace(tile.inputs, path_satmap=None),
-                tile.path_background,
-                mix,
-                1,
-            )
         path = tile.path("bad.background.fits")
         with fits.open(tile.path_background) as f:
             f[0].header["FWHMPIX"] = 0.0

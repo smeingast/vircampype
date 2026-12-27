@@ -102,6 +102,7 @@ class Files(unittest.TestCase):
             for path, weight in (
                 (paths[-1], False),
                 (paths[-1].replace(".fits", ".weight.fits"), True),
+                (paths[-1].replace(".fits", ".satmap.fits"), False),
             ):
                 hdul = fits.HDUList([fits.PrimaryHDU(header=header)])
                 for k in keys:
@@ -111,12 +112,12 @@ class Files(unittest.TestCase):
                 hdul.writeto(path)
             models = [fits.PrimaryHDU(), *(_model(SIGMA[k]) for k in keys)]
             fits.HDUList(models).writeto(self.path(f"T_{offset:02d}.stack.psf"))
-        stacks = stack_hdus(paths, header, "H", satmaps=False)
+        stacks = stack_hdus(paths, header, "H")
         self.inputs = PsfInputs(
             band="H",
             path_tile=self.tile,
             path_weight=self.path("T.weight.fits"),
-            path_satmap=None,
+            path_satmap="",
             path_catalog="",
             shape=SHAPE,
             saturate=3e3,

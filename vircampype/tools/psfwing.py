@@ -470,7 +470,7 @@ def measure_wings(inputs: PsfInputs, path_2mass: str) -> list[fits.BinTableHDU]:
     """
     if not inputs.stacks:
         raise PipelineValueError(f"{inputs.path_tile}: no stacks")
-    if None in (inputs.path_satmap, *(s.path_satmap for s in inputs.stacks)):
+    if None in (s.path_satmap for s in inputs.stacks):
         raise PipelineValueError(f"{inputs.path_tile}: no saturation maps given")
     field = _read_field(inputs, path_2mass)
     with named_errors(inputs.path_tile):
