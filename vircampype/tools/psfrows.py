@@ -33,7 +33,7 @@ from vircampype.tools.psffit import (
     read_window,
     window_psf,
 )
-from vircampype.tools.psfinputs import named_errors
+from vircampype.tools.psfinputs import BANDS, named_errors
 
 log = logging.getLogger(__name__)
 
@@ -88,6 +88,11 @@ def read_reference(master, band: str, path_ctab: str) -> Reference:
     path_ctab : str
         Calibrated full catalog of the tile, for its limits.
     """
+    if band not in BANDS:
+        raise PipelineValueError(f"{path_ctab}: band {band} is not one of {BANDS}")
+    catalog = master.setup.phot_reference_catalog
+    if catalog != "2MASS":
+        raise PipelineValueError(f"PSF zero point: reference is {catalog}, not 2MASS")
     limits = tuple(float(v) for v in master.mag_lim(band))
     with named_errors(path_ctab):
         h = fits.getheader(path_ctab, 2)
@@ -98,12 +103,14 @@ def read_reference(master, band: str, path_ctab: str) -> Reference:
             f"{path_ctab}: made with 2MASS limits {cards}, but now they are {limits} "
             f"(setup and {master.path_mag_lo_auto})"
         )
-    table = master.file2table(file_index=0)[0][master.get_purge_index(passband=band)]
-    column = master.translate_passband(band)
-    ra, dec, mag, err = (
-        np.ma.filled(np.ma.asarray(table[c], float), np.nan)
-        for c in (master.key_ra, master.key_dec, column, f"e_{column}")
-    )
+    with named_errors(master.paths_full[0]):
+        table = master.file2table(file_index=0)[0]
+        table = table[master.get_purge_index(passband=band)]
+        column = master.translate_passband(band)
+        ra, dec, mag, err = (
+            np.ma.filled(np.ma.asarray(table[c], float), np.nan)
+            for c in (master.key_ra, master.key_dec, column, f"e_{column}")
+        )
     ok = np.isfinite(ra) & np.isfinite(dec) & np.isfinite(mag)
     sky = SkyCoord(ra[ok], dec[ok], unit="deg")
     return Reference(limits, sky, mag[ok], err[ok])
@@ -223,7 +230,7 @@ def zero_point(
             method="weighted",
         )[0]
     )
-    if abs(zp - mean) > 1e-6:
+    if not abs(zp - mean) <= 1e-6:  # also stops NaN
         raise PipelineError(
             f"{name}: get_zeropoint gives {zp}, the same stars here {mean}"
         )
@@ -293,6 +300,8 @@ def read_sx(path_sources: str, path_ctab: str, header: fits.Header) -> Table:
         raise PipelineValueError(f"{path_sources}: no valid source")
     if not (np.isfinite(t["X"]).all() and np.isfinite(t["Y"]).all()):
         raise PipelineValueError(f"{path_sources}: positions not finite")
+    if len(full) == 0 or not np.isfinite(full).all():
+        raise PipelineValueError(f"{path_ctab}: no sources, or positions not finite")
     dist, i = cKDTree(full).query(np.column_stack([t["X"], t["Y"]]))
     if dist.max() > WCS_PX or len(np.unique(i)) != len(t):
         raise PipelineValueError(
@@ -370,14 +379,28 @@ def assign_sources(sx: Table, cat: Table, fwhm: float) -> np.ndarray:
 # ----------------------------------------------------------------- forced rows
 
 
+def _forced_table(x: np.ndarray, y: np.ndarray, block: int, **values) -> Table:
+    """Forced rows; without ``values`` rows of positions where nothing can be measured."""
+    n = len(x)
+    empty = np.full(n, np.nan)
+    columns = {"VALID": np.zeros(n, bool), "FLUX": empty, "DFLUX": empty, "SNR": empty}
+    columns |= {"RCHI2": empty, "SUPPORT": np.zeros(n), "PSF_FALLBACK": np.zeros(n)}
+    t = Table({"X_TILE": x, "Y_TILE": y, "BLOCK": np.full(n, block, dtype="i4")})
+    for name, v in (columns | values).items():
+        t[name] = v
+    return t
+
+
 def _forced_block(
     b: Block, x: np.ndarray, y: np.ndarray, k_sigma: float, path_images: str
 ) -> Table:
     """Flux of a PSF at fixed tile positions in the core of a block, in a worker."""
     win = read_window(b)
+    if not win.good.any():
+        return _forced_table(x, y, b.number)
     psf, w = window_psf(b, win), win.isig(k_sigma)
     sl = np.s_[b.y0 : b.y0 + SIZE, b.x0 : b.x0 + SIZE]
-    with fits.open(path_images, memmap=True) as f:
+    with named_errors(path_images), fits.open(path_images, memmap=True) as f:
         model, sky = (np.asarray(h.section[sl], "f4") for h in f[:2])
     residual, half = win.image - sky - model, STAMP // 2
     yw, xw = y - b.y0, x - b.x0
@@ -394,19 +417,24 @@ def _forced_block(
 
     r, v = stamps(residual), stamps(w) ** 2
     pp, pr = total(v, p, p), total(v, p, r)
-    t = Table({"X_TILE": x, "Y_TILE": y})
-    t["BLOCK"] = np.full(len(t), b.number, dtype="i4")
     with np.errstate(divide="ignore", invalid="ignore"):
         flux, dflux = pr / pp, 1 / np.sqrt(pp)
         chi2 = total(v, (r - flux[:, None, None] * p) ** 2)
     bad = ~np.isfinite(flux) | ~np.isfinite(dflux)  # no good pixel under the PSF
     flux[bad] = dflux[bad] = np.nan
     support = total(p, v > 0) / p.sum(axis=(1, 2))
-    t["VALID"] = (flux > 0) & (w[i, j] > 0) & (support >= SUPPORT_MIN)
-    t["FLUX"], t["DFLUX"], t["SNR"] = flux, dflux, flux / dflux
-    t["RCHI2"] = chi2 / np.maximum((v > 0).sum(axis=(1, 2)) - 1, 1)
-    t["SUPPORT"], t["PSF_FALLBACK"] = support, psf.fallback(yw, xw)
-    return t
+    return _forced_table(
+        x,
+        y,
+        b.number,
+        VALID=(flux > 0) & (w[i, j] > 0) & (support >= SUPPORT_MIN),
+        FLUX=flux,
+        DFLUX=dflux,
+        SNR=flux / dflux,
+        RCHI2=chi2 / np.maximum((v > 0).sum(axis=(1, 2)) - 1, 1),
+        SUPPORT=support,
+        PSF_FALLBACK=psf.fallback(yw, xw),
+    )
 
 
 def forced_rows(
@@ -420,7 +448,7 @@ def forced_rows(
     fit : TileFit
         The fit of the tile, with its processes running.
     x, y : ndarray
-        Tile positions (px), at least one.
+        Tile positions (px).
     k_sigma : float
         Noise scale of the fit.
     path_images : str
@@ -434,6 +462,12 @@ def forced_rows(
         is under the PSF.
     """
     x, y = np.asarray(x, float), np.asarray(y, float)
+    with named_errors(path_images), fits.open(path_images) as f:
+        shapes = [f[0].shape, f["SKY"].shape]
+        if shapes != [fit.tile.shape] * 2:
+            raise PipelineValueError(f"images of {shapes}, not {fit.tile.shape}")
+    if len(x) == 0:
+        return _forced_table(x, y, 0)
     rows = {b.number: np.flatnonzero(b.in_core(x, y)) for b in fit.blocks}
     if sum(len(k) for k in rows.values()) != len(x):
         raise PipelineValueError(f"{fit.tile.path_tile}: forced positions off the tile")

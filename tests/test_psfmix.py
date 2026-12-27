@@ -73,8 +73,10 @@ def _wings() -> list[fits.BinTableHDU]:
     rows = [(*k, g) for k, g in SCALE.items()]
     scale = Table(rows=rows, names=("OFFSET", "DETECTOR", "G"))
     laws = {o: Table({"R": r, "S": 2e-4 * o * (r / 6) ** -3}) for o in (1, 2)}
+    first = fits.BinTableHDU(scale, name="SCALE")
+    first.header["PSFWINGR"] = 240.0
     return [
-        fits.BinTableHDU(scale, name="SCALE"),
+        first,
         *(fits.BinTableHDU(t, name=f"I_{o}") for o, t in laws.items()),
     ]
 
@@ -139,7 +141,7 @@ class TestKeptFile(Files):
         self.write()
         self.check()
         mix = read_mix(self.mix, self.tile)
-        self.assertEqual(mix.scale, SCALE)
+        self.assertEqual((mix.scale, mix.wing_radius), (SCALE, 240))
         r = np.array([5.0, 50.0, 500.0])
         np.testing.assert_allclose(mix.wings[2](r), 4e-4 * (r / 6) ** -3)
         self.assertEqual(len(mix.stacks), 3)
@@ -179,11 +181,16 @@ class TestKeptFile(Files):
                 f.writeto(self.mix, overwrite=True, checksum=True)
 
         for change, message in (
-            (lambda f: f.pop(f.index_of("I_2")), r"psfmix.fits: wing laws of stacks"),
-            (lambda f: f.pop(f.index_of("SCALE")), "psfmix.fits: needs one SCALE"),
+            (lambda f: f.pop(f.index_of("I_2")), "psfmix.fits: .* laws of stacks"),
+            (lambda f: f.pop(f.index_of("SCALE")), "psfmix.fits: .*needs one SCALE"),
+            (lambda f: f["SCALE"].header.remove("PSFWINGR"), "fits: SCALE: PSFWINGR"),
+            (
+                lambda f: f.append(fits.BinTableHDU(f["I_1"].data, name="I_01")),
+                r"\[I_01\]: second wing law of stack 1",
+            ),
             (
                 lambda f: f.pop(f.index_of("PSF_01_02")),
-                r"\[WEIGHT_01_02\]: .*PSF_01_02",
+                "fits: WEIGHT_01_02: .*PSF_01_02",
             ),
             (lambda f: f.pop(f.index_of("WEIGHT_02_01")), "scales of other detectors"),
             (lambda f: f["WEIGHT_01_01"].header.remove("GAIN"), "_01_01.*GAIN"),
@@ -282,7 +289,7 @@ class TestKeptFile(Files):
         data = fits.getdata(self.tile)
         for header, message in (
             (_header(FILTER="J"), "of T H"),
-            (_header(x0=0.3, FILTER="H"), r"\[WEIGHT_01_01\]"),
+            (_header(x0=0.3, FILTER="H"), "fits: WEIGHT_01_01"),
         ):
             fits.writeto(self.tile, data, header, overwrite=True)
             with self.assertRaisesRegex(PipelineValueError, message):
@@ -307,13 +314,28 @@ class TestKeptFile(Files):
         path = self.path("T_01.stack.psf")
         with fits.open(path, mode="update") as f:
             f[2].header["PSF_SAMP"] = 0.4
-        with self.assertRaisesRegex(PipelineValueError, r"psf\[2\]: PSF_SAMP"):
+        with self.assertRaisesRegex(PipelineValueError, "psf: HDU 2: PSF_SAMP"):
             self.write()
         with fits.open(path, mode="update") as f:
             f[2].header["PSF_SAMP"] = 0.5
             f[1].data["PSF_MASK"][0, 1, 3, 3] = np.nan
-        with self.assertRaisesRegex(PipelineValueError, r"psf\[1\]: .*not finite"):
+        with self.assertRaisesRegex(PipelineValueError, "psf: HDU 1: .*not finite"):
             self.write()
+        for card, value, message in (
+            ("POLDEG1", None, "POLDEG1"),
+            ("POLDEG1", 2, "3 planes for 6 terms"),
+            ("POLSCAL2", 0.0, "POLSCAL2 = 0.0 is not positive"),
+            ("POLNAME1", "X_IMAGE", "expected one XWIN"),
+        ):
+            hdu = _model(1.0)
+            hdu.header[card] = value
+            if value is None:
+                del hdu.header[card]
+            with (
+                self.subTest(message),
+                self.assertRaisesRegex(PipelineValueError, f"^T: .*{message}"),
+            ):
+                psfmix._read_model(hdu, "T")
         with fits.open(path, mode="update") as f:
             del f[2]
         with self.assertRaisesRegex(PipelineValueError, "1 models, other than"):

@@ -31,7 +31,14 @@ from astropy.io import fits
 from scipy.ndimage import distance_transform_edt, spline_filter, spline_filter1d
 
 from vircampype.pipeline.errors import PipelineFileNotFoundError, PipelineValueError
-from vircampype.tools.psfinputs import PsfInputs, StackHdu, named_errors, read_band
+from vircampype.tools.psfinputs import (
+    PsfInputs,
+    StackHdu,
+    named_errors,
+    positive_card,
+    read_band,
+    read_pixels,
+)
 from vircampype.tools.psfmodel import psf_model_at
 from vircampype.tools.psfwing import RNORM, Wing, load_wings
 from vircampype.tools.wcstools import integer_wcs_offset
@@ -66,6 +73,7 @@ class PsfMix:
     models: tuple[tuple[fits.Header, np.ndarray], ...]  # header and PSFEx planes
     wings: dict[int, Wing]  # by offset
     scale: dict[tuple[int, int], float]  # by offset and detector
+    wing_radius: float  # px, the law of the tile is measured to here
 
 
 def _tile_name(path_tile: str) -> str:
@@ -117,6 +125,11 @@ def _read_model(hdu: fits.BinTableHDU, where: str) -> tuple[fits.Header, np.ndar
             raise PipelineValueError(f"planes of shape {planes.shape}")
         if not np.isfinite(planes).all():
             raise PipelineValueError("PSF model not finite")
+        for card in ("POLSCAL1", "POLSCAL2"):
+            positive_card(hdu.header, card, "PSF model")
+        # stops if a card of the polynomial is missing or the planes are not its terms
+        if not np.isfinite(psf_model_at(hdu.header, planes, 1.0, 1.0)).all():
+            raise PipelineValueError("PSF model not finite at the first pixel")
     return hdu.header.copy(), planes
 
 
@@ -145,16 +158,14 @@ def write_mix(
         path_model = os.path.join(folder_models, name)
         if not os.path.isfile(path_model):
             raise PipelineFileNotFoundError(f"{path_model}: no PSF model for {s.path}")
-        with fits.open(path_model) as f:
+        with named_errors(path_model), fits.open(path_model) as f:
             if len(f) - 1 != sum(o.path == s.path for o in inputs.stacks):
-                raise PipelineValueError(
-                    f"{path_model}: {len(f) - 1} models, other than its stack"
-                )
-            _read_model(f[s.hdu], f"{path_model}[{s.hdu}]")
+                raise PipelineValueError(f"{len(f) - 1} models, other than its stack")
+            _read_model(f[s.hdu], f"HDU {s.hdu}")
             models.append(f[s.hdu].copy())
         models[-1].name = f"PSF_{key}"
-        with fits.open(s.path_weight) as f:
-            hdu = _pack_weight(f[s.hdu].data, f"{s.path_weight}[{s.hdu}]")
+        weight = read_pixels(s.path_weight, s.hdu)
+        hdu = _pack_weight(weight, f"{s.path_weight}[{s.hdu}]")
         with named_errors(f"{s.path}[{s.hdu}]"):
             header = fits.getheader(s.path, s.hdu)
             for card in (*WCS_CARDS, "SATURATE", "GAIN"):
@@ -224,7 +235,7 @@ def mix_id(path: str) -> str:
     """Identity of the content of a kept file: SHA-256 of the cards and the data sums of
     its HDUs, without the time stamps, so a file written twice has the same."""
     digest = hashlib.sha256()
-    with fits.open(path, disable_image_compression=True) as f:
+    with named_errors(path), fits.open(path, disable_image_compression=True) as f:
         for h in f:
             cards = [(c.keyword, c.value) for c in h.header.cards]
             digest.update(repr([c for c in cards if c[0] != "CHECKSUM"]).encode())
@@ -235,18 +246,19 @@ def read_mix(path: str, path_tile: str) -> PsfMix:
     """Stack detectors, PSF models and wing laws for the grid of a tile. The pixels of
     the file and of the tile are not tested here: ``check_mix`` must have run before
     (once per step, it reads everything)."""
-    tile, header = _tile_name(path_tile), fits.getheader(path_tile, 0)
+    tile = _tile_name(path_tile)
+    with named_errors(path_tile):
+        header = fits.getheader(path_tile, 0)
     stacks, models = [], []
     with named_errors(path), fits.open(path) as f:
         card, wanted = f[0].header, (tile, read_band(header, tile))
         if (card["TILE"], card["BAND"]) != wanted:
             raise PipelineValueError(f"of {card['TILE']} {card['BAND']}, not {wanted}")
-    with fits.open(path) as f:
         for k, hdu in enumerate(f):
             if not hdu.name.startswith("WEIGHT_"):
                 continue
             h = hdu.header
-            with named_errors(f"{path}[{hdu.name}]"):
+            with named_errors(hdu.name):
                 x0, y0 = integer_wcs_offset(header, h)
                 stack = StackHdu(
                     path=path,
@@ -263,14 +275,15 @@ def read_mix(path: str, path_tile: str) -> PsfMix:
                 )
                 model = f[hdu.name.replace("WEIGHT_", "PSF_")]
             stacks.append(stack)
-            models.append(_read_model(model, f"{path}[{model.name}]"))
-        wings, scale = load_wings(f, path)
+            models.append(_read_model(model, model.name))
+        wings, scale = load_wings(f, "wing laws")
+        radius = positive_card(f["SCALE"].header, "PSFWINGR", "SCALE")
     keys = [(s.offset, s.detector) for s in stacks]
     if not keys or len(set(keys)) != len(keys):
         raise PipelineValueError(f"{path}: needs one weight per stack detector")
     if set(scale) != set(keys):
         raise PipelineValueError(f"{path}: flux scales of other detectors")
-    return PsfMix(tuple(stacks), tuple(models), wings, scale)
+    return PsfMix(tuple(stacks), tuple(models), wings, scale, radius)
 
 
 _OPEN: dict[tuple, fits.HDUList] = {}  # the kept file in use, see _open_weights

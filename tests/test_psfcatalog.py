@@ -309,7 +309,7 @@ class TestCatalog(unittest.TestCase):
         path = f"{files.base}.psf.sources.fits"
         catalog, source = files.build()
         for _ in range(2):  # replaces its own output
-            numbers = ((24.9, 0.0012, 345), 1.14, "a" * 64, source)
+            numbers = ((24.9, 0.0012, 345), 1.14, "a" * 64, 240.0, source)
             write_catalog(path, catalog, files.inputs, 0.01, *numbers)
         self.assertEqual(check_product(path, "SCIENCE.SRCTBL", final=False), [])
         self.assertFalse([f for f in os.listdir(os.path.dirname(path)) if "tmp" in f])
@@ -319,7 +319,11 @@ class TestCatalog(unittest.TestCase):
             h = f[1].header
             expected = {"REFMAGLO": 12.25, "PSFZP": 24.9, "PSFZPERR": 0.0012}
             expected |= {"PSFNZP": 345, "PSFKSIG": 1.14, "PSFMIXID": "a" * 64}
-            expected |= {"ASTRFSRC": "GAIA", "CSCOMMIT": "e648ee9+2 patches"}
+            expected |= {
+                "PSFWINGR": 240,
+                "ASTRFSRC": "GAIA",
+                "CSCOMMIT": "e648ee9+2 patches",
+            }
             expected |= {"PHOTZP": PHOTOMETRY["PHOTZP"]}
             self.assertEqual({k: h[k] for k in expected}, expected)
             for hdu in f:

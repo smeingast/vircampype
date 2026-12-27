@@ -4,6 +4,7 @@ import os
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 from astropy.coordinates import SkyCoord
@@ -12,8 +13,8 @@ from astropy.table import Table
 from astropy.wcs import WCS
 
 from tests.test_psffit import SATSTAR, SmallTile
-from vircampype.pipeline.errors import PipelineValueError
-from vircampype.tools import psfmix, psfrows
+from vircampype.pipeline.errors import PipelineError, PipelineValueError
+from vircampype.tools import psffit, psfmix, psfrows
 from vircampype.tools.psfrows import (
     Reference,
     assign_sources,
@@ -64,6 +65,12 @@ class TestZeroPoint(unittest.TestCase):
         inside = (self.ref.mag >= 12) & (self.ref.mag <= 14.5)
         self.assertLessEqual(n, inside.sum())
         self.assertGreater(n, 0.95 * inside.sum())
+        nan = (np.nan, 0, 0)
+        with (
+            mock.patch.object(psfrows, "get_zeropoint", return_value=nan),
+            self.assertRaisesRegex(PipelineError, "^T: get_zeropoint gives nan"),
+        ):
+            self.fit()
 
     def test_stars_that_do_not_count(self):
         n = self.fit()[2]
@@ -112,6 +119,8 @@ class TestReference(unittest.TestCase):
             key_ra="RAJ2000",
             key_dec="DEJ2000",
             path_mag_lo_auto="lo.json",
+            paths_full=["M.tab"],
+            setup=SimpleNamespace(phot_reference_catalog="2MASS"),
             mag_lim=lambda band: (11.754, 14.5),
             translate_passband=lambda band: "Kmag",
             get_purge_index=lambda passband: np.array([False, True, True]),
@@ -133,6 +142,15 @@ class TestReference(unittest.TestCase):
             self.assertEqual(ref.limits, (11.754, 14.5))
             self.assertEqual((ref.mag.tolist(), ref.err.tolist()), ([13.0], [0.02]))
             self.assertAlmostEqual(ref.sky.ra.deg[0], 2.0)
+            with self.assertRaisesRegex(PipelineValueError, "T.ctab: band Y"):
+                read_reference(master, "Y", path)
+            master.setup.phot_reference_catalog = "UKIDSS"
+            with self.assertRaisesRegex(PipelineValueError, "UKIDSS, not 2MASS"):
+                read_reference(master, "Ks", path)
+            master.setup.phot_reference_catalog = "2MASS"
+            table.rename_column("e_Kmag", "other")
+            with self.assertRaisesRegex(PipelineValueError, "M.tab: .*e_Kmag"):
+                read_reference(master, "Ks", path)
             write(LO=11.5, HI=14.5)
             with self.assertRaisesRegex(PipelineValueError, r"T.ctab: .*lo.json"):
                 read_reference(master, "Ks", path)
@@ -175,6 +193,8 @@ class TestReadSx(unittest.TestCase):
     def test_lists_that_do_not_belong_together(self):
         with self.assertRaisesRegex(PipelineValueError, "ctab: rows do not belong"):
             self.read(self.x + 0.02)
+        with self.assertRaisesRegex(PipelineValueError, "ctab: no sources, or"):
+            self.read(np.where(self.x == 50, np.nan, self.x))
         with self.assertRaisesRegex(PipelineValueError, "ctab: rows do not belong"):
             self.table["RA_ICRS"][1] = self.table["RA_ICRS"][0]
             self.read()
@@ -263,6 +283,16 @@ class TestForcedRows(unittest.TestCase):
             t = forced_rows(fit, x, y, 1.0, images)
             with self.assertRaisesRegex(PipelineValueError, "T.fits: forced positions"):
                 forced_rows(fit, x - 500, y, 1.0, images)
+            none = forced_rows(fit, [], [], 1.0, images)
+            other = tile.path("other.images.fits")
+            hdus[1] = fits.ImageHDU(sky[:-1], name="SKY")
+            fits.HDUList(hdus).writeto(other)
+            with self.assertRaisesRegex(PipelineValueError, "other.images.fits: image"):
+                forced_rows(fit, x, y, 1.0, other)
+            fits.writeto(other, sky, overwrite=True)
+            with self.assertRaisesRegex(PipelineValueError, "other.images.fits: .*SKY"):
+                forced_rows(fit, x, y, 1.0, other)
+        self.assertEqual((len(none), none.dtype), (0, t.dtype))
         np.testing.assert_array_equal(t["X_TILE"], x)
         np.testing.assert_array_equal(t["Y_TILE"], y)
         self.assertEqual(sorted(set(t["BLOCK"])), [0, 1, 100, 101])
@@ -277,6 +307,20 @@ class TestForcedRows(unittest.TestCase):
             self.assertTrue(np.isnan(no_data[name]))
         self.assertFalse(no_data["VALID"] or saturated["VALID"])
         self.assertLess(saturated["SUPPORT"], 0.8)
+
+    def test_window_without_pixels(self):
+        fit = self.tile.fit()
+        psffit._load(fit.tile)
+        block = fit.blocks[0]
+        win = psffit.read_window(block)
+        win.good[:] = False
+        x, y = np.array([5.0, 80.0]), np.array([7.0, 9.0])
+        with mock.patch.object(psfrows, "read_window", return_value=win):
+            t = psfrows._forced_block(block, x, y, 1.0, "")
+        np.testing.assert_array_equal(t["X_TILE"], x)
+        self.assertFalse(t["VALID"].any() or t["SUPPORT"].any())
+        for name in ("FLUX", "DFLUX", "SNR", "RCHI2"):
+            self.assertTrue(np.isnan(t[name]).all())
 
 
 if __name__ == "__main__":

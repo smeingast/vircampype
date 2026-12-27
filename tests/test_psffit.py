@@ -1,8 +1,10 @@
 """Fit of a tile with crowdsource (tools/psffit.py) on a small synthetic tile."""
 
 import os
+import pickle
 import tempfile
 import unittest
+from dataclasses import replace
 from unittest import mock
 
 import numpy as np
@@ -10,7 +12,11 @@ from astropy.io import fits
 from astropy.table import Table
 
 from vircampype.external.crowdsource import crowdsource_base as cb
-from vircampype.pipeline.errors import PipelineError, PipelineValueError
+from vircampype.pipeline.errors import (
+    PipelineError,
+    PipelineFileNotFoundError,
+    PipelineValueError,
+)
 from vircampype.tools import psffit, psfmix
 from vircampype.tools.detection import build_background
 from vircampype.tools.psffit import SIZE, TileFit, make_blocks, read_window, window_psf
@@ -70,6 +76,7 @@ class SmallTile:
             stacks=stack_hdus([self.path("T_01.stack.fits")], header, "H", False),
         )
         tables = [fits.BinTableHDU(t, name=n) for t, n in tables]
+        tables[0].header["PSFWINGR"] = 300.0
         write_mix(self.path_mix, self.inputs, folder, tables)
 
         # stars at least 25 px apart, drawn with the PSF that is fitted later
@@ -228,13 +235,14 @@ class TestTileFit(unittest.TestCase):
 
     def test_failed_blocks_are_named(self):
         with self.tile.fit(1) as fit:
-            jobs = {k: (k, 1) for k in (1, 0, 5, 0)}
             done = []
             with self.assertLogs("vircampype.tools.psffit", "ERROR") as logs:
                 with self.assertRaisesRegex(
                     PipelineError, "T, test: 1 blocks .*: 0000;"
                 ):
-                    for n, result in fit.run(divmod, {k: (1, k) for k in jobs}, "test"):
+                    for n, result in fit.run(
+                        divmod, {k: (1, k) for k in (1, 0, 5)}, "test"
+                    ):
                         done.append((n, result))
             self.assertEqual(sorted(done), [(1, (1, 0)), (5, (0, 1))])
             self.assertIn("ZeroDivisionError", logs.output[0])
@@ -242,6 +250,78 @@ class TestTileFit(unittest.TestCase):
                 PipelineError, "T, test: a worker process died"
             ):
                 list(fit.run(os._exit, {1: (1,)}, "test"))
+            # the pool is broken: now it is submit() that fails
+            with self.assertRaisesRegex(
+                PipelineError, "T, test: a worker process died"
+            ):
+                list(fit.run(divmod, {1: (1, 1)}, "test"))
+
+    def test_output_of_crowdsource_goes_with_an_error(self):
+        @psffit._keep_output()
+        def fail():
+            print("iteration 3")
+            raise PipelineValueError("T: bad")
+
+        with self.assertRaises(PipelineValueError) as caught:
+            fail()
+        error = pickle.loads(pickle.dumps(caught.exception))  # as from a worker
+        self.assertEqual(error.crowdsource_output, "iteration 3\n")
+
+    def window(self) -> tuple[psffit.Block, psffit.Window]:
+        """The first window without any star: the image is the background."""
+        block = self.in_process().blocks[0]
+        win = read_window(block)
+        win.image = win.background.copy()
+        win.good = win.weight > 0
+        win.sat, win.satgrown = np.zeros((2, *win.good.shape), bool)
+        win.satstars = np.zeros((2, 0))
+        return block, win
+
+    def test_window_without_a_star(self):
+        block, win = self.window()
+        cat, model, sky, _ = psffit.fit_window(block, win, window_psf(block, win), 1.0)
+        self.assertEqual(len(cat), 0)
+        self.assertFalse(model.any())
+        self.assertTrue(np.isfinite(sky).all())
+        full = psffit._fit_block(block, 1.0)[0]
+        self.assertEqual(cat.dtype, full.dtype)
+        # and without any noise there is no width
+        with mock.patch.object(psffit, "read_window", return_value=win):
+            self.assertEqual(psffit.noise_width(block), (True, None))
+
+    def test_window_at_the_limit_of_crowdsource(self):
+        block = self.in_process().blocks[0]
+        with (
+            mock.patch.object(psffit, "MAX_STARS", 20),
+            self.assertRaisesRegex(PipelineError, "block 0000: 20 sources or more"),
+        ):
+            psffit._fit_block(block, 1.0)
+
+    def test_inputs_are_named(self):
+        tile = self.tile
+        with self.assertRaisesRegex(PipelineValueError, "T.fits: no saturation map"):
+            TileFit(
+                replace(tile.inputs, path_satmap=None),
+                tile.path_background,
+                tile.path_mix,
+                1,
+            )
+        path = tile.path("bad.background.fits")
+        with fits.open(tile.path_background) as f:
+            f[0].header["FWHMPIX"] = 0.0
+            f.writeto(path)
+        with self.assertRaisesRegex(PipelineValueError, "bad.background.fits: FWHMPIX"):
+            TileFit(tile.inputs, path, tile.path_mix, 1)
+        with self.assertRaisesRegex(PipelineValueError, "PSFWINGR"):
+            other = tile.path("bad.psfmix.fits")
+            with fits.open(tile.path_mix) as f:
+                del f["SCALE"].header["PSFWINGR"]
+                f.writeto(other, checksum=True)
+            TileFit(tile.inputs, tile.path_background, other, 1)
+        fit = self.in_process()
+        psffit._TILE[0] = replace(fit.tile, path_satmap=tile.path("none.fits"))
+        with self.assertRaisesRegex(PipelineFileNotFoundError, "none.fits"):
+            read_window(fit.blocks[0])
 
     def test_kept_file_is_checked(self):
         with fits.open(self.tile.path_tile) as f:

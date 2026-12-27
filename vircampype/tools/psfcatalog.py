@@ -445,6 +445,7 @@ def write_catalog(
     zero_point: tuple[float, float, int],
     k_sigma: float,
     mix_id: str,
+    wing_radius: float,
     floor_source: str,
 ) -> None:
     """
@@ -466,6 +467,8 @@ def write_catalog(
         Noise scale of the fit.
     mix_id : str
         Identity of the kept file.
+    wing_radius : float
+        Radius (px) out to which its wing law of the tile is measured.
     """
     path_ctab = inputs.path_tile.removesuffix(".fits") + ".full.fits.ctab"
     with named_errors(path_ctab):
@@ -478,6 +481,7 @@ def write_catalog(
         ("PSFNZP", n, "Number of stars of PSFZP"),
         ("PSFKSIG", k_sigma, "Noise of the tile in units of its weight map"),
         ("PSFMIXID", mix_id, ""),
+        ("PSFWINGR", wing_radius, "PSF wings measured to this radius (px)"),
         ("CSCOMMIT", CSCOMMIT, "crowdsource version"),
         ("ASTRFSRC", floor_source, "Origin of the astrometric error floor"),
     ]

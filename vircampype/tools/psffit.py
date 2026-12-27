@@ -35,7 +35,12 @@ from scipy import ndimage
 from vircampype.external.crowdsource import crowdsource_base as cb
 from vircampype.pipeline.errors import PipelineError, PipelineValueError
 from vircampype.tools.detection import detection_arrays, model_cutout, read_background
-from vircampype.tools.psfinputs import PsfInputs, named_errors
+from vircampype.tools.psfinputs import (
+    PsfInputs,
+    named_errors,
+    positive_card,
+    read_pixels,
+)
 from vircampype.tools.psfmix import PsfMix, StackPSF, check_mix, read_mix
 from vircampype.tools.psfwing import RNORM, saturated_groups
 
@@ -206,15 +211,14 @@ def read_window(b: Block) -> Window:
     tile = _TILE[0]
     where = f"{tile.path_tile}, block {b.number:04d}"
     sl = np.s_[b.y0 : b.y0 + SIZE, b.x0 : b.x0 + SIZE]
-    pixels = []
-    for path in (tile.path_tile, tile.path_weight, tile.path_satmap):
-        with fits.open(path, memmap=True) as f:
-            pixels.append(np.array(f[0].data[sl], dtype=np.float32))
-    image, weight, satmap = pixels
+    paths = (tile.path_tile, tile.path_weight, tile.path_satmap)
+    image, weight, satmap = (read_pixels(p, 0, sl).astype("f4") for p in paths)
     m, q = model_cutout(tile.path_background, image.shape, b.x0, b.y0, tile.shape)
     if not np.isfinite(m).all():
         raise PipelineValueError(f"{where}: background not finite")
     sigma = detection_arrays(image, weight, m, q, tile.sigfac)[1].astype("f4")
+    if not np.isfinite(sigma[np.isfinite(image) & (weight > 0)]).all():
+        raise PipelineValueError(f"{where}: noise not finite")
     good, sat, grown = _masks(image, weight, satmap, sigma, tile.saturate)
     if (sigma[good] <= 0).any():
         raise PipelineValueError(f"{where}: noise <= 0 on good pixels")
@@ -286,7 +290,7 @@ def _blank_sky(win: Window, fwhm: float) -> np.ndarray:
 
 def noise_width(b: Block) -> tuple[bool, float | None]:
     """(core has good pixels, robust width of the significance image of the first pass on
-    blank sky; None if there is too little of it). The width is that of the half without
+    blank sky; None if there is too little of it or no width). The width is that of the half without
     stars, about the median, so that an offset of the sky does not count as noise."""
     win = read_window(b)
     if not win.good[b.core].any():
@@ -302,7 +306,9 @@ def noise_width(b: Block) -> tuple[bool, float | None]:
     )
     v = v[0][blank]
     med = float(np.median(v))
-    return True, float(np.median(med - v[v < med]) * MAD_FACTOR)
+    low = v[v < med]
+    width = float(np.median(med - low) * MAD_FACTOR) if len(low) else np.nan
+    return True, width if np.isfinite(width) and width > 0 else None
 
 
 # ------------------------------------------------------------------------- fit
@@ -436,6 +442,20 @@ def _catalog(
     return t
 
 
+@contextlib.contextmanager
+def _keep_output() -> Iterator[None]:
+    """What crowdsource prints is thrown away, or goes with an error to the main process,
+    which logs it."""
+    output = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(output):
+            yield
+    except Exception as e:
+        e.crowdsource_output = output.getvalue()
+        raise
+
+
+@_keep_output()
 def fit_window(
     b: Block, win: Window, psf: StackPSF, k_sigma: float
 ) -> tuple[Table, np.ndarray, np.ndarray, dict[str, int]]:
@@ -455,10 +475,7 @@ def fit_window(
     large = ndimage.binary_dilation(win.satgrown, box)
     large |= ndimage.binary_dilation(high, box)
     peak = (win.image - win.background) * w
-    with (
-        crowdsource_hooks(peak, large, blist) as hooks,
-        contextlib.redirect_stdout(io.StringIO()),
-    ):
+    with crowdsource_hooks(peak, large, blist) as hooks:
         res = cb.fit_im(
             win.image.copy(),
             psf,
@@ -474,9 +491,10 @@ def fit_window(
             psfvalsharpcutfac=SHARP_FACTOR,
         )
     stars = res["stars"]
-    if len(stars) > MAX_STARS:
-        raise PipelineError(f"{win.where}: more than {MAX_STARS} sources")
-    if len(hooks.sizes) != len(stars):
+    if len(stars) >= MAX_STARS:  # crowdsource stops looking for more
+        raise PipelineError(f"{win.where}: {MAX_STARS} sources or more")
+    sizes = np.zeros(0, "i4") if hooks.sizes is None else hooks.sizes  # no peak at all
+    if len(sizes) != len(stars):
         raise PipelineError(f"{win.where}: stamp sizes do not belong to the sources")
     sky = np.asarray(res["sky"][0], dtype="f4")
     model = np.asarray(res["model"][0] - res["sky"][0], dtype="f4")
@@ -487,7 +505,7 @@ def fit_window(
         "not_sharp": hooks.not_sharp,
         "masked_peaks": hooks.masked_peaks,
     }
-    return _catalog(b, win, stars, hooks.sizes, w, psf), model, sky, numbers
+    return _catalog(b, win, stars, sizes, w, psf), model, sky, numbers
 
 
 def _fit_block(
@@ -514,7 +532,7 @@ def _one_blas_thread() -> Iterator[None]:
     finally:
         for n, value in before.items():
             if value is None:
-                del os.environ[n]
+                os.environ.pop(n, None)
             else:
                 os.environ[n] = value
 
@@ -538,13 +556,17 @@ class TileFit:
     def __init__(
         self, inputs: PsfInputs, path_background: str, path_mix: str, n_workers: int
     ):
+        if inputs.path_satmap is None:
+            raise PipelineValueError(f"{inputs.path_tile}: no saturation map given")
         check_mix(path_mix, inputs.path_tile, inputs.path_weight)
+        # an error in a worker would only say that it died
+        self.wing_radius = read_mix(path_mix, inputs.path_tile).wing_radius
         background = read_background(path_background, parent_shape=inputs.shape)[0]
         with named_errors(inputs.path_catalog), fits.open(inputs.path_catalog) as f:
             cat = f[2].data
             xy = [np.asarray(cat[k], float) - 1 for k in ("XWIN_IMAGE", "YWIN_IMAGE")]
             flux_max = np.asarray(cat["FLUX_MAX"], "f4")
-        satstars = saturated_groups(fits.getdata(inputs.path_satmap))[:2]
+        satstars = saturated_groups(read_pixels(inputs.path_satmap))[:2]
         self.tile = _Tile(
             name=os.path.basename(inputs.path_tile).removesuffix(".fits"),
             path_tile=inputs.path_tile,
@@ -555,7 +577,7 @@ class TileFit:
             shape=inputs.shape,
             saturate=inputs.saturate,
             sigfac=background["SIGFAC"],
-            fwhm=background["FWHMPIX"],
+            fwhm=positive_card(background, "FWHMPIX", path_background),
             catalog=np.array(xy),
             flux_max=flux_max,
             satstars=np.array(satstars),
@@ -588,22 +610,26 @@ class TileFit:
         """Yields (block number, func(*job)) in the order the jobs finish. All jobs run to
         the end, then an error names those that failed."""
         failed = {}
-        futures = {self._pool.submit(func, *job): n for n, job in jobs.items()}
-        for f in as_completed(futures):
-            n = futures.pop(f)
-            try:
-                result = f.result()
-            except BrokenProcessPool as e:
-                raise PipelineError(
-                    f"{self.tile.name}, {what}: a worker process died (memory?)"
-                ) from e
-            except Exception as e:  # noqa: BLE001  collected and raised below
-                failed[n] = f"{type(e).__name__}: {e}"
-                log.error(
-                    f"{what}, block {n:04d}:\n{''.join(traceback.format_exception(e))}"
-                )
-                continue
-            yield n, result
+        try:
+            futures = {self._pool.submit(func, *job): n for n, job in jobs.items()}
+            for f in as_completed(futures):
+                n = futures.pop(f)
+                try:
+                    result = f.result()
+                except BrokenProcessPool:
+                    raise
+                except Exception as e:  # noqa: BLE001  collected and raised below
+                    failed[n] = f"{type(e).__name__}: {e}"
+                    text = "".join(traceback.format_exception(e))
+                    log.error(f"{what}, block {n:04d}:\n{text}")
+                    output = getattr(e, "crowdsource_output", "")
+                    log.debug(f"{what}, block {n:04d}, crowdsource:\n{output}")
+                    continue
+                yield n, result
+        except BrokenProcessPool as e:
+            raise PipelineError(
+                f"{self.tile.name}, {what}: a worker process died (memory?)"
+            ) from e
         if failed:
             names = ", ".join(f"{n:04d}" for n in sorted(failed))
             raise PipelineError(
@@ -662,7 +688,10 @@ class TileFit:
         cat["RA"], cat["DEC"] = wcs.all_pix2world(cat["X_TILE"], cat["Y_TILE"], 0)
         self._check(cat)
         hdus = [fits.PrimaryHDU(model), fits.ImageHDU(sky, name="SKY")]
-        fits.HDUList(hdus).writeto(path_images, overwrite=True)
+        folder, name = os.path.split(path_images)
+        tmp = os.path.join(folder, f"tmp_{name}")
+        fits.HDUList(hdus).writeto(tmp, overwrite=True)
+        os.replace(tmp, path_images)
         valid = np.asarray(cat["VALID"])
         away = np.asarray(cat["PSF_FALLBACK"])[valid]
         total = {k: sum(q[k] for q in numbers.values()) for k in numbers[min(numbers)]}

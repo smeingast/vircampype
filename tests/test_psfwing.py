@@ -4,6 +4,7 @@ import os
 import tempfile
 import unittest
 from dataclasses import replace
+from unittest import mock
 
 import numpy as np
 from astropy.io import fits
@@ -107,7 +108,8 @@ class TestLoadWings(unittest.TestCase):
         bad[1].columns.change_name("S", "T")
         for tables, message in (
             (self.tables()[1:], "^T: needs one SCALE"),
-            (self.tables(offsets=(1, 2, 2)), "^T: needs one SCALE"),
+            (self.tables(offsets=(1, 2, 2)), r"^T\[I_2\]: second"),
+            (self.tables(offsets=(1, 2, "01")), r"^T\[I_01\]: second"),
             (self.tables(offsets=(1,)), r"^T: wing laws of stacks \[1\]"),
             (self.tables(offsets=(1, 2, 3)), r"^T: wing laws of stacks \[1, 2, 3\]"),
             (self.tables(rows=[(1, 1, 1.0), (1, 1, 1.0)]), r"^T\[SCALE\]: .*twice"),
@@ -235,8 +237,10 @@ class TestMeasureWings(unittest.TestCase):
         self.assertIsNone(near_edge)
 
     def test_law_of_the_tile(self):
-        law = psfwing._tile_law(psfwing._read_field(self.inputs, self.path_2mass))
+        field = psfwing._read_field(self.inputs, self.path_2mass)
+        law, radius = psfwing._tile_law(field)
         self.assertGreater(law.r[-1], 150)
+        self.assertGreaterEqual(radius, 150)
         for r_max, rtol in ((50, 0.012), (100, 0.05)):
             r = law.r[law.r < r_max]
             np.testing.assert_allclose(law(r), self.tile_law(r), rtol=rtol)
@@ -248,6 +252,7 @@ class TestMeasureWings(unittest.TestCase):
         self.assertEqual(sorted(scale), [(1, 1), (1, 2)])
         # flux in 6-30 px: about 0.3 in the tile, between the detectors in the stack
         w = [law.flux(6, 30) for law in self.stack_laws]
+        self.assertGreaterEqual(hdus[0].header["PSFWINGR"], 150)
         t, w_tile = hdus[0].data, hdus[0].header["W_TILE"]
         self.assertAlmostEqual(w_tile, self.tile_law.flux(6, 30), delta=0.003)
         self.assertTrue(w[0] < t["W_STACK"][0] < w[1])
@@ -289,14 +294,23 @@ class TestMeasureWings(unittest.TestCase):
             measure_wings(replace(self.inputs, stacks=stacks), self.path_2mass)
 
     def test_law_not_measured_far_enough(self):
-        # without the stars of H < 7.5 there is no halo to measure
+        # without the stars of H < 7.5 there is no halo to measure: extrapolated
         def faint(hdul):
             hdul[1].data["Hmag"][hdul[1].data["Hmag"] < 7.5] = 12.0
 
         path = self.changed_file(self.path_2mass, faint)
-        with self.assertRaisesRegex(
-            PipelineValueError,
-            r"T.fits: wing law measured only out to [\d.]+ px, not 150",
+        with self.assertLogs("vircampype.tools.psfwing", "WARNING") as logs:
+            hdus = measure_wings(self.inputs, path)
+        radius = hdus[0].header["PSFWINGR"]
+        self.assertTrue(30 <= radius < 150)
+        self.assertRegex(logs.output[0], rf"T.fits: wing law .* to {radius:g} px, ext")
+        law = load_wings(hdus, "T")[0][1]
+        self.assertTrue((np.diff(law(RADII[RADII > 20])) < 0).all())
+        # the flux in 6-30 px sets the scale of every detector
+        message = r"T.fits: wing law measured only out to 27 px, not 30"
+        with (
+            mock.patch.object(psfwing, "_reached", return_value=27.0),
+            self.assertRaisesRegex(PipelineValueError, message),
         ):
             measure_wings(self.inputs, path)
 

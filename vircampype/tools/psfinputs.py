@@ -10,6 +10,7 @@ import contextlib
 import os
 from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 from astropy.io import fits
@@ -23,8 +24,10 @@ __all__ = [
     "PsfInputs",
     "StackHdu",
     "named_errors",
+    "positive_card",
     "psf_inputs",
     "read_band",
+    "read_pixels",
     "stack_hdus",
 ]
 
@@ -84,6 +87,12 @@ def named_errors(where: str) -> Iterator[None]:
         raise PipelineValueError(f"{where}: {e.args[0] if e.args else e}") from e
 
 
+def read_pixels(path: str, hdu: int = 0, part: Any = np.s_[:]) -> np.ndarray:
+    """(Part of) an image, as a copy."""
+    with named_errors(f"{path}[{hdu}]"), fits.open(path, memmap=True) as f:
+        return np.array(f[hdu].data[part])
+
+
 def read_band(header: fits.Header, name: str) -> str:
     """Band from FILTER and/or HIERARCH ESO INS FILT1 NAME (J, H or Ks)."""
     keys = ("FILTER", "HIERARCH ESO INS FILT1 NAME")
@@ -95,7 +104,8 @@ def read_band(header: fits.Header, name: str) -> str:
     return bands.pop()
 
 
-def _positive(header: fits.Header, key: str, name: str) -> float:
+def positive_card(header: fits.Header, key: str, name: str) -> float:
+    """Value of a card that must be a finite positive number."""
     try:
         value = float(header[key])
     except (KeyError, TypeError, ValueError):
@@ -172,8 +182,8 @@ def stack_hdus(
                     x0=x0,
                     y0=y0,
                     shape=(header["NAXIS2"], header["NAXIS1"]),
-                    saturate=_positive(header, "SATURATE", label),
-                    gain=_positive(header, "GAIN", label),
+                    saturate=positive_card(header, "SATURATE", label),
+                    gain=positive_card(header, "GAIN", label),
                 )
             )
     if len({s.offset for s in out}) != len(paths_stacks):
@@ -223,8 +233,8 @@ def psf_inputs(
         path_satmap=path_satmap,
         path_catalog=path_catalog,
         shape=(header["NAXIS2"], header["NAXIS1"]),
-        saturate=_positive(header, "SATURATE", name),
-        gain=_positive(header, "GAIN", name),
+        saturate=positive_card(header, "SATURATE", name),
+        gain=positive_card(header, "GAIN", name),
         n_sources=int(cat_header["NAXIS2"]),
         stacks=stacks,
     )
