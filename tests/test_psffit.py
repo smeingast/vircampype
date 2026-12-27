@@ -1,0 +1,298 @@
+"""Fit of a tile with crowdsource (tools/psffit.py) on a small synthetic tile."""
+
+import os
+import tempfile
+import unittest
+from unittest import mock
+
+import numpy as np
+from astropy.io import fits
+from astropy.table import Table
+
+from vircampype.external.crowdsource import crowdsource_base as cb
+from vircampype.pipeline.errors import PipelineError, PipelineValueError
+from vircampype.tools import psffit, psfmix
+from vircampype.tools.detection import build_background
+from vircampype.tools.psffit import SIZE, TileFit, make_blocks, read_window, window_psf
+from vircampype.tools.psfinputs import PsfInputs, stack_hdus
+from vircampype.tools.psfmix import write_mix
+
+NOISE, SKY = 5.0, 20.0
+SATURATE = 30000.0
+SATSTAR = (700.3, 400.6)  # x, y
+
+
+class SmallTile:
+    """Files of a tile of one window (four blocks) with one stack of the same size."""
+
+    def __init__(self, folder: str):
+        self.folder = folder
+        rng = np.random.default_rng(1)
+        header = fits.Header({"CTYPE1": "RA---TAN", "CTYPE2": "DEC--TAN"})
+        header["CRVAL1"], header["CRVAL2"] = 280.0, -37.0
+        header["CRPIX1"] = header["CRPIX2"] = 600.0
+        header["CUNIT1"] = header["CUNIT2"] = "deg"
+        header["CD1_1"], header["CD1_2"] = 0.0, -9.26e-5
+        header["CD2_1"], header["CD2_2"] = -9.26e-5, 0.0
+        header["FILTER"], header["OFFSET_I"] = "H", 1
+        header["SATURATE"], header["GAIN"], header["GAINREF"] = SATURATE, 100.0, 100.0
+        weight = np.full((SIZE, SIZE), 1 / NOISE**2, "f4")
+        weight[900:930, 200:260] = 0  # no data
+        self.path_tile = self.path("T.fits")
+        self.path_mix = self.path("T.psfmix.fits")
+        self.path_background = self.path("T.background.fits")
+        paths = [self.path_tile, self.path("T.weight.fits"), self.path("T.satmap.fits")]
+
+        # stack and kept file: Gaussian of 1 px, power law wing
+        hdus = [fits.PrimaryHDU(header=header), fits.ImageHDU(weight, header)]
+        for name in ("T_01.stack.fits", "T_01.stack.weight.fits"):
+            fits.HDUList(hdus).writeto(self.path(name))
+        fits.writeto(paths[1], weight, header)
+        blank = np.zeros((SIZE, SIZE), "f4")
+        fits.writeto(self.path_tile, blank, header)
+        fits.HDUList([fits.PrimaryHDU(), self._model()]).writeto(
+            self.path("T_01.stack.psf")
+        )
+        scale = Table(rows=[(1, 1, 1.0)], names=("OFFSET", "DETECTOR", "G"))
+        r = np.geomspace(4, 300, 20)
+        wing = Table({"R": r, "S": 2e-4 * (r / 6) ** -3})
+        tables = [(scale, "SCALE"), (wing, "I_1")]
+        self.inputs = PsfInputs(
+            band="H",
+            path_tile=self.path_tile,
+            path_weight=paths[1],
+            path_satmap=paths[2],
+            path_catalog=self.path("T.full.fits.tab"),
+            shape=(SIZE, SIZE),
+            saturate=SATURATE,
+            gain=100.0,
+            n_sources=0,
+            stacks=stack_hdus([self.path("T_01.stack.fits")], header, "H", False),
+        )
+        tables = [fits.BinTableHDU(t, name=n) for t, n in tables]
+        write_mix(self.path_mix, self.inputs, folder, tables)
+
+        # stars at least 25 px apart, drawn with the PSF that is fitted later
+        grid = np.arange(25, SIZE - 25, 58)
+        x, y = (g.ravel() + rng.uniform(-9, 9, g.size) for g in np.meshgrid(grid, grid))
+        far = np.hypot(x - SATSTAR[0], y - SATSTAR[1]) > 40
+        far &= ~((np.abs(x - 230) < 45) & (np.abs(y - 915) < 30))
+        self.x, self.y = x[far], y[far]
+        self.flux = 10 ** rng.uniform(2.6, 4.8, self.x.size)  # S/N 20 to 3500
+        image = rng.normal(SKY, NOISE, (SIZE + 300, SIZE + 300))
+        mix = psfmix.read_mix(self.path_mix, self.path_tile)
+        psf = psfmix.StackPSF(mix, 0, 0, SIZE, "test")
+        stars = zip(np.r_[self.x, SATSTAR[0]], np.r_[self.y, SATSTAR[1]])
+        for (x0, y0), f in zip(stars, np.r_[self.flux, 1e7]):
+            i, j = round(y0) + 150, round(x0) + 150
+            stamp = psf(y0, x0, stampsz=299)
+            image[i - 149 : i + 150, j - 149 : j + 150] += f * stamp
+        image = image[150:-150, 150:-150].astype("f4")
+        sat = image > SATURATE
+        image[sat] = SATURATE
+        i, j = round(SATSTAR[1]), round(SATSTAR[0])
+        hollow = np.s_[i - 1 : i + 2, j - 1 : j + 2]  # reads low and is not marked
+        image[hollow], sat[hollow] = -500, False
+        image[weight == 0] = np.nan
+        fits.writeto(self.path_tile, image, header, overwrite=True)
+        fits.writeto(paths[2], sat.astype("u1"), header)
+        build_background(*paths, self.path_background, fwhm_px=2.4, sigfac=1.0)
+        cat = Table({"XWIN_IMAGE": self.x + 1, "YWIN_IMAGE": self.y + 1})
+        cat["FLUX_MAX"] = (self.flux * 0.15).astype("f4")
+        hdus = [fits.PrimaryHDU(), fits.BinTableHDU(), fits.BinTableHDU(cat)]
+        fits.HDUList(hdus).writeto(self.inputs.path_catalog)
+        write_mix(self.path_mix, self.inputs, folder, tables)
+
+    @staticmethod
+    def _model() -> fits.BinTableHDU:
+        r2 = (np.mgrid[-24:25, -24:25] ** 2).sum(0) / 4
+        plane = np.exp(-r2 / 2)[None, None]
+        column = fits.Column(
+            name="PSF_MASK", format="2401E", dim="(49,49,1)", array=plane
+        )
+        hdu = fits.BinTableHDU.from_columns([column])
+        cards = {"POLNAXIS": 2, "POLNGRP": 1, "POLDEG1": 0, "PSF_SAMP": 0.5}
+        for k, name in ((1, "XWIN_IMAGE"), (2, "YWIN_IMAGE")):
+            cards |= {f"POLNAME{k}": name, f"POLZERO{k}": 0.0, f"POLSCAL{k}": 1.0}
+        hdu.header.update(cards)
+        return hdu
+
+    def path(self, name: str) -> str:
+        return os.path.join(self.folder, name)
+
+    def fit(self, n_workers: int = 1) -> TileFit:
+        return TileFit(self.inputs, self.path_background, self.path_mix, n_workers)
+
+
+class TestBlocks(unittest.TestCase):
+    def test_cores_cover_the_tile_once(self):
+        shape = (2100, 1500)
+        seen = np.zeros(shape, int)
+        for b in make_blocks(shape):
+            seen[b.on_tile] += 1
+            self.assertTrue(
+                0 <= b.x0 <= shape[1] - SIZE and 0 <= b.y0 <= shape[0] - SIZE
+            )
+            rows, columns = b.core
+            self.assertEqual(rows.stop - rows.start, b.cy1 - b.cy0)
+            self.assertTrue(rows.start >= 0 and columns.stop <= SIZE)
+        self.assertTrue((seen == 1).all())
+        x = np.array([1023.49, 1023.5, 1499.4])
+        inside = [b.in_core(x, np.zeros(3)).tolist() for b in make_blocks(shape)[:2]]
+        self.assertEqual(inside, [[True, False, False], [False, True, True]])
+
+    def test_tile_smaller_than_a_window(self):
+        with self.assertRaisesRegex(PipelineValueError, "smaller than one window"):
+            make_blocks((SIZE - 1, 3000))
+
+
+class TestTileFit(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.addClassCleanup(psfmix._close_weights)
+        cls.tile = SmallTile(tmp.name)
+
+    def in_process(self) -> TileFit:
+        """The worker state in this process."""
+        fit = self.tile.fit()
+        psffit._load(fit.tile)
+        return fit
+
+    def test_window_masks(self):
+        block = self.in_process().blocks[0]
+        win = read_window(block)
+        self.assertFalse(win.good[900:930, 200:260].any())
+        i, j = round(SATSTAR[1]), round(SATSTAR[0])
+        self.assertTrue(win.sat[i, j])  # the hollow core
+        self.assertFalse(win.good[i - 2 : i + 3, j - 2 : j + 3].any())
+        self.assertGreater(win.good.mean(), 0.998)
+        np.testing.assert_allclose(win.satstars[:, 0], SATSTAR, atol=0.5)
+        np.testing.assert_allclose(win.sigma[win.good], NOISE, rtol=0.15)
+
+    def test_fit_of_a_tile(self):
+        results = []
+        for n in (1, 2):
+            path = self.tile.path(f"images_{n}.fits")
+            before = dict(os.environ)
+            with self.tile.fit(n) as fit:
+                k_sigma, blocks = fit.noise()
+                results.append((k_sigma, fit.fit(k_sigma, blocks, path), path))
+            self.assertEqual(dict(os.environ), before)
+        (k_sigma, cat, path), (k_two, cat_two, path_two) = results
+        self.assertAlmostEqual(k_sigma, 1, delta=0.1)
+        self.assertEqual(len(blocks), 4)
+
+        # number of processes: the same bytes
+        self.assertEqual(k_two, k_sigma)
+        self.assertEqual(cat_two.colnames, cat.colnames)
+        for c in cat.colnames:
+            self.assertEqual(np.array(cat_two[c]).tobytes(), np.array(cat[c]).tobytes())
+        with fits.open(path) as f, fits.open(path_two) as g:
+            model, sky = f[0].data, f["SKY"].data
+            np.testing.assert_array_equal(model, g[0].data)
+            np.testing.assert_array_equal(sky, g["SKY"].data)
+
+        # the stars come back with their flux, position and error
+        tile = self.tile
+        valid = cat[cat["VALID"]]
+        d = np.hypot(
+            valid["X_TILE"][:, None] - tile.x, valid["Y_TILE"][:, None] - tile.y
+        )
+        k = d.argmin(axis=0)
+        self.assertEqual(len(set(k)), tile.x.size)
+        others = np.delete(np.asarray(valid["SNR"]), k)  # peaks of the noise
+        self.assertLess(len(others), 20)
+        self.assertLess(others.max(initial=0), 7)
+        self.assertLess(d.min(axis=0).max(), 0.2)
+        found = valid[k]
+        pull = (found["FLUX"] - tile.flux) / found["DFLUX"]
+        self.assertAlmostEqual(np.median(pull), 0, delta=0.4)
+        self.assertAlmostEqual(1.4826 * np.median(np.abs(pull)), 1, delta=0.35)
+        pull = (found["X_TILE"] - tile.x) / found["DX"]  # DX belongs to X
+        self.assertAlmostEqual(1.4826 * np.median(np.abs(pull)), 1, delta=0.4)
+        np.testing.assert_allclose(found["SNR"], found["FLUX"] / found["DFLUX"])
+        self.assertAlmostEqual(np.median(sky), SKY, delta=1)
+        i, j = np.rint(tile.y).astype(int), np.rint(tile.x).astype(int)
+        self.assertGreater(np.corrcoef(model[i, j], tile.flux)[0, 1], 0.95)
+
+        # stamps: bright stars and the saturated one get larger ones
+        self.assertEqual(set(cat["STAMPSZ"]), {19, 59, 299})
+        d = np.hypot(cat["X_TILE"] - SATSTAR[0], cat["Y_TILE"] - SATSTAR[1])
+        star = cat[np.argmin(d)]
+        self.assertLess(d.min(), 0.3)
+        self.assertEqual(star["STAMPSZ"], 299)
+        self.assertFalse(star["VALID"])  # its center is masked
+        self.assertAlmostEqual(star["FLUX"] / 1e7, 1, delta=0.05)
+
+    def test_failed_blocks_are_named(self):
+        with self.tile.fit(1) as fit:
+            jobs = {k: (k, 1) for k in (1, 0, 5, 0)}
+            done = []
+            with self.assertLogs("vircampype.tools.psffit", "ERROR") as logs:
+                with self.assertRaisesRegex(
+                    PipelineError, "T, test: 1 blocks .*: 0000;"
+                ):
+                    for n, result in fit.run(divmod, {k: (1, k) for k in jobs}, "test"):
+                        done.append((n, result))
+            self.assertEqual(sorted(done), [(1, (1, 0)), (5, (0, 1))])
+            self.assertIn("ZeroDivisionError", logs.output[0])
+            with self.assertRaisesRegex(
+                PipelineError, "T, test: a worker process died"
+            ):
+                list(fit.run(os._exit, {1: (1,)}, "test"))
+
+    def test_kept_file_is_checked(self):
+        with fits.open(self.tile.path_tile) as f:
+            data, header = f[0].data.copy(), f[0].header.copy()
+        self.addCleanup(fits.writeto, self.tile.path_tile, data, header, overwrite=True)
+        changed = data.copy()
+        changed[5, 5] += 1
+        fits.writeto(self.tile.path_tile, changed, header, overwrite=True)
+        with self.assertRaisesRegex(PipelineValueError, "made with other pixels"):
+            self.tile.fit()
+
+    def test_stacks_of_another_weight(self):
+        block = self.in_process().blocks[0]
+        win = read_window(block)
+        win.weight = win.weight * 1.02
+        with self.assertRaisesRegex(PipelineValueError, "block 0000: stack weights do"):
+            window_psf(block, win)
+
+    def test_too_few_blocks_with_a_noise_width(self):
+        with self.tile.fit() as fit:
+            res = [(b.number, (True, None)) for b in fit.blocks[:3]]
+            res.append((fit.blocks[3].number, (True, 1.0)))
+            with mock.patch.object(fit, "run", return_value=iter(res)):
+                with self.assertRaisesRegex(
+                    PipelineValueError, "in only 1 of 4 blocks"
+                ):
+                    fit.noise()
+
+
+class TestHooks(unittest.TestCase):
+    def test_functions_are_restored_after_an_error(self):
+        names = ("get_sizes", "peakfind", "psfvalsharpcut")
+        before = [getattr(cb, n) for n in names]
+        peak, large = np.zeros((40, 40)), np.zeros((40, 40), bool)
+        with self.assertRaises(ZeroDivisionError):
+            with psffit.crowdsource_hooks(peak, large, None):
+                self.assertFalse(any(getattr(cb, n) in before for n in names))
+                raise ZeroDivisionError
+        self.assertEqual([getattr(cb, n) for n in names], before)
+
+    def test_stamp_sizes(self):
+        peak, large = np.zeros((60, 60)), np.zeros((60, 60), bool)
+        peak[10, 20], large[30, 30] = 101, True
+        x, y = np.array([10.2, 20.0, 30.0, 50.0]), np.array([19.8, 10.0, 30.0, 50.0])
+        blist = [np.array([53.0, 24.9]), np.array([54.0, 10.0]), np.zeros(2)]
+        with psffit.crowdsource_hooks(peak, large, blist) as hooks:
+            sizes = cb.get_sizes(x, y, None)
+        # 5 px from the listed star is too far, 4.9 px is not
+        self.assertEqual(sizes.tolist(), [59, 299, 299, 19])
+        self.assertIs(hooks.sizes, sizes)
+
+
+if __name__ == "__main__":
+    unittest.main()

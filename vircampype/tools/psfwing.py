@@ -45,7 +45,14 @@ from vircampype.tools.psfinputs import PsfInputs, StackHdu, named_errors
 
 log = logging.getLogger(__name__)
 
-__all__ = ["RNORM", "Wing", "load_wings", "measure_wings", "saturated_stars"]
+__all__ = [
+    "RNORM",
+    "Wing",
+    "load_wings",
+    "measure_wings",
+    "saturated_groups",
+    "saturated_stars",
+]
 
 RNORM = 6.0  # radius of the unit flux (px)
 # fmt: off
@@ -116,11 +123,10 @@ class Wing:
         return float((2 * np.pi * r * self(r) * 0.02).sum())
 
 
-def saturated_stars(
-    satmap: np.ndarray, header: fits.Header, path_2mass: str, column: str = "Hmag"
-) -> Table:
-    """Connected groups of saturated pixels: x, y, npix, and H_2MASS, the magnitude
-    ``column`` of the brightest star of the 2MASS master within 9 px (NaN if none)."""
+def saturated_groups(
+    satmap: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Centers x, y and number of pixels of the connected groups of saturated pixels."""
     sat = satmap > 0
     lab, n = ndimage.label(sat, structure=np.ones((3, 3)))
     ys, xs = np.nonzero(sat)
@@ -128,6 +134,15 @@ def saturated_stars(
     npix = np.bincount(ids, minlength=n + 1)[1:]
     x = np.bincount(ids, xs, minlength=n + 1)[1:] / npix
     y = np.bincount(ids, ys, minlength=n + 1)[1:] / npix
+    return x, y, npix
+
+
+def saturated_stars(
+    satmap: np.ndarray, header: fits.Header, path_2mass: str, column: str = "Hmag"
+) -> Table:
+    """The groups of saturated pixels (x, y, npix), and H_2MASS, the magnitude ``column``
+    of the brightest star of the 2MASS master within 9 px (NaN if none)."""
+    x, y, npix = saturated_groups(satmap)
     with named_errors(path_2mass):
         ref = fits.getdata(path_2mass, 1)
         ra, dec, hmag = (ref[c] for c in ("RAJ2000", "DEJ2000", column))
