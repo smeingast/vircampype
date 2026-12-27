@@ -22,6 +22,7 @@ from astropy.table import Table, vstack
 from astropy.wcs import WCS, FITSFixedWarning
 from scipy.spatial import cKDTree
 
+from vircampype.external.crowdsource import crowdsource_base as cb
 from vircampype.pipeline.errors import PipelineError, PipelineValueError
 from vircampype.tools.photometry import get_zeropoint
 from vircampype.tools.psffit import (
@@ -29,6 +30,7 @@ from vircampype.tools.psffit import (
     SUPPORT_MIN,
     Block,
     TileFit,
+    keep_output,
     read_window,
     window_psf,
 )
@@ -59,6 +61,7 @@ POSITION_ERRORS = ("RAERR", "DECERR", "RADECCORR", "ERRMAJ", "ERRMIN", "ERRPA")
 WCS_PX = 0.01  # largest offset between the SX list and the full catalog
 MAG_NONE = 90  # SExtractor writes 99 for a magnitude it could not measure
 STAMP = 19  # px, of a forced fit, as for faint sources in the fit
+STATISTICS = ("RCHI2", "FRACFLUX", "SPREAD_MODEL", "DSPREAD_MODEL")  # of crowdsource
 
 
 # ------------------------------------------------------------------ zero point
@@ -386,13 +389,15 @@ def _forced_table(x: np.ndarray, y: np.ndarray, block: int, **values) -> Table:
     n = len(x)
     empty = np.full(n, np.nan)
     columns = {"VALID": np.zeros(n, bool), "FLUX": empty, "DFLUX": empty, "SNR": empty}
-    columns |= {"RCHI2": empty, "SUPPORT": np.zeros(n), "PSF_FALLBACK": np.zeros(n)}
+    columns |= {"SUPPORT": np.zeros(n), "PSF_FALLBACK": np.zeros(n)}
+    columns |= dict.fromkeys(STATISTICS, empty)
     t = Table({"X_TILE": x, "Y_TILE": y, "BLOCK": np.full(n, block, dtype="i4")})
     for name, v in (columns | values).items():
         t[name] = v
     return t
 
 
+@keep_output()
 def _forced_block(
     b: Block, x: np.ndarray, y: np.ndarray, k_sigma: float, path_images: str
 ) -> Table:
@@ -417,12 +422,23 @@ def _forced_block(
     def total(*factors: np.ndarray) -> np.ndarray:
         return np.prod(factors, axis=0).sum(axis=(1, 2))
 
-    r, v = stamps(residual), stamps(w) ** 2
+    r, ws = stamps(residual), stamps(w)
+    v = ws**2
     pp, pr = total(v, p, p), total(v, p, r)
     with np.errstate(divide="ignore", invalid="ignore"):
         flux, dflux = pr / pp, 1 / np.sqrt(pp)
-        chi2 = total(v, (r - flux[:, None, None] * p) ** 2)
     bad = ~np.isfinite(flux) | ~np.isfinite(dflux)  # no good pixel under the PSF
+    # numbers of the source as crowdsource makes them at the end of a fit; the light of
+    # the source is still in the residual, its neighbors are not
+    fitted = np.where(bad, 0, flux)
+    star = fitted[:, None, None] * p
+    stats = cb.compute_stats(
+        yw - i, xw - j, (r, stamps(win.image - sky), star, ws, star), fitted
+    )
+    stats = {
+        c: np.where(bad, np.nan, np.asarray(stats[f"{c.lower()}_b0"], float))
+        for c in STATISTICS
+    }
     flux[bad] = dflux[bad] = np.nan
     support = total(p, v > 0) / p.sum(axis=(1, 2))
     return _forced_table(
@@ -433,9 +449,9 @@ def _forced_block(
         FLUX=flux,
         DFLUX=dflux,
         SNR=flux / dflux,
-        RCHI2=chi2 / np.maximum((v > 0).sum(axis=(1, 2)) - 1, 1),
         SUPPORT=support,
         PSF_FALLBACK=psf.fallback(yw, xw),
+        **stats,
     )
 
 
@@ -459,9 +475,9 @@ def forced_rows(
     Returns
     -------
     Table
-        X_TILE, Y_TILE, BLOCK, VALID, FLUX, DFLUX, SNR, RCHI2, SUPPORT, PSF_FALLBACK, one
-        row per position in the order given; FLUX and DFLUX are NaN where no good pixel
-        is under the PSF.
+        X_TILE, Y_TILE, BLOCK, VALID, FLUX, DFLUX, SNR, SUPPORT, PSF_FALLBACK and
+        STATISTICS, one row per position in the order given; fluxes and statistics are
+        NaN where no good pixel is under the PSF.
     """
     x, y = np.asarray(x, float), np.asarray(y, float)
     with named_errors(path_images), fits.open(path_images) as f:

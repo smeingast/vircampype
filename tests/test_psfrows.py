@@ -311,10 +311,30 @@ class TestForcedRows(unittest.TestCase):
         self.assertTrue(stars["VALID"].all())
         np.testing.assert_allclose(stars["SUPPORT"], 1)
         self.assertAlmostEqual(np.median(stars["RCHI2"]), 1, delta=0.2)
-        for name in ("FLUX", "DFLUX", "SNR"):
+        np.testing.assert_allclose(
+            stars["FRACFLUX"], 1, rtol=1e-6
+        )  # nothing else there
+        pull = stars["SPREAD_MODEL"] / stars["DSPREAD_MODEL"]
+        self.assertLess(abs(np.median(pull)), 0.4)
+        self.assertAlmostEqual(1.4826 * np.median(np.abs(pull)), 1, delta=0.35)
+        for name in ("FLUX", "DFLUX", "SNR", *psfrows.STATISTICS):
             self.assertTrue(np.isnan(no_data[name]))
         self.assertFalse(no_data["VALID"] or saturated["VALID"])
         self.assertLess(saturated["SUPPORT"], 0.8)
+
+    def test_share_of_the_light(self):
+        """Two thirds of all light belong to sources of the fit."""
+        tile, images = self.tile, self.tile.path("share.images.fits")
+        sky = np.full(tile.inputs.shape, 20.0, "f4")
+        model = np.nan_to_num(fits.getdata(tile.inputs.path_tile) - sky) * 2 / 3
+        hdus = [fits.PrimaryHDU(model.astype("f4")), fits.ImageHDU(sky, name="SKY")]
+        fits.HDUList(hdus).writeto(images)
+        fit = tile.fit()
+        psffit._load(fit.tile)
+        block = fit.blocks[0]
+        k = np.flatnonzero(block.in_core(tile.x, tile.y))[:20]
+        t = psfrows._forced_block(block, tile.x[k], tile.y[k], 1.0, images)
+        np.testing.assert_allclose(t["FRACFLUX"], 1 / 3, rtol=1e-4)
 
     def test_window_without_pixels(self):
         fit = self.tile.fit()
@@ -327,7 +347,7 @@ class TestForcedRows(unittest.TestCase):
             t = psfrows._forced_block(block, x, y, 1.0, "")
         np.testing.assert_array_equal(t["X_TILE"], x)
         self.assertFalse(t["VALID"].any() or t["SUPPORT"].any())
-        for name in ("FLUX", "DFLUX", "SNR", "RCHI2"):
+        for name in ("FLUX", "DFLUX", "SNR", *psfrows.STATISTICS):
             self.assertTrue(np.isnan(t[name]).all())
 
 

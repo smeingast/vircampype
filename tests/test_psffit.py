@@ -284,7 +284,7 @@ class TestTileFit(unittest.TestCase):
                 list(fit.run(divmod, {1: (1, 1)}, "test"))
 
     def test_output_of_crowdsource_goes_with_an_error(self):
-        @psffit._keep_output()
+        @psffit.keep_output()
         def fail():
             print("iteration 3")
             raise PipelineValueError("T: bad")

@@ -54,6 +54,7 @@ __all__ = [
     "SUPPORT_MIN",
     "Block",
     "TileFit",
+    "keep_output",
     "make_blocks",
     "read_window",
     "window_psf",
@@ -447,7 +448,7 @@ def _catalog(
 
 
 @contextlib.contextmanager
-def _keep_output() -> Iterator[None]:
+def keep_output() -> Iterator[None]:
     """What crowdsource prints is thrown away, or goes with an error to the main process,
     which logs it."""
     output = io.StringIO()
@@ -459,7 +460,7 @@ def _keep_output() -> Iterator[None]:
         raise
 
 
-@_keep_output()
+@keep_output()
 def fit_window(
     b: Block, win: Window, psf: StackPSF, k_sigma: float
 ) -> tuple[Table, np.ndarray, np.ndarray, dict[str, int]]:

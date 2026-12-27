@@ -22,6 +22,7 @@ from vircampype.tools.psfcatalog import (
     write_catalog,
 )
 from vircampype.tools.psfinputs import PsfInputs, pixel_scale
+from vircampype.tools.psfrows import STATISTICS
 from vircampype.tools.sdpcheck import check_product
 from vircampype.tools.tabletools import SOURCE_COLUMNS
 
@@ -124,7 +125,9 @@ class Files:
         t["DFLUX"] = [10.0, 10.0, 10.0, 10.0, np.inf, 10.0, 10.0]
         t["DX"] = np.array([0.05, 0.05, 0.2, 0.2, 1e20, 0.05, 0.05], "f4")
         t["DY"] = np.array([0.01, 0.01, 0.2, 0.2, 1e20, 0.01, 0.01], "f4")
-        t["SUPPORT"] = 1.0
+        t["SUPPORT"] = [1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0]
+        for c in STATISTICS:
+            t[c] = np.array([0.5, 0.25, 1, 1, 0, 1, 1], "f4")  # 0: not measured
         t["SX_ROW"] = [0, 1, -1, -1, -1, -1, -1]
         t["SX_MATCH"] = np.array([1, 2, 0, 0, 0, 0, 0], "i2")
         return t
@@ -133,6 +136,8 @@ class Files:
         t = Table({"X_TILE": self.sx_x[added], "Y_TILE": self.sx_y[added]})
         t["BLOCK"] = np.zeros(len(added), "i4")
         t["VALID"], t["FLUX"], t["DFLUX"], t["SUPPORT"] = True, 1e3, 10.0, 0.9
+        for c in STATISTICS:
+            t[c] = np.arange(len(added)) + 2.0
         return t
 
     def build(self, rows: Table | None = None, floor: float = 0.01):
@@ -198,6 +203,9 @@ class TestCatalog(unittest.TestCase):
         for c in ("SNR", "MAGERR", "RAERR", "DECERR", "RADECCORR", "ERRMAJ", "ERRPA"):
             self.assertTrue(np.isnan(t[c][4]), c)
         self.assertEqual(np.isnan(t["RAERR"]).sum(), 1)
+        for c in ("FRACFLUX", "RCHI2", "SPREAD_MODEL", "SPREADERR"):
+            expected = [0.5, 0.25, 1, 1, np.nan, 1, 1, 2, 3]
+            np.testing.assert_array_equal(np.asarray(t[c]), expected, c)
         # forced rows: everything of the position from SX
         np.testing.assert_allclose(t["RA_ICRS"][7:], self.files.sx["RA"][2:])
         for c in ("RAERR", "DECERR", "RADECCORR", "ERRMAJ", "ERRMIN", "ERRPA"):

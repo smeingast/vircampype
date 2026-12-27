@@ -24,7 +24,7 @@ from vircampype.fits.tables.sextractor import _sample_statistics_grid
 from vircampype.pipeline.errors import PipelineValueError
 from vircampype.tools.miscellaneous import skycoord2visionsid
 from vircampype.tools.psfinputs import PsfInputs, named_errors, pixel_scale, replacing
-from vircampype.tools.psfrows import FLUX_SCALE, _wcs, magnitude
+from vircampype.tools.psfrows import FLUX_SCALE, STATISTICS, _wcs, magnitude
 from vircampype.tools.tabletools import SOURCE_COLUMNS, write_source_list
 
 log = logging.getLogger(__name__)
@@ -112,6 +112,31 @@ PSF_COLUMNS = (
         "stat.value",
         "Share of the PSF (19 x 19 px) on usable pixels",
         "F6.3",
+    ),
+    (
+        "FRACFLUX",
+        "E",
+        "",
+        "phot.flux;arith.ratio",
+        "Share of the light under the PSF that is of this source",
+        "F7.4",
+    ),
+    ("RCHI2", "E", "", "stat.fit.chi2", "Reduced chi2, weighted with the PSF", "F9.3"),
+    (
+        "SPREAD_MODEL",
+        "E",
+        "",
+        "src.morph.param",
+        "Star/galaxy measure: 0 = star, > 0 = extended",
+        "F8.5",
+    ),
+    (
+        "SPREADERR",
+        "E",
+        "",
+        "stat.error;src.morph.param",
+        "Error of SPREAD_MODEL",
+        "F8.5",
     ),
     _like_sx("MJD"),
     _like_sx("EXPTIME"),
@@ -438,6 +463,10 @@ def build_catalog(
     total = np.asarray(sx["MAG_TOTAL"])[row]
     out["SX_MAGTOT"] = np.where(has, total, np.nan).astype("f4")
     out["SUPPORT"] = np.asarray(rows["SUPPORT"], "f4")
+    measured = out["SUPPORT"] > 0  # else crowdsource writes 0
+    for c in STATISTICS:
+        v = np.where(measured, np.asarray(rows[c], float), np.nan)
+        out["SPREADERR" if c == "DSPREAD_MODEL" else c] = v.astype("f4")
     out["MJD"], exptime = _epochs(inputs, ra, dec)
     out["EXPTIME"] = exptime.astype("f4")
     out["SURVEY"] = np.full(len(out), survey, dtype="U10")
