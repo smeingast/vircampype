@@ -1495,10 +1495,13 @@ def detections_to_sources(
 
 
 def source_list_hdu(
-    sources: QTable, passband: str, extname: str = "HDU01"
+    sources: QTable,
+    passband: str,
+    extname: str = "HDU01",
+    columns: tuple[tuple, ...] = SOURCE_COLUMNS,
 ) -> fits.BinTableHDU:
     """
-    Build the binary table of a source list from ``SOURCE_COLUMNS``.
+    Build the binary table of a source list.
 
     Parameters
     ----------
@@ -1508,6 +1511,8 @@ def source_list_hdu(
         Passband of the tile (J, H or Ks); sets the band of the MAG/MAGERR UCDs.
     extname : str, optional
         EXTNAME of the table (HDU01, HDU02, ... for the data arrays of the image).
+    columns : tuple[tuple, ...], optional
+        Columns to write, laid out as ``SOURCE_COLUMNS``.
 
     Returns
     -------
@@ -1530,14 +1535,14 @@ def source_list_hdu(
 
     dtypes = {"D": np.float64, "E": np.float32, "I": np.int16, "K": np.int64}
     dtypes |= {"L": bool, "A": str}
-    columns = []
-    for name, tform, _, _, _, _ in SOURCE_COLUMNS:
+    fits_columns = []
+    for name, tform, _, _, _, _ in columns:
         values = np.asarray(getattr(sources[name], "value", sources[name]))
         array = values.astype(dtypes[tform[-1]])
-        columns.append(fits.Column(name=name, format=tform, array=array))
-    hdu = fits.BinTableHDU.from_columns(columns, name=extname)
+        fits_columns.append(fits.Column(name=name, format=tform, array=array))
+    hdu = fits.BinTableHDU.from_columns(fits_columns, name=extname)
 
-    for index, (_, _, unit, ucd, comment, disp) in enumerate(SOURCE_COLUMNS, 1):
+    for index, (_, _, unit, ucd, comment, disp) in enumerate(columns, 1):
         hdu.header[f"TUNIT{index}"] = unit
         hdu.header[f"TUCD{index}"] = ucd.replace("{band}", band)
         hdu.header[f"TCOMM{index}"] = comment
@@ -1555,6 +1560,7 @@ def write_source_list(
     primary_cards=(),
     table_cards=(),
     data_headers: list[fits.Header] | None = None,
+    columns: tuple[tuple, ...] = SOURCE_COLUMNS,
 ) -> None:
     """
     Write a source list in the SCIENCE.SRCTBL layout (plan §2.4, ESO §9.2).
@@ -1586,6 +1592,8 @@ def write_source_list(
     data_headers : list[fits.Header] | None, optional
         Image header of each data array, matching *sources*; None for an image
         whose primary holds the data (``[image_header]``).
+    columns : tuple[tuple, ...], optional
+        See :func:`source_list_hdu`.
 
     Raises
     ------
@@ -1619,7 +1627,9 @@ def write_source_list(
     hdul = fits.HDUList([fits.PrimaryHDU(header=primary)])
     phot_keys = ("PHOTSYS", "PHOTZP", "PHOTZPER", "ABMAGLIM", "ABMAGSAT")
     for index, (table_sources, header) in enumerate(zip(sources, data_headers), 1):
-        table = source_list_hdu(table_sources, passband, extname=f"HDU{index:02d}")
+        table = source_list_hdu(
+            table_sources, passband, extname=f"HDU{index:02d}", columns=columns
+        )
         for key in phot_keys + ("PSF_FWHM", "ELLIPTIC"):
             if key not in header:
                 raise PipelineValueError(
