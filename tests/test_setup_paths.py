@@ -45,6 +45,17 @@ class TestLocalCacheRouting(unittest.TestCase):
         for key in ("processed_basic", "processed_final", "illumcorr", "resampled"):
             self.assertTrue(setup.folders[key].startswith(setup.path_pype), msg=key)
 
+    def test_psf_photometry_files(self):
+        """PSF file and catalog next to the tile, the images with the temporaries."""
+        setup = make_test_setup(self._tmp.name)
+        base = setup.path_coadd.removesuffix(".fits")
+        self.assertEqual(setup.path_coadd_psfmix, f"{base}.psfmix.fits")
+        self.assertEqual(setup.path_coadd_psf_sources, f"{base}.psf.sources.fits")
+        self.assertEqual(
+            os.path.dirname(setup.path_coadd_psf_images),
+            os.path.dirname(setup.path_coadd_det_rms),
+        )
+
 
 class TestGaiaPaths(unittest.TestCase):
     """local_gaia_catalog is the Gaia DR4 full_tables directory; the SCAMP header

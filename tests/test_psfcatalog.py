@@ -10,7 +10,7 @@ from astropy.table import Table
 from astropy.wcs import WCS
 
 from tests.test_sdpcheck import PHOTOMETRY, RAW_FILES, _observation, _prov
-from vircampype.pipeline.errors import PipelineValueError
+from vircampype.pipeline.errors import PipelineFileNotFoundError, PipelineValueError
 from vircampype.tools import psfcatalog
 from vircampype.tools.psfcatalog import (
     PSF_COLUMNS,
@@ -282,7 +282,7 @@ class TestCatalog(unittest.TestCase):
             with fits.open(path, mode="update") as f:
                 change(f)
             with self.assertRaisesRegex(PipelineValueError, "stats: not made from"):
-                psfcatalog._read_stats(f"{files.base}.full.fits.ctab")
+                psfcatalog.read_statistics(f"{files.base}.full.fits.ctab")
 
     def test_rows_that_cannot_be_published(self):
         added = np.array([2, 3])
@@ -333,6 +333,48 @@ class TestCatalog(unittest.TestCase):
                 self.assertEqual(cards, [name, tform, comment])
                 a, b = np.asarray(f[1].data[name]), np.asarray(catalog[name])
                 np.testing.assert_array_equal(a, b, name)
+
+    def test_refresh(self):
+        """Another floor: as if written with it, however often; back: the first file."""
+        files, tile = self.files, self.files.inputs.path_tile
+        path, other = (f"{files.base}.{k}.fits" for k in ("psf.sources", "other"))
+        numbers = ((24.9, 0.0012, 345), 1.14, "a" * 64, 240.0, "GAIA")
+        rows = files.fitted()
+        rows["FLUX"][2] = 72.0  # S/N 6.34: GOOD with the floor 0.01, not with 0.07
+        added = np.array([2, 3])
+        rows = join_rows(rows, files.forced(added), files.sx, added)
+
+        files.write_catalogs()
+
+        def write(name, floor):
+            args = (rows, files.sx, files.inputs, 24.9, floor, "VISIONS")
+            catalog = build_catalog(*args)[0]
+            write_catalog(name, catalog, files.inputs, floor, *numbers)
+
+        def content(name):
+            with open(name, "rb") as f:
+                return f.read()
+
+        def set_photzper(value):
+            with fits.open(tile, mode="update") as f:
+                f[0].header["PHOTZPER"] = value
+
+        write(path, 0.01)
+        first, photzper = content(path), fits.getheader(tile)["PHOTZPER"]
+        good = fits.getdata(path, 1)["GOOD"].sum()
+        set_photzper(0.0123)
+        write(other, 0.07)
+        for _ in range(2):
+            psfcatalog.refresh_catalog(path, tile, 0.07)
+            self.assertEqual(content(path), content(other))
+        self.assertEqual(fits.getdata(path, 1)["GOOD"].sum(), good - 1)
+        self.assertEqual(fits.getheader(path, 1)["PHOTZPER"], 0.0123)
+        self.assertEqual(fits.getheader(path)["PHOTIERR"], 0.07)
+        set_photzper(photzper)
+        psfcatalog.refresh_catalog(path, tile, 0.01)
+        self.assertEqual(content(path), first)
+        with self.assertRaisesRegex(PipelineFileNotFoundError, "none.fits"):
+            psfcatalog.refresh_catalog(f"{files.base}.none.fits", tile, 0.01)
 
     def test_columns_shared_with_the_sextractor_list(self):
         """Same name, same type and unit."""

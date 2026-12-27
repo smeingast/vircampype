@@ -170,9 +170,8 @@ class TestPipelineStatus(unittest.TestCase):
                 "statistics_pawprints",
                 "classification_pawprints",
                 "public_catalog_pawprints",
-                "qc_summary",
-                "archive",
-            },
+            }
+            | set(_TAIL),
         )
         status = self._all_true()
         status.reset_from("pawprints")
@@ -195,9 +194,8 @@ class TestPipelineStatus(unittest.TestCase):
                 "statistics_stacks",
                 "classification_stacks",
                 "public_catalog_stacks",
-                "qc_summary",
-                "archive",
-            },
+            }
+            | set(_TAIL),
         )
 
     def test_reset_from_tile_branch(self):
@@ -206,6 +204,19 @@ class TestPipelineStatus(unittest.TestCase):
         self.assertEqual(self._false_names(status), set(_TILE_STEPS) | set(_TAIL))
         self.assertFalse(status.exposure_map)
         self.assertFalse(status.public_catalog)
+
+    def test_reset_from_psf_photometry(self):
+        """Any step before clears both PSF steps; the catalog can be made again alone."""
+        psf = {"psf_mix_tile", "psf_photometry_tile"}
+        for step in ("stacks", "psf_models_stacks", "tile", "public_catalog"):
+            status = self._all_true()
+            status.reset_from(step)
+            self.assertLessEqual(psf, self._false_names(status), step)
+        status = self._all_true()
+        status.reset_from("psf_photometry_tile")
+        self.assertEqual(
+            self._false_names(status), {"psf_photometry_tile", "qc_summary", "archive"}
+        )
 
     def test_reset_from_tail(self):
         status = self._all_true()

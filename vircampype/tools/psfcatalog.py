@@ -197,7 +197,7 @@ def magnitude_errors(snr: np.ndarray, floor: float) -> tuple[np.ndarray, np.ndar
     return err, ok & (np.nan_to_num(err, nan=np.inf) <= MAG_SNR / GOOD_SNR)
 
 
-def _read_stats(path_ctab: str) -> tuple[fits.FITS_rec, fits.FITS_rec, str]:
+def read_statistics(path_ctab: str) -> tuple[fits.FITS_rec, fits.FITS_rec, str]:
     """Rows of the full catalog, of its statistics table, and the origin of the
     astrometric floor. The two must belong together."""
     path = f"{path_ctab}.stats"
@@ -369,7 +369,7 @@ def build_catalog(
     """
     name = os.path.basename(inputs.path_tile)
     path_ctab = inputs.path_tile.removesuffix(".fits") + ".full.fits.ctab"
-    cat, stats, source = _read_stats(path_ctab)
+    cat, stats, source = read_statistics(path_ctab)
     ra, dec = (np.asarray(rows[c], float) for c in ("RA", "DEC"))
     if not (np.isfinite(ra).all() and np.isfinite(dec).all()):
         raise PipelineValueError(f"{name}: rows without a position")
@@ -500,3 +500,37 @@ def write_catalog(
     )
     os.replace(tmp, path)
     log.info(f"Written: {path}")
+
+
+def refresh_catalog(path: str, path_tile: str, floor: float) -> None:
+    """
+    Bring the error model of a finished catalog up to date for another photometric error
+    floor: PHOTIERR, PHOTZPER (as in the tile header), MAGERR and GOOD. All else stays.
+    MAGERR and GOOD come from the column SNR, so that a repeated refresh gives the same.
+
+    Parameters
+    ----------
+    path : str
+        Catalog, replaced under the same name.
+    path_tile : str
+        Tile image, with its new photometric cards.
+    floor : float
+        Photometric error floor (mag).
+    """
+    with named_errors(path_tile):
+        header = fits.getheader(path_tile)
+        photzper = header["PHOTZPER"], header.comments["PHOTZPER"]
+    tmp = os.path.join(os.path.dirname(path), f"tmp_{os.path.basename(path)}")
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    with named_errors(path), fits.open(path, memmap=False) as hdul:
+        hdul[0].header["PHOTIERR"] = round(float(floor), 4)
+        hdul[1].header["PHOTZPER"] = photzper
+        data = hdul[1].data
+        err, reached = magnitude_errors(data["SNR"], floor)
+        data["MAGERR"] = err.astype("f4")
+        data["GOOD"] = data["VALID"] & (data["ORIGIN"] == 0) & reached
+        n = int(data["GOOD"].sum())
+        hdul.writeto(tmp)
+    os.replace(tmp, path)
+    log.info(f"Refreshed: {path}, floor {floor:g} mag, {n} good rows")

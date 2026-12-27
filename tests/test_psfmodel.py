@@ -273,13 +273,16 @@ class TestPlots(unittest.TestCase):
 
 
 class TestSetupSwitch(unittest.TestCase):
-    def test_needs_stacks_and_tile(self):
+    def test_needs_tile(self):
         from tests.test_cube import make_test_setup
 
         with tempfile.TemporaryDirectory() as d:
-            with self.assertRaisesRegex(PipelineValueError, "build_stacks"):
-                make_test_setup(d, build_psf_photometry=True, build_stacks=False)
-            setup = make_test_setup(d, build_psf_photometry=True, build_stacks=True)
+            with self.assertRaisesRegex(PipelineValueError, "needs build_tile"):
+                make_test_setup(d, build_psf_photometry=True, build_tile=False)
+            for stacks in (True, False):  # without: the kept file of an earlier run
+                setup = make_test_setup(
+                    d, build_psf_photometry=True, build_stacks=stacks
+                )
             self.assertTrue(setup.folders["psf"].endswith("processing/psf/"))
 
 

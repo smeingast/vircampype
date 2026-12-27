@@ -86,7 +86,12 @@ def pipeline_step(status_attr: str, *, message: str, guard: str | None = None):
 
 
 # Files the archive never compresses (besides the products)
-_ARCHIVE_KEEP = (".background.fits", ".winsig.map.fits")
+_ARCHIVE_KEEP = (
+    ".background.fits",
+    ".winsig.map.fits",
+    ".psfmix.fits",
+    ".sources.fits",
+)
 
 
 def _notify_on_completion(method):
@@ -1444,6 +1449,7 @@ class Pipeline:
             f"{base}.full.fits.ctab.stats",
             f"{base}.cs.fits.tab",
             self.setup.path_coadd_sources,
+            self.setup.path_coadd_psf_sources,
         ]
 
     def _write_tile_gainref(self, path_reused: str | None = None) -> float:
@@ -1720,10 +1726,10 @@ class Pipeline:
         photometric cards are recomputed from the existing calibrated catalogs and
         written into the images; every card but PHOTZPER must keep its value. Then
         the source lists (PHOTIERR, MAGERR, QFLG), the ZP and Gaia QC plots and
-        the QC summary are deleted and built again, and all products are sealed
-        again (PROCSOFT/PROCCOMM of this version, the original ones kept in
-        ORIGSOFT/ORIGCOMM). The status,
-        SExtractor, the calibrated tables, completeness, statistics and
+        the QC summary are deleted and built again, the PSF catalog gets its new
+        PHOTIERR, PHOTZPER, MAGERR and GOOD, and all products are sealed again
+        (PROCSOFT/PROCCOMM of this version, the original ones kept in
+        ORIGSOFT/ORIGCOMM). The status, SExtractor, the calibrated tables, completeness, statistics and
         classification are not touched, and no pixel data are written. Safe to run
         again after an interruption.
 
@@ -1740,6 +1746,7 @@ class Pipeline:
                 (self.setup.build_pawprints, "public_catalog_pawprints"),
                 (self.setup.build_stacks, "public_catalog_stacks"),
                 (self.setup.build_tile, "public_catalog"),
+                (self.setup.build_psf_photometry, "psf_photometry_tile"),
             )
             if flag
         ]
@@ -1769,6 +1776,15 @@ class Pipeline:
             built.append((self.sources_tile_cal, self.tile, True))
         for catalogs, images, _ in built:
             catalogs.write_photometric_cards(images, unchanged=unchanged)
+        floor = self.setup.photometric_error_floor
+        if self.setup.build_psf_photometry:
+            from vircampype.tools.psfcatalog import refresh_catalog
+
+            refresh_catalog(
+                path=self.setup.path_coadd_psf_sources,
+                path_tile=self.setup.path_coadd,
+                floor=floor,
+            )
 
         # Delete what is regenerated, then build it again (a failure leaves it missing)
         paths = [os.path.join(self.setup.folders["qc"], "qc_summary.ecsv")]
@@ -1787,7 +1803,6 @@ class Pipeline:
         for path in paths:
             if os.path.isfile(path):
                 os.remove(path)
-        floor = self.setup.photometric_error_floor
         for catalogs, images, zp_plot in built:
             if zp_plot:
                 catalogs.plot_qc_phot_zp(axis_size=5)
@@ -1829,6 +1844,29 @@ class Pipeline:
         )
         if self.setup.qc_plots:
             self.sources_tile_cal.plot_qc_astrometry_scatter()
+
+    # =========================================================================== #
+    # PSF photometry of the tile (4.0)
+    def check_psf_mix(self):
+        """Without stacks the PSF of the tile comes from the file that an earlier run
+        kept: stop at once if it is missing or damaged, not after hours. Its pixels are
+        compared with those of the tile in ``psf_mix_tile``."""
+        if self.setup.build_stacks or not self.setup.build_psf_photometry:
+            return
+        from vircampype.tools.psfmix import verify_mix
+
+        verify_mix(self.setup.path_coadd_psfmix, self.setup.name)
+
+    @pipeline_step("psf_mix_tile", message="TILE PSF")
+    def psf_mix_tile(self):
+        """Keep the PSF of the tile: stack weights, PSF models and wings."""
+        paths = self.stacks.paths_full if self.setup.build_stacks else None
+        self.tile.build_psf_mix(paths_stacks=paths)
+
+    @pipeline_step("psf_photometry_tile", message="TILE PSF PHOTOMETRY")
+    def psf_photometry_tile(self):
+        """PSF photometry and PSF catalog of the tile."""
+        self.tile.build_psf_catalog()
 
     # =========================================================================== #
     # Cleaning/archiving
@@ -1893,8 +1931,16 @@ class Pipeline:
             f"Archive: {n_all - len(fits_files)} product files left uncompressed"
         )
         # Lossy compression would break the exact rebuild of the tile detection
-        # images (background) and the WIN window cap (map)
-        fits_files = [f for f in fits_files if not f.endswith(_ARCHIVE_KEEP)]
+        # images (background), the WIN window cap (map) and the PSF catalog
+        keep = set()
+        if self.setup.build_psf_photometry:
+            modes = ("mjd.eff", "exptime")
+            keep = {os.path.realpath(self._path_statistics_tile(m)) for m in modes}
+        fits_files = [
+            f
+            for f in fits_files
+            if not f.endswith(_ARCHIVE_KEEP) and os.path.realpath(f) not in keep
+        ]
 
         if fits_files:
             n_jobs = min(self.setup.n_jobs, 2)
@@ -1986,6 +2032,7 @@ class Pipeline:
         # Before any status flag can skip a step: refuse to resume a reduction whose
         # astrometry was made with another Gaia release or cut
         self.check_gaia_reference()
+        self.check_psf_mix()
 
         # Basic processing
         self.process_raw_basic()
@@ -2058,6 +2105,9 @@ class Pipeline:
             self.qc_astrometry_tile()  # needs the statistics tables (epochs)
             self.classification_tile()
             self.build_public_catalog()
+            if self.setup.build_psf_photometry:
+                self.psf_mix_tile()
+                self.psf_photometry_tile()
 
         # Build QC summary table
         self.build_qc_summary()

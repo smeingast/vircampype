@@ -270,6 +270,9 @@ class TestRefreshPhotometry(unittest.TestCase):
             build_pawprints=False,
             build_stacks=False,
             build_tile=True,
+            build_psf_photometry=False,
+            path_coadd=f"{folder}tile.fits",
+            path_coadd_psf_sources=f"{folder}tile.psf.sources.fits",
             photometric_error_floor=FLOOR_NEW,
             qc_plots=True,
             folders={"qc": folder, "qc_astrometry": folder},
@@ -291,7 +294,9 @@ class TestRefreshPhotometry(unittest.TestCase):
         )
         pipeline = types.SimpleNamespace(
             setup=setup,
-            status=types.SimpleNamespace(public_catalog=True),
+            status=types.SimpleNamespace(
+                public_catalog=True, psf_photometry_tile=False
+            ),
             sources_tile_cal=catalogs,
             tile=types.SimpleNamespace(paths_full=[f"{folder}tile.fits"]),
             build_qc_summary=unittest.mock.Mock(),
@@ -315,6 +320,27 @@ class TestRefreshPhotometry(unittest.TestCase):
         )
         pipeline.build_qc_summary.assert_called_once_with(force=True)
         pipeline.finalize_products.assert_called_once()
+
+    def test_refreshes_psf_catalog(self):
+        """After the new PHOTZPER is in the tile; refused if it is not finished."""
+        pipeline, catalogs = self._pipeline()
+        pipeline.setup.build_psf_photometry = True
+        with self.assertRaisesRegex(PipelineValueError, r"psf_photometry_tile not"):
+            Pipeline.refresh_photometry(pipeline)
+        catalogs.write_photometric_cards.assert_not_called()
+        pipeline.status.psf_photometry_tile = True
+        calls = unittest.mock.Mock()
+        calls.attach_mock(catalogs.write_photometric_cards, "cards")
+        with unittest.mock.patch(
+            "vircampype.tools.psfcatalog.refresh_catalog", calls.refresh
+        ):
+            Pipeline.refresh_photometry(pipeline)
+        self.assertEqual([c[0] for c in calls.mock_calls], ["cards", "refresh"])
+        calls.refresh.assert_called_once_with(
+            path=pipeline.setup.path_coadd_psf_sources,
+            path_tile=pipeline.setup.path_coadd,
+            floor=FLOOR_NEW,
+        )
 
     def test_unfinished_run_refused(self):
         pipeline, catalogs = self._pipeline()

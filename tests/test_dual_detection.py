@@ -360,22 +360,24 @@ class TestPhotometryTileFlow(_TileCase):
             Pipeline._check_tile_background(stub)
 
     def test_archive_keeps_background(self):
-        files = []
-        for name in ("a.background.fits", "a.winsig.map.fits", "a.weight.fits"):
-            path = os.path.join(self.setup.folders["tile"], name)
+        names = ["a.background.fits", "a.winsig.map.fits", "a.psfmix.fits"]
+        names += ["a.psf.sources.fits", "a.exptime.fits", "a.weight.fits"]
+        files = [os.path.join(self.setup.folders["tile"], n) for n in names]
+        for path in files:
             fits.PrimaryHDU(np.zeros((2, 2), np.float32)).writeto(path)
-            files.append(path)
         stub = SimpleNamespace(
             setup=self.setup,
             _path_archive_marker=os.path.join(self._tmp.name, "marker"),
             shallow_clean=lambda: None,
+            _path_statistics_tile=lambda mode: files[4].replace("exptime", mode),
         )
-        with patch("vircampype.pipeline.main.compress_images") as compress:
-            Pipeline.archive.__wrapped__(stub)
-        compressed = compress.call_args[0][0]
-        self.assertIn(files[2], compressed)
-        self.assertNotIn(files[0], compressed)
-        self.assertNotIn(files[1], compressed)
+        # the maps that the PSF catalog reads (MJD, EXPTIME) only with the switch on
+        for switch, expected in ((False, files[4:]), (True, files[5:])):
+            self.setup.build_psf_photometry = switch
+            with patch("vircampype.pipeline.main.compress_images") as compress:
+                Pipeline.archive.__wrapped__(stub)
+            compressed = set(compress.call_args[0][0]) & set(files)
+            self.assertEqual(compressed, set(expected))
 
 
 @unittest.skipIf(shutil.which("sex") is None, "SExtractor binary not available")

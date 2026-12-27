@@ -337,6 +337,7 @@ class TestGainKey(unittest.TestCase):
         _write_ldac_header(path_full, {"SEXGAIN": 10.0})  # extracted with SWarp gain
         dependents = [f"{base}.full.fits.ctab", f"{base}.cs.fits.tab"]
         dependents += [self.setup.path_coadd_sources]  # the public catalog
+        dependents += [self.setup.path_coadd_psf_sources]
         for p in dependents:
             open(p, "a").close()
         before = Path(self.setup.path_coadd).read_bytes()

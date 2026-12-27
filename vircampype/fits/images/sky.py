@@ -4297,6 +4297,90 @@ class Tile(SkyImages):
         """The weight file of each tile image."""
         return self.paths_weights
 
+    def build_psf_mix(self, paths_stacks: list[str] | None) -> None:
+        """
+        Write ``<tile>.psfmix.fits`` with all that the PSF photometry needs of the stacks
+        (tools/psfmix.py).
+
+        Parameters
+        ----------
+        paths_stacks : list[str] | None
+            Stacks of the tile, with their PSF models in the folder ``psf``. None: there
+            are none, the file of an earlier run is checked instead.
+        """
+        from vircampype.tools.psfinputs import psf_inputs
+        from vircampype.tools.psfmix import check_mix, mix_id, write_mix
+        from vircampype.tools.psfwing import measure_wings
+
+        print_header(header="TILE PSF", silent=self.setup.silent, right=None)
+        path = self.setup.path_coadd_psfmix
+        path_tile, path_weight = self.paths_full[0], self.paths_weights[0]
+        if paths_stacks is None:
+            check_mix(path, path_tile, path_weight)
+        else:
+            inputs = psf_inputs(path_tile, paths_stacks)
+            wings = measure_wings(inputs, self.get_master_photometry().paths_full[0])
+            write_mix(path, inputs, self.setup.folders["psf"], wings)
+        logging.getLogger(__name__).info(f"PSF of the tile: {path}, ID {mix_id(path)}")
+
+    def build_psf_catalog(self) -> None:
+        """
+        PSF photometry of the tile with the PSF of ``<tile>.psfmix.fits``: fit, zero
+        point, a row for every valid source of the source list, and the catalog
+        ``<tile>.psf.sources.fits`` (tools/psffit.py, psfrows.py, psfcatalog.py).
+        """
+        from vircampype.tools import psfcatalog, psfrows
+        from vircampype.tools.psffit import TileFit
+        from vircampype.tools.psfinputs import psf_inputs
+        from vircampype.tools.psfmix import mix_id, read_mix
+
+        setup = self.setup
+        print_header(header="TILE PSF PHOTOMETRY", silent=setup.silent, right=None)
+        path_tile, path_mix = self.paths_full[0], setup.path_coadd_psfmix
+        path_images = setup.path_coadd_psf_images
+        path_ctab = path_tile.removesuffix(".fits") + ".full.fits.ctab"
+
+        # All inputs before the fit, which takes long
+        stacks = read_mix(path_mix, path_tile).stacks
+        inputs = psf_inputs(path_tile, [], stacks=stacks)
+        header = fits.getheader(path_tile)
+        master = self.get_master_photometry()
+        reference = psfrows.read_reference(master, inputs.band, path_ctab)
+        sx = psfrows.read_sx(setup.path_coadd_sources, path_ctab, header)
+        psfcatalog.read_statistics(path_ctab)
+        fit = TileFit(inputs, setup.path_coadd_background, path_mix, setup.n_jobs_sex)
+        try:
+            with fit:
+                k_sigma, blocks = fit.noise()
+                cat = fit.fit(k_sigma, blocks, path_images)
+                zp = psfrows.zero_point(fit.tile.name, cat, header, reference)
+                added = psfrows.assign_sources(sx, cat, fit.tile.fwhm)
+                forced = psfrows.forced_rows(
+                    fit, sx["X"][added], sx["Y"][added], k_sigma, path_images
+                )
+            floor = setup.photometric_error_floor
+            catalog, floor_source = psfcatalog.build_catalog(
+                rows=psfcatalog.join_rows(cat, forced, sx, added),
+                sx=sx,
+                inputs=inputs,
+                zp=zp[0],
+                floor=floor,
+                survey=setup.survey_name,
+            )
+            psfcatalog.write_catalog(
+                path=setup.path_coadd_psf_sources,
+                catalog=catalog,
+                inputs=inputs,
+                floor=floor,
+                zero_point=zp,
+                k_sigma=k_sigma,
+                mix_id=mix_id(path_mix),
+                wing_radius=fit.wing_radius,
+                floor_source=floor_source,
+            )
+        finally:
+            remove_file(path_images)
+
 
 class MasterSky(MasterImages):
     """Master sky frames with per-detector sky level and noise metadata."""

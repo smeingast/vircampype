@@ -183,7 +183,7 @@ def write_mix(
     tmp = os.path.join(os.path.dirname(path), f"tmp_{os.path.basename(path)}")
     try:
         hdul.writeto(tmp, overwrite=True, checksum=True)
-        _verify(tmp, h["TILE"])
+        verify_mix(tmp, h["TILE"])
         read_mix(tmp, inputs.path_tile)  # everything there and usable
         os.replace(tmp, path)
     finally:
@@ -191,7 +191,7 @@ def write_mix(
             os.remove(tmp)
 
 
-def _verify(path: str, tile: str) -> None:
+def verify_mix(path: str, tile: str) -> None:
     """Stops if the file is not of ``tile``, or not the one that was written (reads all
     of it)."""
     if not os.path.isfile(path):
@@ -224,7 +224,7 @@ def _verify(path: str, tile: str) -> None:
 def check_mix(path: str, path_tile: str, path_weight: str) -> None:
     """Stops if the kept file is missing or damaged, of another tile, or was made with
     other pixels of the tile or its weight (header changes do not matter)."""
-    _verify(path, _tile_name(path_tile))
+    verify_mix(path, _tile_name(path_tile))
     header = fits.getheader(path, 0)
     for card, other in (("SHA_IMG", path_tile), ("SHA_WHT", path_weight)):
         if header.get(card) != _pixel_hash(other):

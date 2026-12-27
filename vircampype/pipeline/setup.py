@@ -61,7 +61,10 @@ class Setup:
     build_pawprints: bool = False  # Single-exposure pawprint products (MEFIMAGE + weight per exposure, with their photometry)
     build_stacks: bool = False  # Build stacked images per offset position
     build_tile: bool = True  # Build the final coadded tile
-    build_psf_photometry: bool = False  # PSF photometry of the tile (4.0, in development; needs build_stacks and build_tile)
+    # PSF photometry of the tile (4.0, in development; needs build_tile). Uses n_jobs_sex
+    # processes of 2-3 GB each, up to 5 GB in globular clusters. With build_stacks the PSF
+    # is made anew from the stacks, without it <tile>.psfmix.fits of an earlier run is used
+    build_psf_photometry: bool = False
     classification_n_seeing: int = 32  # Number of SEEING_FWHM grid points
     classification_seeing_step_warn: float = 0.05  # Warn if step exceeds this (arcsec)
     archive: bool = False  # Archive processed data
@@ -478,11 +481,9 @@ class Setup:
                 f"(got {self.max_scamp_running!r})"
             )
 
-        # PSF photometry builds its models on the stacks and fits the tile
-        if self.build_psf_photometry and not (self.build_stacks and self.build_tile):
-            raise PipelineValueError(
-                "build_psf_photometry needs build_stacks and build_tile"
-            )
+        # PSF photometry fits the tile
+        if self.build_psf_photometry and not self.build_tile:
+            raise PipelineValueError("build_psf_photometry needs build_tile")
 
         # Validate saturation overrides (detector number 1-16 -> positive ADU)
         if self.saturation_override is not None:
@@ -546,6 +547,13 @@ class Setup:
         self.path_coadd_det_rms = f"{_det_base}.det.rms.fits"
         self.path_coadd_expmap = self.path_coadd.replace(".fits", ".expmap.fits")
         self.path_coadd_sources = self.path_coadd.replace(".fits", ".sources.fits")
+        # PSF photometry: the PSF of the tile with all that is needed of the stacks and
+        # the catalog (both durable), temporary model and sky image
+        self.path_coadd_psfmix = self.path_coadd.replace(".fits", ".psfmix.fits")
+        self.path_coadd_psf_sources = self.path_coadd.replace(
+            ".fits", ".psf.sources.fits"
+        )
+        self.path_coadd_psf_images = f"{_det_base}.psf.images.fits"
 
         # Other
         self.__set_projection()
