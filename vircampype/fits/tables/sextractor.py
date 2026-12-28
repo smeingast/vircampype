@@ -796,7 +796,8 @@ class AstrometricCalibratedSextractorCatalogs(SextractorCatalogs):
             magerr_master = master_phot.mag_err(passband=passband)[0][0][mkeep]
             skycoord_master = master_phot.skycoord[0][0][mkeep]
 
-            data_headers, flx_scale, n_sources, apcors = [], [], [], []
+            data_headers, n_sources, apcors = [], [], []
+            zp_shape, zp_level, image_shapes = [], [], []
             for idx_hdu, idx_hdr in zip(
                 files.iter_data_hdu[0], range(len(files.iter_data_hdu[0]))
             ):
@@ -861,16 +862,23 @@ class AstrometricCalibratedSextractorCatalogs(SextractorCatalogs):
                 )
                 tab = tab[np.asarray(tab["NNDIST_EXPOSURE"]) > 5]
 
-                # Aperture-corrected magnitudes: the 6 px aperture plus the median
-                # 6 -> 24 px correction of this detector's bright clean stars (replaced
-                # by the exposure median after the loop). MAG_AUTO loses a seeing-
-                # dependent fraction of the flux (up to ~3 % between 0.8" and 1.2"
-                # seeing), which the scaling to target_zp would keep.
+                # Two magnitudes for each star. MAG_AUTO gives the spatial shape of
+                # the correction: its aperture follows the source size, so the flux
+                # it loses does not change over the focal plane. This loss changes
+                # with the seeing (up to ~3 % between 0.8" and 1.2"), so the level of
+                # the exposure comes from the 6 px aperture plus the median 6 -> 24 px
+                # correction of the bright clean stars (set after the detector loop).
+                # The 6 px aperture must not give the shape: with one aperture
+                # correction per exposure its map takes up the PSF change over the
+                # focal plane, which the source list then corrects a second time.
                 aper = np.asarray(tab["MAG_APER"], float)
                 aper_err = np.asarray(tab["MAGERR_APER"], float)
+                auto = np.asarray(tab["MAG_AUTO"], float)
+                auto_err = np.asarray(tab["MAGERR_AUTO"], float)
                 valid = np.all((aper < 50) & np.isfinite(aper), axis=1)
                 valid &= np.isfinite(aper_err[:, 0]) & (aper_err[:, 0] > 0)
-                tab = tab[valid]
+                tab, aper, aper_err = tab[valid], aper[valid], aper_err[valid]
+                auto, auto_err = auto[valid], auto_err[valid]
                 # Correction stars: bright, without blends (FLAGS 0) and without any
                 # detection of the same exposure inside the 24 px aperture (12 px)
                 bright = (
@@ -893,9 +901,12 @@ class AstrometricCalibratedSextractorCatalogs(SextractorCatalogs):
                         f"sources)",
                         logger=log,
                     )
-                mag_ic = np.asarray(tab["MAG_APER"][:, 0]) + apcor
-                magerr_ic = np.asarray(tab["MAGERR_APER"][:, 0])
                 apcors.append(apcor)
+
+                # Both grids use the same stars (valid MAG_AUTO in addition)
+                valid = np.isfinite(auto) & (auto < 50)
+                valid &= np.isfinite(auto_err) & (auto_err > 0)
+                tab = tab[valid]
 
                 # Compute zero point depending on IC mode
                 if self.setup.illumination_correction_mode == "variable":
@@ -907,41 +918,46 @@ class AstrometricCalibratedSextractorCatalogs(SextractorCatalogs):
                         f"IC mode must be either 'variable' or 'constant', "
                         f"not {self.setup.illumination_correction_mode}"
                     )
-                try:
-                    zp_all = get_zeropoint(
-                        skycoord1=SkyCoord(
-                            tab[self.key_ra], tab[self.key_dec], unit="deg"
-                        ),
-                        mag1=mag_ic,
-                        magerr1=magerr_ic,
-                        skycoord2=skycoord_master,
-                        mag2=mag_master,
-                        magerr2=magerr_master,
-                        # IC runs before the data-driven bright limit exists
-                        mag_limits_ref=master_phot.mag_lim_setup(passband=passband),
-                        method=method,
-                    )
-                except ValueError as e:
-                    # Name the frame(s), so a bad (e.g. trailed) exposure can be
-                    # moved out of the raw data by hand
-                    raise PipelineValueError(
-                        f"Illumination correction failed for detector {idx_hdr + 1} "
-                        f"of {', '.join(files.basenames)} ({len(tab)} clean sources): "
-                        f"{e} Check the frame for trailing or bad seeing.",
-                        logger=log,
-                    ) from e
+                skycoord = SkyCoord(tab[self.key_ra], tab[self.key_dec], unit="deg")
+                xwin = np.asarray(tab["XWIN_IMAGE"], float)
+                ywin = np.asarray(tab["YWIN_IMAGE"], float)
 
-                # Compute illumination correction
-                if self.setup.illumination_correction_mode == "variable":
-                    # Remove all table entries without ZP entry
+                def zp_grid(mag_ic, magerr_ic):
+                    """Zero-point grid of this detector and its number of sources."""
+                    try:
+                        zp_all = get_zeropoint(
+                            skycoord1=skycoord,
+                            mag1=mag_ic,
+                            magerr1=magerr_ic,
+                            skycoord2=skycoord_master,
+                            mag2=mag_master,
+                            magerr2=magerr_master,
+                            # IC runs before the data-driven bright limit exists
+                            mag_limits_ref=master_phot.mag_lim_setup(passband=passband),
+                            method=method,
+                        )
+                    except ValueError as e:
+                        # Name the frame(s), so a bad (e.g. trailed) exposure can be
+                        # moved out of the raw data by hand
+                        raise PipelineValueError(
+                            f"Illumination correction failed for detector "
+                            f"{idx_hdr + 1} of {', '.join(files.basenames)} "
+                            f"({len(tab)} clean sources): {e} Check the frame for "
+                            f"trailing or bad seeing.",
+                            logger=log,
+                        ) from e
+
+                    # Constant mode: one value for the detector
+                    if method == "weighted":
+                        return np.full((1, 1), zp_all[0]), len(tab)
+
+                    # Variable mode: grid with NN interpolation of the sources
+                    # that have a zero point
                     good = np.isfinite(zp_all)
-                    tab, zp_all, magerr_ic = tab[good], zp_all[good], magerr_ic[good]
-
-                    # Grid with NN interpolation
-                    grid_zp = grid_value_2d_nn(
-                        x=tab["XWIN_IMAGE"],
-                        y=tab["YWIN_IMAGE"],
-                        values=zp_all,
+                    grid = grid_value_2d_nn(
+                        x=xwin[good],
+                        y=ywin[good],
+                        values=zp_all[good],
                         n_bins_x=header["NAXIS1"] // 50,
                         n_bins_y=header["NAXIS2"] // 50,
                         x_min=1,
@@ -950,69 +966,37 @@ class AstrometricCalibratedSextractorCatalogs(SextractorCatalogs):
                         y_max=header["NAXIS2"],
                         n_nearest_neighbors=50,
                         metric="weighted",
-                        weights=1 / magerr_ic**2,
+                        weights=1 / magerr_ic[good] ** 2,
                     )
+                    return grid, int(good.sum())
 
-                    # Resize to original image size
-                    grid_zp = upscale_image(
-                        grid_zp,
-                        new_size=(header["NAXIS1"], header["NAXIS2"]),
-                        method="PIL",
-                    )
-                else:
-                    grid_zp = np.full(
-                        (header["NAXIS2"], header["NAXIS1"]),
-                        fill_value=zp_all[0],
-                        dtype=np.float32,
-                    )
-
-                # Convert to flux scale
-                flx_scale.append(10 ** ((grid_zp - self.setup.target_zp) / 2.5))
+                grid_shape, n_src = zp_grid(auto[valid], auto_err[valid])
+                grid_level, _ = zp_grid(aper[valid, 0] + apcor, aper_err[valid, 0])
+                zp_shape.append(grid_shape)
+                zp_level.append(grid_level)
+                image_shapes.append((header["NAXIS1"], header["NAXIS2"]))
 
                 # Save number of sources
-                n_sources.append(len(tab))
-
-                # Plot sources on top of illumination correction
-                # import matplotlib.pyplot as plt
-                #
-                # fig, ax = plt.subplots(
-                #     nrows=1,
-                #     ncols=1,
-                #     gridspec_kw=dict(top=0.98, right=0.99),
-                #     **dict(figsize=(6, 5)),
-                # )
-                #
-                # im = ax.imshow(
-                #     flx_scale[-1] / np.nanmedian(flx_scale[-1]),
-                #     cmap="RdYlBu_r",
-                #     vmin=0.95,
-                #     vmax=1.04,
-                #     origin="lower",
-                #     extent=[0, header["NAXIS1"], 0, header["NAXIS2"]],
-                # )
-                # flux = 10 ** (zp_all / 2.5)
-                # ax.scatter(
-                #     tab["XWIN_IMAGE"],
-                #     tab["YWIN_IMAGE"],
-                #     c=flux / np.nanmedian(flux),
-                #     s=5,
-                #     lw=0.5,
-                #     cmap="RdYlBu_r",
-                #     ec="black",
-                #     vmin=0.95,
-                #     vmax=1.04,
-                # )
-                # plt.colorbar(im)
-                # plt.show()
-                # exit()
+                n_sources.append(n_src)
 
             # Instantiate output
             illumcorr = ImageCube(setup=self.setup)
 
-            # Loop over extensions and construct final illumination correction
-            # One aperture correction per exposure (crowding biases the detector
-            # values)
-            flx_scale, apcor = exposure_aperture_correction(flx_scale, apcors)
+            # One level for the exposure: the MAG_AUTO grids are moved to the level
+            # of the aperture-corrected grids (crowding biases the aperture
+            # corrections of single detectors, so they share the exposure median)
+            zp_grids, apcor, level = illumination_correction_level(
+                zp_shape=zp_shape, zp_level=zp_level, apcors=apcors
+            )
+
+            # Resize to the image size and convert to flux scale
+            flx_scale = []
+            for grid, (naxis1, naxis2) in zip(zp_grids, image_shapes):
+                if grid.size == 1:
+                    grid = np.full((naxis2, naxis1), grid.item(), dtype=np.float32)
+                else:
+                    grid = upscale_image(grid, new_size=(naxis1, naxis2), method="PIL")
+                flx_scale.append(10 ** ((grid - self.setup.target_zp) / 2.5))
             for idx_hdu, fscl, nn in zip(files.iter_data_hdu[0], flx_scale, n_sources):
                 # Append to output
                 illumcorr.extend(data=fscl.astype(np.float32))
@@ -1040,6 +1024,13 @@ class AstrometricCalibratedSextractorCatalogs(SextractorCatalogs):
                     value=apcor,
                     decimals=4,
                     comment="Exposure aperture corr. 6->24 px (mag)",
+                )
+                add_float_to_header(
+                    header=data_header,
+                    key="HIERARCH PYPE IC LEVEL",
+                    value=level,
+                    decimals=4,
+                    comment="Shift of the MAG_AUTO map (mag)",
                 )
 
                 # Append header

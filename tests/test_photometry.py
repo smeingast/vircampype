@@ -11,9 +11,9 @@ from tests.test_sdpcheck import WCS
 from vircampype.pipeline.errors import PipelineValueError
 from vircampype.tools.photometry import (
     aperture_error_inflation,
-    exposure_aperture_correction,
     get_default_extinction,
     get_zeropoint,
+    illumination_correction_level,
     limiting_magnitude,
     photometric_cards,
     psf_summary,
@@ -279,24 +279,118 @@ class TestGetDefaultExtinction(unittest.TestCase):
         self.assertAlmostEqual(get_default_extinction("  J  "), 0.11)
 
 
-class TestExposureApertureCorrection(unittest.TestCase):
-    def test_detectors_share_the_exposure_median(self):
-        """Refitting a detector with the exposure median (zp = ref - mag - apcor)
-        equals rescaling its flux map; the exposure value is the median."""
+class TestIlluminationCorrectionLevel(unittest.TestCase):
+    """Shape from the MAG_AUTO grids, level from the aperture-corrected grids."""
+
+    def setUp(self):
         rng = np.random.default_rng(3)
-        apcors = [-0.30, -0.40, -0.35, -0.50]
-        ref, mag = 15.0, rng.normal(14.0, 0.01, (4, 5, 5))
-        target = 25.0
+        n = 6
+        # Detectors sit at different zero points (several 0.01 mag)
+        self.det_zp = rng.normal(25.0, 0.03, n)
+        # True illumination pattern of each detector
+        self.pattern = rng.normal(0.0, 0.005, (n, 8, 8))
+        # PSF change over the focal plane: seen by the 6 px aperture only
+        self.psf = np.linspace(-0.02, 0.02, 8)[None, None, :] * np.ones((n, 8, 1))
+        self.apcors = list(rng.normal(-0.35, 0.02, n))
+        self.auto_loss = 0.09  # flux lost by MAG_AUTO, changes with the seeing
+        truth = self.det_zp[:, None, None] + self.pattern
+        self.truth = truth
+        # zp = ref - mag: MAG_AUTO is too faint by auto_loss
+        self.zp_shape = list(truth - self.auto_loss)
+        # 6 px grids, fitted with the detector corrections; the exposure median is
+        # the correct one
+        apcor = np.median(self.apcors)
+        self.zp_level = [
+            t + p - (a - apcor) for t, p, a in zip(truth, self.psf, self.apcors)
+        ]
 
-        def scale(apcor_used):
-            zp = ref - (mag + np.asarray(apcor_used)[:, None, None])
-            return list(10 ** ((zp - target) / 2.5))
+    def test_shape_from_auto_level_from_aperture(self):
+        grids, apcor, shift = illumination_correction_level(
+            self.zp_shape, self.zp_level, self.apcors
+        )
+        self.assertAlmostEqual(apcor, float(np.median(self.apcors)))
+        # The PSF term is symmetric, so the level is the flux loss of MAG_AUTO
+        self.assertAlmostEqual(shift, self.auto_loss, places=10)
+        for got, want in zip(grids, self.truth):
+            # Shape of MAG_AUTO: the PSF term of the 6 px grids does not enter
+            np.testing.assert_allclose(got, want, atol=1e-10)
 
-        scales, apcor = exposure_aperture_correction(scale(apcors), apcors)
-        self.assertAlmostEqual(apcor, -0.375)
-        expected = scale([apcor] * 4)
-        for got, want in zip(scales, expected):
-            np.testing.assert_allclose(got, want, rtol=1e-12)
+    def test_seeing_change_of_auto_does_not_move_the_result(self):
+        """A different MAG_AUTO flux loss (seeing) gives the same final grids."""
+        first, _, _ = illumination_correction_level(
+            self.zp_shape, self.zp_level, self.apcors
+        )
+        other = [z - 0.03 for z in self.zp_shape]
+        second, _, shift = illumination_correction_level(
+            other, self.zp_level, self.apcors
+        )
+        self.assertAlmostEqual(shift, self.auto_loss + 0.03, places=10)
+        for a, b in zip(first, second):
+            np.testing.assert_allclose(a, b, atol=1e-10)
+
+    def test_one_shift_for_all_detectors(self):
+        """The shift is one number: detector zero points do not change it."""
+        _, _, shift = illumination_correction_level(
+            self.zp_shape, self.zp_level, self.apcors
+        )
+        moved = np.linspace(-0.2, 0.2, len(self.zp_shape))
+        _, _, shift_moved = illumination_correction_level(
+            [z + m for z, m in zip(self.zp_shape, moved)],
+            [z + m for z, m in zip(self.zp_level, moved)],
+            self.apcors,
+        )
+        self.assertAlmostEqual(shift, shift_moved, places=10)
+
+    def test_shift_is_the_median_of_the_cell_differences(self):
+        """Not the mean of the differences, not the median of the detector medians
+        and not the difference of the two medians."""
+        shape = [
+            np.full((2, 2), 25.0),
+            np.full((2, 2), 24.0),
+            np.full((1, 5), 24.5),
+            np.full((1, 5), 24.6),
+        ]
+        diff = [
+            np.full((2, 2), 0.10),
+            np.array([[0.12, 0.12], [0.12, 1.50]]),  # outlier cell
+            np.full((1, 5), 0.20),
+            np.full((1, 5), 0.20),
+        ]
+        level = [s + d for s, d in zip(shape, diff)]
+        grids, _, shift = illumination_correction_level(shape, level, [-0.3] * 4)
+        cells = np.concatenate([d.ravel() for d in diff])
+        self.assertAlmostEqual(shift, float(np.median(cells)))
+        self.assertAlmostEqual(shift, 0.20)
+        self.assertNotAlmostEqual(shift, float(np.mean(cells)), places=3)
+        self.assertNotAlmostEqual(
+            shift, float(np.median([np.median(d) for d in diff])), places=3
+        )
+        both = (
+            np.concatenate([g.ravel() for g in level]),
+            np.concatenate([g.ravel() for g in shape]),
+        )
+        self.assertNotAlmostEqual(
+            shift, float(np.median(both[0]) - np.median(both[1])), places=3
+        )
+        for got, want in zip(grids, shape):
+            np.testing.assert_allclose(got, want + shift)
+
+    def test_constant_mode_and_nan_cells(self):
+        """One cell per detector (constant mode); NaN cells are ignored."""
+        shape = [np.full((1, 1), 24.9), np.full((1, 1), 25.0), np.full((1, 1), 25.1)]
+        level = [np.full((1, 1), 25.0), np.full((1, 1), 25.1), np.full((1, 1), np.nan)]
+        grids, apcor, shift = illumination_correction_level(
+            shape, level, [-0.3, -0.3, -0.3]
+        )
+        self.assertAlmostEqual(shift, 0.1)
+        self.assertAlmostEqual(apcor, -0.3)
+        np.testing.assert_allclose([g.item() for g in grids], [25.0, 25.1, 25.2])
+
+    def test_no_finite_level_raises(self):
+        with self.assertRaises(PipelineValueError):
+            illumination_correction_level(
+                [np.full((2, 2), 25.0)], [np.full((2, 2), np.nan)], [-0.3]
+            )
 
 
 class TestGetZeropoint(unittest.TestCase):
