@@ -25,7 +25,7 @@ COMBINE_TYPE:           CLIPPED        # MEDIAN,AVERAGE,MIN,MAX,WEIGHTED,CLIPPED
                                        # CHI-OLD,CHI-MODE,CHI-MEAN,SUM,
                                        # WEIGHTED_WEIGHT,MEDIAN_WEIGHT,
                                        # AND,NAND,OR or NOR
-CLIP_AMPFRAC:           0.5             # Fraction of flux variation allowed
+CLIP_AMPFRAC:           2.5             # Fraction of flux variation allowed
                                        # with clipping
 CLIP_SIGMA:             3.0             # RMS error multiple variation allowed
                                        # with clipping
