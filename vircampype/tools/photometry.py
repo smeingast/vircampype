@@ -844,7 +844,8 @@ def illumination_correction_level(
             for shape, level, a in zip(zp_shape, zp_level, apcors, strict=True)
         ]
     )
-    shift = float(np.nanmedian(difference))
-    if not np.isfinite(shift):
+    difference = difference[np.isfinite(difference)]
+    if len(difference) == 0:
         raise PipelineValueError("Illumination correction without a finite level")
+    shift = float(np.median(difference))
     return [shape + shift for shape in zp_shape], apcor, shift

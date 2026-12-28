@@ -341,6 +341,40 @@ class TestIlluminationCorrectionLevel(unittest.TestCase):
         )
         self.assertAlmostEqual(shift, shift_moved, places=10)
 
+    def test_shift_is_the_median_of_the_cell_differences(self):
+        """Not the mean of the differences, not the median of the detector medians
+        and not the difference of the two medians."""
+        shape = [
+            np.full((2, 2), 25.0),
+            np.full((2, 2), 24.0),
+            np.full((1, 5), 24.5),
+            np.full((1, 5), 24.6),
+        ]
+        diff = [
+            np.full((2, 2), 0.10),
+            np.array([[0.12, 0.12], [0.12, 1.50]]),  # outlier cell
+            np.full((1, 5), 0.20),
+            np.full((1, 5), 0.20),
+        ]
+        level = [s + d for s, d in zip(shape, diff)]
+        grids, _, shift = illumination_correction_level(shape, level, [-0.3] * 4)
+        cells = np.concatenate([d.ravel() for d in diff])
+        self.assertAlmostEqual(shift, float(np.median(cells)))
+        self.assertAlmostEqual(shift, 0.20)
+        self.assertNotAlmostEqual(shift, float(np.mean(cells)), places=3)
+        self.assertNotAlmostEqual(
+            shift, float(np.median([np.median(d) for d in diff])), places=3
+        )
+        both = (
+            np.concatenate([g.ravel() for g in level]),
+            np.concatenate([g.ravel() for g in shape]),
+        )
+        self.assertNotAlmostEqual(
+            shift, float(np.median(both[0]) - np.median(both[1])), places=3
+        )
+        for got, want in zip(grids, shape):
+            np.testing.assert_allclose(got, want + shift)
+
     def test_constant_mode_and_nan_cells(self):
         """One cell per detector (constant mode); NaN cells are ignored."""
         shape = [np.full((1, 1), 24.9), np.full((1, 1), 25.0), np.full((1, 1), 25.1)]

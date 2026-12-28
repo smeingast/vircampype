@@ -877,9 +877,8 @@ class AstrometricCalibratedSextractorCatalogs(SextractorCatalogs):
                 auto_err = np.asarray(tab["MAGERR_AUTO"], float)
                 valid = np.all((aper < 50) & np.isfinite(aper), axis=1)
                 valid &= np.isfinite(aper_err[:, 0]) & (aper_err[:, 0] > 0)
-                valid &= np.isfinite(auto) & (auto < 50)
-                valid &= np.isfinite(auto_err) & (auto_err > 0)
-                tab = tab[valid]
+                tab, aper, aper_err = tab[valid], aper[valid], aper_err[valid]
+                auto, auto_err = auto[valid], auto_err[valid]
                 # Correction stars: bright, without blends (FLAGS 0) and without any
                 # detection of the same exposure inside the 24 px aperture (12 px)
                 bright = (
@@ -903,6 +902,11 @@ class AstrometricCalibratedSextractorCatalogs(SextractorCatalogs):
                         logger=log,
                     )
                 apcors.append(apcor)
+
+                # Both grids use the same stars (valid MAG_AUTO in addition)
+                valid = np.isfinite(auto) & (auto < 50)
+                valid &= np.isfinite(auto_err) & (auto_err > 0)
+                tab = tab[valid]
 
                 # Compute zero point depending on IC mode
                 if self.setup.illumination_correction_mode == "variable":

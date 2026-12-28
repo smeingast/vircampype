@@ -182,7 +182,7 @@ Processes raw science frames through to final co-added products:
 4. **Final raw processing** — sky subtraction, destriping, background subtraction, NaN interpolation
 5. **Astrometry (SCAMP)** — astrometric calibration against Gaia DR4 (see [Gaia DR4 reference stars](#gaia-dr4-reference-stars))
 6. **Photometry (2MASS)** — photometric zero-point calibration, with a data-driven bright limit for the reference stars
-7. **Illumination correction** — variable or constant illumination correction map. The spatial shape is fitted to `MAG_AUTO`; one shift per exposure (`PYPE IC LEVEL`) sets the map to the level of the aperture-corrected magnitudes (6 px aperture plus one 6 to 24 px aperture correction per exposure, `PYPE IC APCOR`)
+7. **Illumination correction** — variable or constant illumination correction map. The spatial shape is fitted to `MAG_AUTO`; one shift per illumination correction group (normally one exposure; `PYPE IC LEVEL`) sets the map to the level of the aperture-corrected magnitudes (6 px aperture plus one 6 to 24 px aperture correction per exposure, `PYPE IC APCOR`)
 8. **Resampling (SWarp)** — resamples exposures to a common grid
 9. **Pawprints** — optional single-exposure products from the resampled pawprints (`build_pawprints`): one MEF with 16 detector extensions per raw exposure plus its weight map, `products/pawprints/<name>_NN.pawprint.fits`
 10. **Stacks / Tile** — co-adds resampled images into per-offset stacks and a final tile `<name>.fits` with its weight `<name>.weight.fits` and exact exposure map `<name>.expmap.fits`
