@@ -13,7 +13,7 @@ from scipy.stats import sem
 from vircampype.pipeline.errors import PipelineValueError
 
 __all__ = [
-    "exposure_aperture_correction",
+    "illumination_correction_level",
     "get_zeropoint",
     "vega2ab",
     "get_default_extinction",
@@ -796,32 +796,55 @@ def reference_bright_limit(
     return float(min(mag_lo, edge + margin)), info
 
 
-def exposure_aperture_correction(
-    flux_scales: list[np.ndarray], apcors: list[float]
-) -> tuple[list[np.ndarray], float]:
+def illumination_correction_level(
+    zp_shape: list[np.ndarray], zp_level: list[np.ndarray], apcors: list[float]
+) -> tuple[list[np.ndarray], float, float]:
     """
-    One aperture correction per exposure: the median of the detector values (per IC
-    group, whose detector values pool its exposures; usually one exposure).
+    Level of the illumination correction of one exposure (one IC group, whose
+    detector values pool its exposures; usually one exposure).
 
-    Each detector's illumination correction was fitted with its own aperture
-    correction. A per-detector value captures real PSF differences on clean fields
-    but is biased by neighbour light in crowded ones (Pipe deep J: 0.12 mag between
-    detectors, imprinted on the tile), so all detectors get the exposure median.
-    A constant change d of a detector's correction moves its zero-point grid by -d,
-    i.e. its flux scale by 10**(0.4 (apcor - median)).
+    The zero-point grids fitted on MAG_AUTO (``zp_shape``) give the spatial shape:
+    the MAG_AUTO aperture follows the source size, so the flux it loses does not
+    change over the focal plane. That loss changes with the seeing, so the level
+    comes from the grids fitted on the 6 px aperture plus aperture correction
+    (``zp_level``). Those grids must not give the shape: with one aperture
+    correction per exposure they take up the PSF change over the focal plane, which
+    the source list corrects a second time (center-to-edge error of 10-30 mmag).
+
+    Each ``zp_level`` grid was fitted with the aperture correction of its detector.
+    A per-detector value captures real PSF differences on clean fields but is biased
+    by neighbour light in crowded ones (Pipe deep J: 0.12 mag between detectors), so
+    all detectors get the exposure median; a constant change d of a detector's
+    correction moves its zero-point grid by -d. The level is then the median over
+    all grid cells of all detectors of the difference between the two grids (the
+    difference of the two medians is not used: the detectors sit at different zero
+    points, so the median of a single set of grids is not stable).
 
     Parameters
     ----------
-    flux_scales : list[np.ndarray]
-        Flux-scale maps per detector, fitted with ``apcors``.
+    zp_shape : list[np.ndarray]
+        Zero-point grid of each detector, fitted on MAG_AUTO.
+    zp_level : list[np.ndarray]
+        Zero-point grid of each detector, fitted on the 6 px aperture magnitude plus
+        the aperture correction of the detector (``apcors``). Same shapes as
+        ``zp_shape``.
     apcors : list[float]
         Aperture correction (mag) of each detector.
 
     Returns
     -------
-    tuple[list[np.ndarray], float]
-        The rescaled flux-scale maps and the exposure aperture correction.
+    tuple[list[np.ndarray], float, float]
+        The MAG_AUTO grids moved to the aperture-corrected level, the exposure
+        aperture correction, and the applied shift (mag).
     """
     apcor = float(np.median(apcors))
-    scales = [f * 10 ** (0.4 * (a - apcor)) for f, a in zip(flux_scales, apcors)]
-    return scales, apcor
+    difference = np.concatenate(
+        [
+            (level + a - apcor - shape).ravel()
+            for shape, level, a in zip(zp_shape, zp_level, apcors, strict=True)
+        ]
+    )
+    shift = float(np.nanmedian(difference))
+    if not np.isfinite(shift):
+        raise PipelineValueError("Illumination correction without a finite level")
+    return [shape + shift for shape in zp_shape], apcor, shift
