@@ -1,6 +1,7 @@
 """QC plots of the PSF photometry (tools/psfqc.py)."""
 
 import os
+import re
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -13,7 +14,11 @@ from astropy.io import fits
 from astropy.table import QTable, Table, vstack
 from astropy.time import Time
 
-from vircampype.pipeline.errors import PipelineError, PipelineValueError
+from vircampype.pipeline.errors import (
+    PipelineError,
+    PipelineFileNotFoundError,
+    PipelineValueError,
+)
 from vircampype.tools import psfqc
 from vircampype.tools.psfrows import Reference
 
@@ -57,6 +62,7 @@ class TestPlots(unittest.TestCase):
         self.sources = Table({"ID": [f"S{k:02d}" for k in range(n)], "MAG": mag})
         self.sources["CLS"], self.sources["CFLG"] = 0.9, False
         self.sources["CLS"][3], self.sources["CFLG"][4] = 0.1, True
+        self.sources["RA_ICRS"], self.sources["DEC_ICRS"] = ra, -37.0
         self.catalog = QTable({"RA_ICRS": ra[::-1], "DEC_ICRS": np.full(n, -37.0)})
         self.catalog["MAG"] = (mag[::-1] + 0.25).astype("f4")
         self.catalog["VALID"], self.catalog["ORIGIN"] = True, 0
@@ -166,7 +172,7 @@ class TestNewPlots(unittest.TestCase):
         c["SX_MAGTOT"] = self.mag - 0.1
         c["RCHI2"], c["MJD"], c["MAGERR"] = 2.0, 57754.0, 0.01
         c["RAERR"], c["DECERR"] = 3.0, 6.0
-        # Gaia - PSF: scatter of 5 and 10 mas about 2 and -3 mas
+        # Gaia - PSF: scatter of 5 and 10 mas about 2 and -3 mas, no error of the motion
         mas, dec = 1 / 3.6e6, np.radians(-37)
         offsets = rng.normal((2, -3), (5, 10), (n, 2)).T * mas
         self.gaia = (
@@ -179,6 +185,7 @@ class TestNewPlots(unittest.TestCase):
                 unit="deg",
             ),
             np.array([np.full(n, 4.0), np.full(n, 8.0)]),
+            np.zeros((2, n)),
         )
         self.offsets = offsets / mas
         self.catalog = c
@@ -188,7 +195,7 @@ class TestNewPlots(unittest.TestCase):
         """Axes of a plot; its file must be there."""
         catalog, common = self.catalog, {"fitted": self.fitted, "inputs": self.inputs}
         zp = {"share": self.share, "ref": self.ref}
-        sources = {"path_sources": self.path("T.sources.fits")}
+        sources = {"sources": psfqc.read_sources(self.path("T.sources.fits"))}
         extra = {
             "residuals": zp | {"path_images": self.path("images.fits")},
             "phot2d": zp | sources,
@@ -296,11 +303,32 @@ class TestNewPlots(unittest.TestCase):
         self.assertTrue(labels[0].startswith("40 not in"), labels)
         self.assertTrue(labels[1].startswith("60 calibrators"), labels)
 
+    def test_neighbors_reference_of_the_window(self):
+        """A nearer 2MASS star outside the window does not hide the one of the zero point."""
+        ra, dec, ref = self.catalog["RA_ICRS"], self.catalog["DEC_ICRS"], self.ref
+        sky = SkyCoord(np.r_[ra + 0.5 / 3600, ra], np.r_[dec, dec], unit="deg")
+        mag = np.r_[ref.mag, np.full(self.N, 16.0)]
+        self.ref = Reference(ref.limits, sky, mag, np.r_[ref.err, ref.err])
+        right = self.plot("neighbors")[1]
+        labels = [t.get_text() for t in right.get_legend().get_texts()]
+        self.assertTrue(labels[1].startswith("100 calibrators"), labels)
+        np.testing.assert_allclose(right.collections[1].get_offsets()[:, 1], 0.03)
+
+    def test_neighbors_without_coverage(self):
+        """One pixel of weight 0 in its box, 25 px away: the star is not used."""
+        x, y = (int(self.fitted[c][0]) for c in ("X_TILE", "Y_TILE"))
+        before = self.plot("neighbors")[0].get_title()
+        with fits.open(self.path("T.weight.fits"), mode="update") as hdus:
+            hdus[0].data[y - 25, x - 25] = 0
+        after = self.plot("neighbors")[0].get_title()
+        n, m = (int(re.search(r"(\d+) ", t)[1]) for t in (before, after))
+        self.assertEqual(n - m, 1, (before, after))
+
     def test_morphology(self):
         self.catalog["SPREAD_MODEL"][:10] = 0.01
         left, right, *_ = self.plot("morphology")
         self.assertIn("100 GOOD rows, 10.0 %", left.get_title())
-        y = right.lines[2].get_ydata()  # of the stars
+        y = right.lines[0].get_ydata()  # of the stars
         np.testing.assert_allclose(y[np.isfinite(y)], 0.1, atol=1e-6)
 
     def test_astrometry(self):
@@ -313,7 +341,7 @@ class TestNewPlots(unittest.TestCase):
         for k in range(2):
             y = top.lines[k].get_ydata()
             self.assertEqual(len(y), 5)
-            self.assertAlmostEqual(np.nanmean(y), (2, -3)[k], delta=1.5 * (k + 1))
+            self.assertAlmostEqual(np.nanmean(y), (-2, 3)[k], delta=1.5 * (k + 1))
             y = right.lines[k].get_ydata()
             self.assertAlmostEqual(
                 np.nanmean(y), sigma[k] / (5, 10)[k], delta=0.3, msg=str(y)
@@ -321,16 +349,34 @@ class TestNewPlots(unittest.TestCase):
         self.assertIn("100 GOOD rows", top.get_title())
         self.assertRegex(low.get_legend().get_title().get_text(), "^the 90 also")
 
+    def test_astrometry_epoch(self):
+        """The error of the proper motion counts from the epoch of the Gaia errors."""
+        errors_pm = self.gaia[2]
+        before = [line.get_ydata() for line in self.plot("astrometry")[2].lines[:2]]
+        self.catalog["MJD"] = 57754.0 + 10 * 365.25
+        errors_pm[:] = [[0.5], [1.0]]
+        after = [line.get_ydata() for line in self.plot("astrometry")[2].lines[:2]]
+        for old, new, error in zip(before, after, (5, 10)):
+            ratio = error / np.hypot(error, error)  # 10 years of 0.5 and 1 mas / yr
+            np.testing.assert_allclose(new, old * ratio, rtol=1e-3)
+
     def test_read_gaia(self):
         columns = {"ra_error": [[[1e-8, 2e-8]]], "dec_error": [[[3e-8, 4e-8]]]}
+        columns |= {"pmra_error": [[[0.1, 0.2]]], "pmdec_error": [[[0.3, 0.4]]]}
         master = SimpleNamespace(
             paths_full=["M.tab"], skycoord=[["stars"]], get_columns=columns.__getitem__
         )
-        stars, errors = psfqc.read_gaia(master)
+        stars, errors, errors_pm = psfqc.read_gaia(master)
         self.assertEqual(stars, "stars")
         np.testing.assert_allclose(errors, [[0.036, 0.072], [0.108, 0.144]])
+        np.testing.assert_allclose(errors_pm, [[0.1, 0.2], [0.3, 0.4]])
         del columns["dec_error"]
         with self.assertRaisesRegex(PipelineError, "M.tab"):
+            psfqc.read_gaia(master)
+        master.paths_full = []
+        master.setup = SimpleNamespace(folders={"master_object": "/run/master/"})
+        message = "No master astrometry .* /run/master/"
+        with self.assertRaisesRegex(PipelineFileNotFoundError, message):
             psfqc.read_gaia(master)
 
     def test_quality(self):
@@ -360,6 +406,23 @@ class TestNewPlots(unittest.TestCase):
                     axes = self.plot(name)
                     k = 4 if name == "residuals" and n == 5 else n
                     self.assertIn(f"too few sources ({k})", self.texts(axes))
+
+    def test_nothing_in_the_axes(self):
+        """Enough rows, but none in the range of the density."""
+        self.catalog["SPREAD_MODEL"] = 5.0
+        self.catalog["RCHI2"] = self.catalog["FRACFLUX"] = 1e6
+        self.assertIn("too few sources (0)", self.texts(self.plot("morphology")[:1]))
+        notes = self.texts(self.plot("quality"))
+        self.assertEqual(notes.count("too few sources (0)"), 2)
+
+    def test_too_few_per_bin(self):
+        """Enough rows, but less than 20 in each bin."""
+        self.catalog["MAG"] = np.linspace(8, 18, self.N)
+        self.catalog["SPREAD_MODEL"] = np.linspace(-0.019, 0.019, self.N)
+        axes = self.plot("astrometry")
+        self.assertEqual(self.texts(axes), ["too few sources (100)"] * 3)
+        right = self.plot("morphology")[1:2]
+        self.assertEqual(self.texts(right), ["too few sources (100)"])
 
     def test_named_errors(self):
         os.remove(self.path("T.weight.fits"))

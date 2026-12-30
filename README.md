@@ -362,7 +362,7 @@ up to 5 GB in globular clusters.
 | `qc/photometry/<name>.psf.detections.pdf` | number counts of the kinds of rows against SX, share and map of the `GOOD` rows without an SX source |
 | `qc/photometry/<name>.psf.neighbors.pdf` | density of fainter rows around bright stars, and difference to 2MASS against the flux of close neighbors |
 | `qc/photometry/<name>.psf.morphology.pdf` | `SPREAD_MODEL` against magnitude, and the flux that extended sources lose against `SX_MAGTOT` |
-| `qc/photometry/<name>.psf.astrom.pdf` | positions against Gaia: offset and scatter, with those of the SX positions, and the width of the differences in units of their errors |
+| `qc/photometry/<name>.psf.astrom.pdf` | PSF minus Gaia positions: offset and scatter, with the scatter of the SX positions, and the width of the differences in units of their errors |
 | `qc/photometry/<name>.psf.quality.pdf` | `RCHI2` and `FRACFLUX` against magnitude |
 
 With `build_stacks: true` the PSF is made anew from the stacks of the run, without it the `psfmix` file of an earlier

@@ -4410,6 +4410,7 @@ class Tile(SkyImages):
                     "inputs": inputs,
                     "dpi": setup.qc_plot_dpi,
                 }
+                sources = psfqc.read_sources(setup.path_coadd_sources)
                 psfqc.plot_residuals(
                     path=f"{base}.residuals.pdf",
                     share=share,
@@ -4421,12 +4422,12 @@ class Tile(SkyImages):
                     path=f"{base}.phot.2D.pdf",
                     share=share,
                     ref=reference,
-                    path_sources=setup.path_coadd_sources,
+                    sources=sources,
                     **rows,
                 )
                 psfqc.plot_detections(
                     path=f"{base}.detections.pdf",
-                    path_sources=setup.path_coadd_sources,
+                    sources=sources,
                     **rows,
                 )
                 psfqc.plot_neighbors(
@@ -4439,12 +4440,12 @@ class Tile(SkyImages):
                 )
                 psfqc.plot_morphology(
                     path=f"{base}.morphology.pdf",
-                    path_sources=setup.path_coadd_sources,
+                    sources=sources,
                     **rows,
                 )
                 psfqc.plot_astrometry(
                     path=f"{base}.astrom.pdf",
-                    path_sources=setup.path_coadd_sources,
+                    sources=sources,
                     gaia=gaia,
                     **rows,
                 )

@@ -46,6 +46,7 @@ __all__ = [
     "assign_sources",
     "forced_rows",
     "magnitude",
+    "match_window",
     "read_reference",
     "read_sx",
     "zero_point",
@@ -119,6 +120,21 @@ def read_reference(master, band: str, path_ctab: str) -> Reference:
     ok = np.isfinite(ra) & np.isfinite(dec) & np.isfinite(mag)
     sky = SkyCoord(ra[ok], dec[ok], unit="deg")
     return Reference(limits, sky, mag[ok], err[ok])
+
+
+def match_window(
+    use: np.ndarray, ra: np.ndarray, dec: np.ndarray, ref: Reference
+) -> tuple[np.ndarray, np.ndarray]:
+    """Rows of ``use`` (mask) with a 2MASS star of the calibration window, and the index of
+    that star; the matching of get_zeropoint, which does not say what it used."""
+    k = np.flatnonzero(use)
+    window = np.flatnonzero((ref.mag >= ref.limits[0]) & (ref.mag <= ref.limits[1]))
+    if len(k) == 0 or len(window) == 0:
+        return k[:0], window[:0]
+    sky = SkyCoord(ra[k], dec[k], unit="deg")
+    i, d, _ = sky.match_to_catalog_sky(ref.sky[window])
+    near = d.arcsec < MATCH_ARCSEC
+    return k[near], window[i[near]]
 
 
 def _neighbor_share(
@@ -204,18 +220,13 @@ def zero_point(
     use &= np.isfinite(mag) & np.isfinite(err)
     window = (ref.mag >= ref.limits[0]) & (ref.mag <= ref.limits[1])
 
-    # the matching of get_zeropoint, which does not say how many stars it used
-    n = [int(use.sum()), int(window.sum()), 0, 0]
-    if min(n[:2]) > 0:
-        sky = SkyCoord(ra[use], dec[use], unit="deg")
-        i, d, _ = sky.match_to_catalog_sky(ref.sky[window])
-        near = d.arcsec < MATCH_ARCSEC
-        k, i = np.flatnonzero(use)[near], np.flatnonzero(window)[i[near]]
+    k, i = match_window(use, ra, dec, ref)
+    n = [int(use.sum()), int(window.sum()), len(k), 0]
+    if len(k):
         diff = ref.mag[i] - mag[k]
         with np.errstate(divide="ignore"):
             w = 1 / (ref.err[i] ** 2 + err[k] ** 2)
         w[~np.isfinite(w)] = 0
-        n[2] = len(k)
         if (w > 0).any():
             mean, kept = _clipped_mean(diff, w)
             n[3] = int(kept.sum())
@@ -229,7 +240,7 @@ def zero_point(
         )
     zp = float(
         get_zeropoint(
-            skycoord1=sky,
+            skycoord1=SkyCoord(ra[use], dec[use], unit="deg"),
             mag1=mag[use],
             magerr1=err[use],
             skycoord2=ref.sky,

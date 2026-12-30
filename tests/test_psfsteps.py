@@ -135,6 +135,7 @@ class TestPsfCatalog(StepCase):
                 os.path.exists(self.setup.path_coadd_psf_images)
             )
         self.patch("psfqc", read_gaia=calls.read_gaia, **plots)
+        self.patch("psfqc", read_sources=calls.read_sources)
 
     def test_catalog(self):
         calls, setup = self.calls, self.setup
@@ -181,6 +182,7 @@ class TestPsfCatalog(StepCase):
             self.assertEqual(kwargs["path"], path)
             self.assertEqual(kwargs.get("fitted", "cat"), "cat")
             self.assertEqual(kwargs.get("share", "share"), "share")
+        calls.read_sources.assert_called_once_with(setup.path_coadd_sources)
         kwargs = calls.plot_neighbors.call_args[1]
         self.assertEqual(kwargs["calibrators"], "calibrators")
 
@@ -188,7 +190,7 @@ class TestPsfCatalog(StepCase):
         self.setup.qc_plots = False
         Tile.build_psf_catalog(self.tile)
         self.calls.write_catalog.assert_called_once()
-        for name in ("read_gaia", *self.plots):
+        for name in ("read_gaia", "read_sources", *self.plots):
             getattr(self.calls, name).assert_not_called()
 
     def test_inputs_before_the_fit(self):

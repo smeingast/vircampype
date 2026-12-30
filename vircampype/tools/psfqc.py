@@ -22,9 +22,10 @@ import numpy as np
 from astropy.coordinates import SkyCoord
 from astropy.io import fits
 from astropy.table import QTable, Table
+from astropy.time import Time
 from scipy.spatial import cKDTree
 
-from vircampype.pipeline.errors import PipelineValueError
+from vircampype.pipeline.errors import PipelineFileNotFoundError, PipelineValueError
 from vircampype.tools.plottools import draw_phot_reference
 from vircampype.tools.psfinputs import PsfInputs, named_errors
 from vircampype.tools.psfrows import (
@@ -33,6 +34,7 @@ from vircampype.tools.psfrows import (
     MATCH_ARCSEC,
     ZP_SUPPORT,
     Reference,
+    match_window,
 )
 from vircampype.tools.wcstools import binned_median_sigma, gaia_refscatter
 
@@ -50,6 +52,7 @@ __all__ = [
     "plot_reference",
     "plot_residuals",
     "read_gaia",
+    "read_sources",
 ]
 
 BIN = 32  # px of the tile per pixel of the residual image
@@ -70,7 +73,7 @@ COUNT_BIN = 250  # px of the map of rows without an SX source
 BRIGHT_MAX = 5000  # stars with counted neighbors
 RING_FWHM, INNER_FWHM, OUTER_FWHM = 0.5, 10, 15  # ring width, reference ring
 RING_MIN = 50  # rows of a curve in the reference ring
-RING_GAP = 0.01  # share of the pixels around a star that may be unusable
+RING_SATURATED = 0.01  # share of the pixels around a star that may be saturated
 FRACFLUX_EDGES = (-np.inf, 0.5, 0.9, np.inf)
 SHARE_EDGES = np.arange(-3, 1.01, 0.25)  # log10
 EXTENDED_SNR = 20
@@ -117,6 +120,13 @@ def _too_few(ax, n: int) -> None:
     ax.text(0.5, 0.5, text, ha="center", va="center", transform=ax.transAxes)
 
 
+def _note_if_empty(ax, n: int) -> None:
+    """The note for a panel of which no bin has enough of its ``n`` sources. To be called
+    before lines are added that do not depend on the data."""
+    if not any(np.isfinite(line.get_ydata()).any() for line in ax.lines):
+        _too_few(ax, n)
+
+
 def _match_reference(
     catalog: QTable, ref: Reference
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -132,12 +142,18 @@ def _match_reference(
     return use[near], x, x - np.asarray(catalog["MAG"], float)[use[near]]
 
 
-def _read_sources(path: str) -> Table:
-    """ID, MAG, CLS, and CLEAN (not contaminated) of the SX source list."""
+def read_sources(path: str) -> Table:
+    """ID, RA, DEC, MAG, CLS, and CLEAN (not contaminated) of the SX source list."""
     with named_errors(path):
         d = fits.getdata(path, 1)
         t = Table({"ID": np.char.strip(np.asarray(d["ID"], "U20"))})
-        t["MAG"], t["CLS"] = np.asarray(d["MAG"], float), np.asarray(d["CLS"], float)
+        for c, name in (
+            ("RA", "RA_ICRS"),
+            ("DEC", "DEC_ICRS"),
+            ("MAG",) * 2,
+            ("CLS",) * 2,
+        ):
+            t[c] = np.asarray(d[name], float)
         t["CLEAN"] = ~np.asarray(d["CFLG"], bool)
     if len(t) == 0:
         raise PipelineValueError(f"{path}: no sources")
@@ -178,8 +194,14 @@ def _density(
     from matplotlib.colors import LogNorm
 
     x = np.arange(edges[0], edges[-1] + 0.05, 0.1)
-    *_, drawn = ax.hist2d(
-        mag, y, bins=[x, cells], norm=LogNorm(), cmap="viridis", rasterized=True
+    ax.set_xlim(x[0], x[-1])
+    count = np.histogram2d(mag, y, bins=[x, cells])[0]
+    if not count.any():  # nothing in the range of the axes
+        _too_few(ax, 0)
+        return
+    count = np.where(count > 0, count, np.nan).T
+    drawn = ax.pcolormesh(
+        x, cells, count, norm=LogNorm(), cmap="viridis", rasterized=True
     )
     fig.colorbar(drawn, ax=ax, label="GOOD rows per cell")
 
@@ -314,7 +336,7 @@ def plot_compare(
     """
     import matplotlib.pyplot as plt
 
-    sources = _read_sources(path_sources)
+    sources = read_sources(path_sources)
     ids, mag = np.asarray(sources["ID"]), np.asarray(sources["MAG"])
     star = np.asarray(sources["CLEAN"] & (sources["CLS"] > CLS_STAR))
     use = np.asarray(catalog["VALID"]) & (np.asarray(catalog["SX_MATCH"]) == 1)
@@ -517,7 +539,7 @@ def plot_phot2d(
     catalog: QTable,
     fitted: Table,
     share: np.ndarray,
-    path_sources: str,
+    sources: Table,
     ref: Reference,
     inputs: PsfInputs,
     dpi: int,
@@ -537,8 +559,8 @@ def plot_phot2d(
         ``TileFit.fit`` after ``assign_sources``.
     share : ndarray
         Neighbor share of the rows of ``fitted`` from ``zero_point``.
-    path_sources : str
-        SX source list of the tile.
+    sources : Table
+        ``read_sources``.
     ref : Reference
         ``read_reference``.
     inputs : PsfInputs
@@ -551,7 +573,6 @@ def plot_phot2d(
     catalog = catalog[: len(fitted)]
     row, mag, diff = _match_reference(catalog, ref)
     window = (mag >= ref.limits[0]) & (mag <= ref.limits[1])
-    sources = _read_sources(path_sources)
     use = np.asarray(catalog["VALID"]) & (np.asarray(catalog["SX_MATCH"]) == 1)
     use &= _isolated(catalog, share) & (np.asarray(catalog["SNR"]) >= MAP_SNR)
     use = np.flatnonzero(use)
@@ -613,7 +634,7 @@ def plot_detections(
     path: str,
     catalog: QTable,
     fitted: Table,
-    path_sources: str,
+    sources: Table,
     inputs: PsfInputs,
     dpi: int,
 ) -> None:
@@ -629,8 +650,8 @@ def plot_detections(
         ``build_catalog``.
     fitted : Table
         ``TileFit.fit``.
-    path_sources : str
-        SX source list of the tile.
+    sources : Table
+        ``read_sources``.
     inputs : PsfInputs
         Of the tile.
     dpi : int
@@ -641,7 +662,6 @@ def plot_detections(
     mag, good = np.asarray(catalog["MAG"], float), np.asarray(catalog["GOOD"])
     match = np.asarray(catalog["SX_MATCH"])
     forced = np.asarray(catalog["ORIGIN"]) == 1
-    sources = _read_sources(path_sources)
     sx = np.asarray(sources["MAG"])[np.asarray(sources["CLEAN"])]
     sx = sx[np.isfinite(sx)]
     alone = good & (match == 0)
@@ -657,7 +677,7 @@ def plot_detections(
         (
             "Forced at an SX position, VALID",
             mag[forced & np.asarray(catalog["VALID"])],
-            {"color": AQUA, "ls": "-."},
+            {"color": AQUA, "ls": "-.", "lw": 2},
         ),
     ]
     edges = _magnitude_edges(sx, mag[good])
@@ -803,14 +823,13 @@ def plot_neighbors(
     stars = stars[np.argsort(mag[stars], kind="stable")][:BRIGHT_MAX]
     images = [(p, 0) for p in (inputs.path_weight, inputs.path_satmap)]
     weight, sat = _stamps(images, inputs.shape, *xy[stars].T, half)
-    unusable = (~(weight > 0) | (sat > 0)).mean(axis=(1, 2))
-    stars = stars[unusable <= RING_GAP]
+    covered = (weight > 0).all(axis=(1, 2))
+    stars = stars[covered & ((sat > 0).mean(axis=(1, 2)) <= RING_SATURATED)]
     fracflux = np.asarray(catalog["FRACFLUX"], float)[good]
     kind = np.digitize(fracflux, FRACFLUX_EDGES[1:-1])
     kind[~np.isfinite(fracflux)] = -1
     counts, area, edges = _ring_density(xy, mag, kind, stars, fwhm)
     outer = edges[:-1] >= INNER_FWHM
-    left.axhline(1, color=INK, lw=0.8, zorder=0)
     names = ("FRACFLUX < 0.5", "FRACFLUX 0.5-0.9", r"FRACFLUX $\geq$ 0.9")
     if len(stars) < MIN_SOURCES:
         _too_few(left, len(stars))
@@ -829,7 +848,9 @@ def plot_neighbors(
             left.fill_between(r, y - dy, y + dy, color=color, alpha=0.25, lw=0)
             label = f"{name} ({count.sum()} rows)"
             left.plot(r, y, color=color, marker="o", ms=3, lw=1.5, label=label)
+        _note_if_empty(left, sum(count.sum() for count in counts[:3]))
         left.legend(loc="upper right", fontsize=9)
+    left.axhline(1, color=INK, lw=0.8, zorder=0)
     left.set_xlim(0, OUTER_FWHM)
     left.set_ylim(0, None)
     left.set_xlabel(f"Distance to the bright star (FWHM of the tile, {fwhm:.2f} px)")
@@ -840,9 +861,11 @@ def plot_neighbors(
     )
     _ticks(left)
 
-    row, x, y = _match_reference(catalog, ref)
-    window = (x >= ref.limits[0]) & (x <= ref.limits[1]) & np.isfinite(share[row])
-    row, y = row[window], y[window]
+    # right: the stars of the zero point and those that it leaves out for a neighbor
+    ra, dec = (np.asarray(catalog[c], float) for c in ("RA_ICRS", "DEC_ICRS"))
+    use = np.asarray(catalog["VALID"]) & np.isfinite(share)
+    row, i = match_window(use, ra, dec, ref)
+    y = ref.mag[i] - np.asarray(catalog["MAG"], float)[row]
     kept = calibrators[row]
     with np.errstate(divide="ignore"):
         x = np.log10(share[row])
@@ -913,7 +936,7 @@ def plot_morphology(
     path: str,
     catalog: QTable,
     fitted: Table,
-    path_sources: str,
+    sources: Table,
     inputs: PsfInputs,
     dpi: int,
 ) -> None:
@@ -930,8 +953,8 @@ def plot_morphology(
         ``build_catalog``.
     fitted : Table
         ``TileFit.fit`` after ``assign_sources``.
-    path_sources : str
-        SX source list of the tile.
+    sources : Table
+        ``read_sources``.
     inputs : PsfInputs
         Of the tile.
     dpi : int
@@ -971,13 +994,11 @@ def plot_morphology(
 
     use = good & (np.asarray(catalog["SX_MATCH"]) == 1) & np.isfinite(total)
     use = np.flatnonzero(use & (np.asarray(catalog["SNR"]) >= EXTENDED_SNR))
-    sources = _read_sources(path_sources)[np.asarray(fitted["SX_ROW"])[use]]
+    sources = sources[np.asarray(fitted["SX_ROW"])[use]]
     clean = np.asarray(sources["CLEAN"])
     use, star = use[clean], np.asarray(sources["CLS"])[clean] > CLS_STAR
     edges = np.linspace(*SPREAD, 61)
     centers = (edges[1:] + edges[:-1]) / 2
-    right.axhline(0, color=INK, lw=0.8, zorder=0)
-    right.axvline(0, color=INK, lw=0.8, zorder=0)
     kinds = (
         (star, BLUE, f"stars (SX class > {CLS_STAR})"),
         (~star, ORANGE, "other sources"),
@@ -989,8 +1010,9 @@ def plot_morphology(
         right.fill_between(centers, lo, hi, color=color, alpha=0.25, lw=0)
         label = f"{len(k)} {name}"
         right.plot(centers, mid, color=color, marker="o", ms=3, lw=1.5, label=label)
-    if len(use) < MIN_SOURCES:
-        _too_few(right, len(use))
+    _note_if_empty(right, len(use))
+    right.axhline(0, color=INK, lw=0.8, zorder=0)
+    right.axvline(0, color=INK, lw=0.8, zorder=0)
     right.legend(loc="upper left", fontsize=9)
     right.set_title(f"S/N $\\geq$ {EXTENDED_SNR}, also in SX: median and 16-84 %")
     right.set_xlim(*SPREAD)
@@ -1001,31 +1023,37 @@ def plot_morphology(
     _save(fig, path, dpi)
 
 
-def read_gaia(master) -> tuple[SkyCoord, np.ndarray]:
+def read_gaia(master) -> tuple[SkyCoord, np.ndarray, np.ndarray]:
     """Stars of the master astrometry (``get_master_astrometry``) with their proper
-    motions, and the errors of RA cos(Dec) and Dec (mas) at the epoch of the master, shape
-    (2, n)."""
+    motions, and per axis (RA cos(Dec), Dec) the errors of position (mas) and proper motion
+    (mas / yr), shape (2, n). The position errors are those at the epoch of the master
+    (``obstime`` of the stars): of the run, or of Gaia without ``warp_gaia``."""
+    if not master.paths_full:
+        raise PipelineFileNotFoundError(
+            f"No master astrometry (MASTER-ASTROMETRY) in "
+            f"{master.setup.folders['master_object']}"
+        )
     with named_errors(master.paths_full[0]):
         stars = master.skycoord[0][0]
-        errors = [
-            np.asarray(master.get_columns(c)[0][0], float) * 3.6e6  # from deg
-            for c in ("ra_error", "dec_error")
-        ]
-    return stars, np.array(errors)
+        errors, errors_pm = (
+            np.array([np.asarray(master.get_columns(c)[0][0], float) for c in names])
+            for names in (("ra_error", "dec_error"), ("pmra_error", "pmdec_error"))
+        )
+    return stars, errors * 3.6e6, errors_pm  # positions from deg
 
 
 def plot_astrometry(
     path: str,
     catalog: QTable,
     fitted: Table,
-    path_sources: str,
-    gaia: tuple[SkyCoord, np.ndarray],
+    sources: Table,
+    gaia: tuple[SkyCoord, np.ndarray, np.ndarray],
     inputs: PsfInputs,
     dpi: int,
 ) -> None:
     """
     Are the PSF positions and their errors right against Gaia? Left: median and robust
-    scatter (1.4826 MAD) of Gaia minus PSF position of the GOOD rows, with the scatter of
+    scatter (1.4826 MAD) of PSF minus Gaia position of the GOOD rows, with the scatter of
     the SX positions of the same sources. Right: robust width of the difference in units
     of its error. Matches as the astrometry QC of the SX list (``gaia_refscatter``).
 
@@ -1037,9 +1065,9 @@ def plot_astrometry(
         ``build_catalog``.
     fitted : Table
         ``TileFit.fit`` after ``assign_sources``.
-    path_sources : str
-        SX source list of the tile.
-    gaia : tuple[SkyCoord, ndarray]
+    sources : Table
+        ``read_sources``.
+    gaia : tuple[SkyCoord, ndarray, ndarray]
         ``read_gaia``.
     inputs : PsfInputs
         Of the tile.
@@ -1057,21 +1085,20 @@ def plot_astrometry(
     )
     row = match["rows"]
     mag = np.asarray(catalog["MAG"], float)[row]
-    diff = -np.array([match["dx"], match["dy"]])  # Gaia - PSF
+    diff = np.array([match["dx"], match["dy"]])  # PSF - Gaia
     errors = np.array([np.asarray(catalog[c], float)[row] for c in ("RAERR", "DECERR")])
-    pull = diff / np.hypot(errors, gaia[1][:, match["reference"]])
+    # Gaia moved from the epoch of its position errors to that of the source
+    years = (Time(mjd[row], format="mjd") - gaia[0].obstime).to_value("yr")
+    errors_gaia, errors_pm = (e[:, match["reference"]] for e in gaia[1:])
+    pull = diff / np.sqrt(errors**2 + errors_gaia**2 + (errors_pm * years) ** 2)
 
     # the same sources in the SX list
-    with named_errors(path_sources):
-        d = fits.getdata(path_sources, 1)
-        sx = np.array([np.asarray(d[c], float) for c in ("RA_ICRS", "DEC_ICRS")])
-        clean = ~np.asarray(d["CFLG"], bool)
-    of = np.asarray(fitted["SX_ROW"])[row]
-    both = (np.asarray(catalog["SX_MATCH"])[row] == 1) & clean[of]
-    there = SkyCoord(*sx[:, of[both]], unit="deg")
+    sx = sources[np.asarray(fitted["SX_ROW"])[row]]
+    both = (np.asarray(catalog["SX_MATCH"])[row] == 1) & np.asarray(sx["CLEAN"])
+    there = SkyCoord(sx["RA"][both], sx["DEC"][both], unit="deg")
     here = SkyCoord(ra[row[both]], dec[row[both]], unit="deg")
     shift = [v.to_value("mas") for v in there.spherical_offsets_to(here)]
-    diff_sx = diff[:, both] + shift
+    diff_sx = diff[:, both] - shift
 
     fig = plt.figure(figsize=(15, 6.5), layout="constrained")
     grid = fig.add_gridspec(2, 2)
@@ -1097,15 +1124,17 @@ def plot_astrometry(
         low.plot(x, width, color=color, lw=1, ls="--", label=f"SExtractor, {name}")
         width = binned_median_sigma(mag, in_errors, edges, MIN_SOURCES)[2]
         right.plot(x, width, label=name, **kw)
+    for ax, n in ((top, len(row)), (low, both.sum()), (right, len(row))):
+        _note_if_empty(ax, n)
     where = (
         f"{len(row)} GOOD rows with a Gaia star, {mag.min():.1f}-{mag.max():.1f} mag"
     )
     top.set_title(where)
     top.axhline(0, color=INK, lw=0.8, zorder=0)
-    top.set_ylabel("Median Gaia $-$ PSF (mas)")
+    top.set_ylabel("Median PSF $-$ Gaia (mas)")
     top.tick_params(labelbottom=False)
     top.legend(fontsize=9)
-    low.set_ylabel("1.4826 MAD of Gaia $-$ catalog (mas)")
+    low.set_ylabel("1.4826 MAD of catalog $-$ Gaia (mas)")
     low.set_ylim(0, None)
     low.legend(
         fontsize=9, title=f"the {both.sum()} also in the SX list", loc="upper left"
@@ -1113,7 +1142,7 @@ def plot_astrometry(
     right.axhline(1, color=INK, lw=0.8, zorder=0)
     right.set_ylim(0, max(2, right.get_ylim()[1]))
     right.set_ylabel(
-        r"1.4826 MAD of (Gaia $-$ PSF) / $\sqrt{\sigma^2 + \sigma_{Gaia}^2}$"
+        r"1.4826 MAD of (PSF $-$ Gaia) / $\sqrt{\sigma^2 + \sigma_{Gaia}^2}$"
     )
     right.set_title("Difference in units of its error: 1 if the errors are right")
     right.legend(fontsize=9)
@@ -1148,22 +1177,22 @@ def plot_quality(
     import matplotlib.pyplot as plt
     from matplotlib.patheffects import withStroke
 
-    catalog = catalog[np.asarray(catalog["GOOD"])]
+    good = np.asarray(catalog["GOOD"])
     mag, chi2, fracflux = (
-        np.asarray(catalog[c], float) for c in ("MAG", "RCHI2", "FRACFLUX")
+        np.asarray(catalog[c], float)[good] for c in ("MAG", "RCHI2", "FRACFLUX")
     )
-    in_sx = np.asarray(catalog["SX_MATCH"]) > 0
+    in_sx = np.asarray(catalog["SX_MATCH"])[good] > 0
     fig, (left, right) = plt.subplots(ncols=2, figsize=(15, 6), layout="constrained")
     _title(fig, inputs, "where does the fit go wrong?")
     edges = _magnitude_edges(mag)  # and from 1 mag above the limit of the calibration
     first = min(edges[0], np.floor((ref.limits[0] - 1) / MAG_BIN) * MAG_BIN)
     edges = np.arange(first, edges[-1] + MAG_BIN / 2, MAG_BIN)
-    n = f"{len(catalog)} GOOD rows"
-    limit = {"color": "crimson", "ls": "--", "lw": 1.2}
+    n = f"{len(mag)} GOOD rows"
+    limit = {"color": "crimson", "ls": "--", "lw": 1.8}
     limit["label"] = f"bright limit of the calibration ({ref.limits[0]:.2f} mag)"
-    if len(catalog) < MIN_SOURCES:
+    if len(mag) < MIN_SOURCES:
         for ax in (left, right):
-            _too_few(ax, len(catalog))
+            _too_few(ax, len(mag))
     else:
         cells = np.geomspace(*RCHI2, 121)
         _density(fig, left, edges, mag, chi2, cells)
