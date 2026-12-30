@@ -160,16 +160,23 @@ class TestBackgroundStatistics(unittest.TestCase):
         sigma = self.assert_matches_reference(image, n_meshes=1)[1]
         self.assertAlmostEqual(sigma, 1, places=4)
 
+    def test_large_value_range(self):
+        # The median must keep its precision next to very large values
+        image = np.array([[10] * 5, [1e18] * 4 + [1e23]], np.float32)
+        mode = self.assert_matches_reference(image, n_meshes=1)[0]
+        self.assertEqual(mode, 10)
+
     def test_overflowing_mesh_is_skipped(self):
         image = noise((256, 768)).astype(np.float64)
         image[:, 512:] = 1e200
         image[::2, 512:] = -1e200
-        with np.errstate(over="ignore", invalid="ignore"):
-            result = background_statistics(image)
-            with self.assertRaises(PipelineValueError):
-                background_statistics(image[:, 512:])
-        self.assertTrue(np.all(np.isfinite(result)))
-        self.assertEqual(result, background_statistics(image[:, :512]))
+        expected = background_statistics(image[:, :512])
+        self.assertTrue(np.all(np.isfinite(expected)))
+        for state in ("warn", "raise"):
+            with self.subTest(state), np.errstate(over=state, invalid=state):
+                self.assertEqual(background_statistics(image), expected)
+                with self.assertRaises(PipelineValueError):
+                    background_statistics(image[:, 512:])
 
     def test_no_usable_mesh_raises(self):
         image = noise((300, 300))

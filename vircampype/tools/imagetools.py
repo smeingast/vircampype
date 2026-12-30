@@ -448,26 +448,27 @@ def _clipped_background(values: np.ndarray) -> tuple[float, float, float]:
     # The limits select a slice of the sorted values, so the median is read directly
     # Sorting is fastest in the native byte order and before the change to float64
     values = np.sort(values.astype(values.dtype.newbyteorder("="))).astype(np.float64)
-    # Relative to a central value, sigma is exactly 0 if all pixels are equal
-    center = values[values.size // 2]
-    values -= center
 
     lo, hi, sigma = 0, values.size, np.inf
-    for _ in range(100):
-        clipped, sigma_last = values[lo:hi], sigma
-        n = clipped.size
-        median = 0.5 * (clipped[(n - 1) // 2] + clipped[n // 2])
-        mean, sigma = clipped.mean(), clipped.std()
-        if sigma == 0 or not np.isfinite(sigma):
-            return float(center + median), float(sigma), np.nan
-        if abs(sigma / sigma_last - 1) < 1e-4:
-            break
-        lo = np.searchsorted(values, median - 3 * sigma, side="left")
-        hi = np.searchsorted(values, median + 3 * sigma, side="right")
+    # An overflow gives a non-finite sigma, which ends the loop
+    with np.errstate(over="ignore", invalid="ignore"):
+        for _ in range(100):
+            clipped, sigma_last = values[lo:hi], sigma
+            n = clipped.size
+            median = 0.5 * (clipped[(n - 1) // 2] + clipped[n // 2])
+            # Relative to the median, sigma is exactly 0 if all pixels are equal
+            delta = clipped - median
+            mean, sigma = median + delta.mean(), delta.std()
+            if sigma == 0 or not np.isfinite(sigma):
+                return float(median), float(sigma), np.nan
+            if abs(sigma / sigma_last - 1) < 1e-4:
+                break
+            lo = np.searchsorted(values, median - 3 * sigma, side="left")
+            hi = np.searchsorted(values, median + 3 * sigma, side="right")
 
     skew = (mean - median) / sigma
     background = 2.5 * median - 1.5 * mean if abs(skew) < 0.3 else median
-    return float(center + background), float(sigma), float(skew)
+    return float(background), float(sigma), float(skew)
 
 
 def background_statistics(
