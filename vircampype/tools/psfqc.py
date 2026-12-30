@@ -482,7 +482,6 @@ def plot_residuals(
     fig.colorbar(drawn, ax=left, label="Flux fraction per pixel", shrink=0.8)
     drawn = middle.imshow(rest, cmap=_diverging(), vmin=-limit, vmax=limit, **kw)
     fig.colorbar(drawn, ax=middle, label="Residual (% of peak)", shrink=0.8)
-    _corner(left, "Median star", 0, 1.01)
     for ax in (left, middle):
         ax.set_xlabel("X (px)")
         ax.set_ylabel("Y (px)")
@@ -516,9 +515,14 @@ def _map_bin(n: int, shape: tuple[int, int]) -> int:
 def _median_map(
     x: np.ndarray, y: np.ndarray, z: np.ndarray, shape: tuple[int, int], size: int
 ) -> np.ndarray:
-    """Medians in square bins of ``size`` px, NaN with less than MAP_MIN stars."""
+    """Medians in equal bins of at most ``size`` px that divide the tile evenly, NaN with
+    less than MAP_MIN stars."""
     ny, nx = (-(-n // size) for n in shape)
-    group = (y + 0.5) // size * nx + (x + 0.5) // size
+    i, j = (
+        np.clip((v + 0.5) * n // side, 0, n - 1)
+        for v, n, side in ((y, ny, shape[0]), (x, nx, shape[1]))
+    )
+    group = i * nx + j
     image = np.full(ny * nx, np.nan)
     for k, v in enumerate(_groups(group, z, ny * nx)):
         if len(v) >= MAP_MIN:
@@ -600,16 +604,14 @@ def plot_phot2d(
         drawn = ax.imshow(
             image,
             origin="lower",
-            extent=(0, image.shape[1] * size, 0, image.shape[0] * size),
+            extent=(0, nx, 0, ny),
             cmap=_diverging(),
             vmin=-MAP_LIMIT,
             vmax=MAP_LIMIT,
             interpolation="nearest",
         )
-        ax.set_xlim(0, nx)
-        ax.set_ylim(0, ny)
         fig.colorbar(drawn, ax=ax, extend="both", label=what, shrink=0.9)
-        _corner(ax, f"{len(z)} stars, rms {np.nanstd(image):.0f} mmag", 0, 1.01)
+        _corner(ax, f"{len(z)} stars, scatter {np.nanstd(image):.0f} mmag", 0, 1.01)
     _save(fig, path, dpi)
 
 
@@ -773,6 +775,7 @@ def plot_neighbors(
         Resolution of the points.
     """
     import matplotlib.pyplot as plt
+    from matplotlib.ticker import MaxNLocator
 
     fig, (left, right) = plt.subplots(ncols=2, figsize=(15, 6), layout="constrained")
 
@@ -808,6 +811,7 @@ def plot_neighbors(
     left.set_xlabel("Distance to bright star (FWHM)")
     left.set_ylabel("Relative source density")
     _ticks(left)
+    left.yaxis.set_major_locator(MaxNLocator(5, steps=[1, 2, 5, 10]))  # a tick at 1
 
     # right: the stars of the zero point and those that it leaves out for a neighbor
     ra, dec = (np.asarray(catalog[c], float) for c in ("RA_ICRS", "DEC_ICRS"))

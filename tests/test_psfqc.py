@@ -258,6 +258,12 @@ class TestNewPlots(unittest.TestCase):
         self.assertAlmostEqual(np.std(image[:, :10]), error, delta=0.4)
         self.assertAlmostEqual(image[:, :10].mean(), 5, delta=0.8)
         self.assertAlmostEqual(image[:, 10:].mean(), 35, delta=0.8)
+        # equal bins also if the size does not divide the tile, stars on the edge kept
+        image = psfqc._median_map(x, y, x, shape, 6000)
+        np.testing.assert_allclose(image, [[2500, 7500]] * 2, atol=100)
+        edge = np.full(10, 9999.8)
+        image = psfqc._median_map(edge, edge, edge, shape, 6000)
+        self.assertEqual(np.argwhere(np.isfinite(image)).tolist(), [[1, 1]])
         few = psfqc._median_map(x[:9], y[:9], z[:9], shape, 10000)
         self.assertTrue(np.isnan(few).all())
 
@@ -268,7 +274,7 @@ class TestNewPlots(unittest.TestCase):
         for ax, n, value in ((left, 100, 30), (right, 88, 20)):
             image = np.ma.filled(ax.images[0].get_array(), np.nan)
             np.testing.assert_allclose(image[np.isfinite(image)], value, atol=1e-3)
-            self.assertEqual(self.texts([ax]), [f"{n} stars, rms 0 mmag"])
+            self.assertEqual(self.texts([ax]), [f"{n} stars, scatter 0 mmag"])
 
     def test_phot2d_same_bins(self):
         """The panel with fewer stars sets the size of the bins of both."""
@@ -417,6 +423,11 @@ class TestNewPlots(unittest.TestCase):
                 self.assertNotRegex(part.get_text(), r"\bSX\b|GOOD|\brows\b")
             self.assertEqual(figure.get_suptitle() + figure.get_supxlabel(), "")
             self.assertEqual({ax.get_title() for ax in figure.axes}, {""})
+            above = [
+                t for ax in figure.axes for t in ax.texts if t.get_position()[1] > 1
+            ]
+            for part in above:
+                self.assertRegex(part.get_text(), r"^\d+ stars, scatter \d+ mmag$")
 
     def test_too_few(self):
         names = ("residuals", "phot2d", "detections", "neighbors", "morphology")
