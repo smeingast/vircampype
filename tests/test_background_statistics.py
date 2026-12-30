@@ -151,6 +151,26 @@ class TestBackgroundStatistics(unittest.TestCase):
             background_statistics(image), background_statistics(image[:, :256])
         )
 
+    def test_extreme_outlier(self):
+        # The outlier must not destroy the precision of the small values
+        values = np.ones(65536, np.float32)
+        values[:32768] = -1
+        values[0] = -1e9
+        image = np.random.default_rng(7).permutation(values).reshape(256, 256)
+        sigma = self.assert_matches_reference(image, n_meshes=1)[1]
+        self.assertAlmostEqual(sigma, 1, places=4)
+
+    def test_overflowing_mesh_is_skipped(self):
+        image = noise((256, 768)).astype(np.float64)
+        image[:, 512:] = 1e200
+        image[::2, 512:] = -1e200
+        with np.errstate(over="ignore", invalid="ignore"):
+            result = background_statistics(image)
+            with self.assertRaises(PipelineValueError):
+                background_statistics(image[:, 512:])
+        self.assertTrue(np.all(np.isfinite(result)))
+        self.assertEqual(result, background_statistics(image[:, :512]))
+
     def test_no_usable_mesh_raises(self):
         image = noise((300, 300))
         cases = {

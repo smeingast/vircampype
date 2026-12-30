@@ -441,27 +441,25 @@ def _clipped_background(values: np.ndarray) -> tuple[float, float, float]:
     Returns
     -------
     tuple[float, float, float]
-        Background, sigma and (mean - median) / sigma. Sigma is 0 and the skew NaN
-        if all pixels within the limits are equal.
+        Background, sigma and (mean - median) / sigma. The skew is NaN if sigma is
+        0 (all pixels within the limits are equal) or not finite (overflow).
 
     """
-    # The limits select a slice of the sorted values: the median is read directly,
-    # mean and sigma come from cumulative sums (relative to a central value)
+    # The limits select a slice of the sorted values, so the median is read directly
     # Sorting is fastest in the native byte order and before the change to float64
     values = np.sort(values.astype(values.dtype.newbyteorder("="))).astype(np.float64)
+    # Relative to a central value, sigma is exactly 0 if all pixels are equal
     center = values[values.size // 2]
     values -= center
-    sums = np.concatenate(([0.0], np.cumsum(values)))
-    squares = np.concatenate(([0.0], np.cumsum(values**2)))
 
     lo, hi, sigma = 0, values.size, np.inf
     for _ in range(100):
-        n, sigma_last = hi - lo, sigma
-        median = 0.5 * (values[lo + (n - 1) // 2] + values[lo + n // 2])
-        mean = (sums[hi] - sums[lo]) / n
-        sigma = np.sqrt(max((squares[hi] - squares[lo]) / n - mean**2, 0.0))
-        if sigma == 0:
-            return float(center + median), 0.0, np.nan
+        clipped, sigma_last = values[lo:hi], sigma
+        n = clipped.size
+        median = 0.5 * (clipped[(n - 1) // 2] + clipped[n // 2])
+        mean, sigma = clipped.mean(), clipped.std()
+        if sigma == 0 or not np.isfinite(sigma):
+            return float(center + median), float(sigma), np.nan
         if abs(sigma / sigma_last - 1) < 1e-4:
             break
         lo = np.searchsorted(values, median - 3 * sigma, side="left")
@@ -482,7 +480,8 @@ def background_statistics(
     Each mesh is clipped as in SExtractor and SWarp, so that sigma is the pixel noise
     between the sources. The results are the medians over the meshes, which makes them
     independent of the image size. A mesh counts if at least half of its pixels are
-    usable and its sigma is > 0. One mesh is in memory at a time (memmap input).
+    usable and its sigma is finite and > 0. One mesh is in memory at a time (memmap
+    input).
 
     Parameters
     ----------
@@ -517,13 +516,13 @@ def background_statistics(
             if np.count_nonzero(good) < 0.5 * good.size:
                 continue
             stats = _clipped_background(pixels[good])
-            if stats[1] > 0:
+            if np.all(np.isfinite(stats)) and stats[1] > 0:
                 meshes.append(stats)
 
     if not meshes:
         raise PipelineValueError(
             f"No background statistics for {name}: no {size} x {size} px mesh has at "
-            f"least 50% usable pixels (finite, weight > 0) and a noise > 0",
+            f"least 50% usable pixels (finite, weight > 0) and a finite noise > 0",
             logger=logger,
         )
     mode, sigma, skew = np.median(meshes, axis=0)
