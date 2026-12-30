@@ -11,7 +11,8 @@
 - ``<tile>.psf.astrom.pdf``: positions and their errors against Gaia, and those of SX.
 - ``<tile>.psf.quality.pdf``: RCHI2 and FRACFLUX against the magnitude.
 
-A panel whose sample is too small says so. The rows of ``TileFit.fit`` come first in the
+The figures have short labels only; README.md says what they show. A panel whose sample is
+too small says so. The rows of ``TileFit.fit`` come first in the
 catalog and in the same order.
 """
 
@@ -29,7 +30,6 @@ from vircampype.pipeline.errors import PipelineFileNotFoundError, PipelineValueE
 from vircampype.tools.plottools import draw_phot_reference
 from vircampype.tools.psfinputs import PsfInputs, named_errors
 from vircampype.tools.psfrows import (
-    ISO_RADIUS,
     ISO_SHARE,
     MATCH_ARCSEC,
     ZP_SUPPORT,
@@ -72,9 +72,8 @@ MAG_BIN = 0.25  # mag
 COUNT_BIN = 250  # px of the map of rows without an SX source
 BRIGHT_MAX = 5000  # stars with counted neighbors
 RING_FWHM, INNER_FWHM, OUTER_FWHM = 0.5, 10, 15  # ring width, reference ring
-RING_MIN = 50  # rows of a curve in the reference ring
+RING_MIN = 50  # rows in the reference ring
 RING_SATURATED = 0.01  # share of the pixels around a star that may be saturated
-FRACFLUX_EDGES = (-np.inf, 0.5, 0.9, np.inf)
 SHARE_EDGES = np.arange(-3, 1.01, 0.25)  # log10
 EXTENDED_SNR = 20
 GAIA_BIN = 0.5  # mag
@@ -82,7 +81,7 @@ RCHI2 = (0.1, 1e4)  # axis
 SPREAD, LOSS = (-0.02, 0.04), (-0.5, 2.5)  # axes: SPREAD_MODEL, mag
 
 INK, GREY = "0.15", "0.55"
-BLUE, ORANGE, AQUA, VIOLET = "#257de0", "#f47230", "#00b894", "#6a4ce2"
+BLUE, ORANGE, AQUA = "#257de0", "#f47230", "#00b894"
 DIVERGING = ("#104281", "#2a78d6", "#efefef", "#e34948", "#8c1c1c")
 
 
@@ -110,9 +109,12 @@ def _diverging():
     return cmap
 
 
-def _title(fig, inputs: PsfInputs, question: str) -> None:
-    name = os.path.basename(inputs.path_tile).removesuffix(".fits")
-    fig.suptitle(f"{name}: {question}")
+def _corner(ax, text: str, x: float, y: float) -> None:
+    """Text in the corner of a panel that is nearest to ``x``, ``y`` (0 to 1); for a panel
+    full of data above it (``y`` > 1)."""
+    ha = "left" if x < 0.5 else "right"
+    va = "top" if 0.5 < y <= 1 else "bottom"
+    ax.text(x, y, text, ha=ha, va=va, fontsize=9, transform=ax.transAxes)
 
 
 def _too_few(ax, n: int) -> None:
@@ -203,7 +205,7 @@ def _density(
     drawn = ax.pcolormesh(
         x, cells, count, norm=LogNorm(), cmap="viridis", rasterized=True
     )
-    fig.colorbar(drawn, ax=ax, label="GOOD rows per cell")
+    fig.colorbar(drawn, ax=ax, label="Sources per bin")
 
 
 def _isolated(catalog: QTable, share: np.ndarray) -> np.ndarray:
@@ -455,11 +457,11 @@ def plot_residuals(
     residual = (image - sky - model)[good] / scale
 
     fig = plt.figure(figsize=(16, 5), layout="constrained")
+    fig.get_layout_engine().set(wspace=0.06)  # labels of the color scales
     grid = fig.add_gridspec(2, 3)
     left, middle = (fig.add_subplot(grid[:, k]) for k in range(2))
     top = fig.add_subplot(grid[0, 2])
     low = fig.add_subplot(grid[1, 2], sharex=top)
-    _title(fig, inputs, "does the tile PSF describe the stars?")
     if len(use) < MIN_SOURCES:
         for ax in (left, middle, top, low):
             _too_few(ax, len(use))
@@ -477,11 +479,10 @@ def plot_residuals(
         cmap="magma",
         **kw,
     )
-    fig.colorbar(drawn, ax=left, label="Share of the flux per pixel", shrink=0.8)
+    fig.colorbar(drawn, ax=left, label="Flux fraction per pixel", shrink=0.8)
     drawn = middle.imshow(rest, cmap=_diverging(), vmin=-limit, vmax=limit, **kw)
-    fig.colorbar(drawn, ax=middle, label="Residual (% of the peak)", shrink=0.8)
-    left.set_title("Median star, sky subtracted")
-    middle.set_title("The same after all sources are subtracted")
+    fig.colorbar(drawn, ax=middle, label="Residual (% of peak)", shrink=0.8)
+    _corner(left, "Median star", 0, 1.01)
     for ax in (left, middle):
         ax.set_xlabel("X (px)")
         ax.set_ylabel("Y (px)")
@@ -498,40 +499,31 @@ def plot_residuals(
     top.set_ylim(1e-2, 200)
     top.set_ylabel("Star (% of peak)")
     top.tick_params(labelbottom=False)
-    top.set_title("Radial profile: median and 16-84 % of the stars")
+    _corner(top, f"{len(use)} stars", 0.97, 0.94)
     low.axhline(0, color=INK, lw=0.8, zorder=0)
     low.set_xlim(0, STAR_HALF)
     low.set_xlabel("Radius (px)")
     low.set_ylabel("Residual (% of peak)")
     _ticks(low)
-    fig.supxlabel(
-        f"{len(use)} isolated, unsaturated stars of {ref.limits[0]:.1f}-"
-        f"{ref.limits[1]:.1f} mag (PSF, {inputs.band}), each divided by its PSF flux. "
-        f"Stamps are cut at whole pixels, not recentered; the profile uses the fitted "
-        f"positions.",
-        fontsize=9,
-    )
     _save(fig, path, dpi)
 
 
+def _map_bin(n: int, shape: tuple[int, int]) -> int:
+    """Size (px) of square bins with MAP_STARS of ``n`` stars on average."""
+    return max(int(np.ceil(np.sqrt(MAP_STARS * shape[0] * shape[1] / n))), MAP_BIN)
+
+
 def _median_map(
-    x: np.ndarray, y: np.ndarray, z: np.ndarray, shape: tuple[int, int]
-) -> tuple[np.ndarray, int, float]:
-    """Medians in square bins with MAP_STARS stars on average, the bin size (px), and the
-    rms error of the medians from the values in their bins. Bins below MAP_MIN are NaN."""
-    size = int(np.ceil(np.sqrt(MAP_STARS * shape[0] * shape[1] / len(z))))
-    size = max(size, MAP_BIN)
+    x: np.ndarray, y: np.ndarray, z: np.ndarray, shape: tuple[int, int], size: int
+) -> np.ndarray:
+    """Medians in square bins of ``size`` px, NaN with less than MAP_MIN stars."""
     ny, nx = (-(-n // size) for n in shape)
     group = (y + 0.5) // size * nx + (x + 0.5) // size
-    image, errors = np.full(ny * nx, np.nan), []
+    image = np.full(ny * nx, np.nan)
     for k, v in enumerate(_groups(group, z, ny * nx)):
         if len(v) >= MAP_MIN:
-            # 1 sigma of the rank of the median, for any distribution
-            step = 50 / np.sqrt(len(v))
-            lo, image[k], hi = np.percentile(v, [50 - step, 50, 50 + step])
-            errors.append((hi - lo) / 2)
-    error = float(np.sqrt(np.mean(np.square(errors)))) if errors else np.nan
-    return image.reshape(ny, nx), size, error
+            image[k] = np.median(v)
+    return image.reshape(ny, nx)
 
 
 def plot_phot2d(
@@ -547,7 +539,7 @@ def plot_phot2d(
     """
     Is the PSF photometry flat over the tile? Left: 2MASS minus PSF magnitude, rows of
     ``plot_reference`` in the calibration window. Right: PSF minus SX magnitude, isolated
-    stars of ``plot_compare`` with S/N of MAP_SNR or more.
+    stars of ``plot_compare`` with S/N of MAP_SNR or more. Same bins in both.
 
     Parameters
     ----------
@@ -582,14 +574,17 @@ def plot_phot2d(
     x, y = (np.asarray(fitted[c], float) for c in ("X_TILE", "Y_TILE"))
 
     fig, axes = plt.subplots(ncols=2, figsize=(15, 6.5), layout="constrained")
-    _title(fig, inputs, "is the PSF photometry flat over the tile?")
     ny, nx = inputs.shape
-    panels = (
-        (f"2MASS $-$ PSF, {inputs.band}", row[window], diff[window]),
-        (f"PSF $-$ SExtractor, {inputs.band}", use[star], sx),
-    )
+    panels = [
+        (what, rows[np.isfinite(z)], 1000 * z[np.isfinite(z)])
+        for what, rows, z in (
+            ("2MASS $-$ PSF (mmag)", row[window], diff[window]),
+            ("PSF $-$ SExtractor (mmag)", use[star], sx),
+        )
+    ]
+    number = [len(z) for *_, z in panels if len(z) >= MIN_SOURCES]
+    size = _map_bin(min(number), inputs.shape) if number else 0
     for ax, (what, rows, z) in zip(axes, panels):
-        rows, z = rows[np.isfinite(z)], 1000 * z[np.isfinite(z)]
         ax.set_xlim(0, nx)
         ax.set_ylim(0, ny)
         ax.set_aspect("equal")
@@ -598,9 +593,8 @@ def plot_phot2d(
         _ticks(ax)
         image = np.array([np.nan])
         if len(z) >= MIN_SOURCES:
-            image, size, error = _median_map(x[rows], y[rows], z, inputs.shape)
+            image = _median_map(x[rows], y[rows], z, inputs.shape, size)
         if not np.isfinite(image).any():
-            ax.set_title(what)
             _too_few(ax, len(z))
             continue
         drawn = ax.imshow(
@@ -614,19 +608,8 @@ def plot_phot2d(
         )
         ax.set_xlim(0, nx)
         ax.set_ylim(0, ny)
-        fig.colorbar(drawn, ax=ax, extend="both", label="Median (mmag)", shrink=0.9)
-        ax.set_title(
-            f"{what}: {len(z)} stars, {size} px bins\nmedian {np.median(z):.0f} mmag, "
-            f"rms of the bins {np.nanstd(image):.0f} mmag ({error:.0f} expected from "
-            f"the scatter)",
-            fontsize=10,
-        )
-    fig.supxlabel(
-        f"Left: all stars of {ref.limits[0]:.1f}-{ref.limits[1]:.1f} mag, also those "
-        f"with neighbors, whose light can be in the 2MASS magnitude. Right: isolated "
-        f"stars with S/N $\\geq$ {MAP_SNR}.",
-        fontsize=9,
-    )
+        fig.colorbar(drawn, ax=ax, extend="both", label=what, shrink=0.9)
+        _corner(ax, f"{len(z)} stars, rms {np.nanstd(image):.0f} mmag", 0, 1.01)
     _save(fig, path, dpi)
 
 
@@ -666,16 +649,11 @@ def plot_detections(
     sx = sx[np.isfinite(sx)]
     alone = good & (match == 0)
     kinds = [
-        ("SExtractor list, valid", sx, {"color": GREY, "lw": 4, "alpha": 0.6}),
-        ("GOOD, also in SX", mag[good & (match == 1)], {"color": BLUE}),
-        ("GOOD, not in SX", mag[alone], {"color": ORANGE}),
+        ("SExtractor", sx, {"color": GREY, "lw": 4, "alpha": 0.6}),
+        ("PSF, in SExtractor", mag[good & (match > 0)], {"color": BLUE}),
+        ("PSF only", mag[alone], {"color": ORANGE}),
         (
-            "GOOD, linked to the nearest SX source",
-            mag[good & (match == 2)],
-            {"color": VIOLET, "ls": "--"},
-        ),
-        (
-            "Forced at an SX position, VALID",
+            "Forced fit",
             mag[forced & np.asarray(catalog["VALID"])],
             {"color": AQUA, "ls": "-.", "lw": 2},
         ),
@@ -687,26 +665,15 @@ def plot_detections(
     top = fig.add_subplot(grid[0, 0])
     low = fig.add_subplot(grid[1, 0], sharex=top)
     right = fig.add_subplot(grid[:, 1])
-    _title(fig, inputs, "what is in the PSF catalog?")
     for name, values, style in kinds:
-        if name == kinds[3][0] and len(values) == 0:
-            continue
         count = np.histogram(values, edges)[0]
         # no line where there is nothing: 0 has no place on a log axis
         count = np.where(count > 0, count, np.nan)
-        style = {"lw": 1.5, "label": f"{name} ({len(values)})"} | style
-        top.stairs(count, edges, **style)
+        top.stairs(count, edges, label=name, **{"lw": 1.5} | style)
     top.set_yscale("log")
-    top.set_ylim(0.7, 30 * max(top.get_ylim()[1], 10))  # room for the legend
-    top.set_ylabel(f"Rows per {MAG_BIN} mag")
-    lost = int((forced & ~np.isfinite(mag)).sum())
-    top.legend(
-        loc="upper left",
-        fontsize=9,
-        title=f"{lost} forced rows have no magnitude",
-        title_fontsize=9,
-        alignment="left",
-    )
+    top.set_ylim(0.7, 3 * max(top.get_ylim()[1], 10))  # room for the legend
+    top.set_ylabel(f"Sources per {MAG_BIN} mag")
+    top.legend(loc="upper left", fontsize=9)
     if max(len(values) for _, values, _ in kinds) < MIN_SOURCES:
         _too_few(top, int(good.sum()))
     top.tick_params(labelbottom=False)
@@ -718,11 +685,10 @@ def plot_detections(
         low.set_ylim(0, None)
     else:
         _too_few(low, int(good.sum()))
-    low.set_xlabel(f"{inputs.band} (mag; PSF, for the SExtractor list its own)")
-    low.set_ylabel("GOOD rows not in SX (%)")
+    low.set_xlabel(f"{inputs.band} (mag)")
+    low.set_ylabel("PSF only (%)")
 
     ny, nx = inputs.shape
-    right.set_title(f"{alone.sum()} GOOD rows not in SX, {COUNT_BIN} px bins")
     right.set_aspect("equal")
     right.set_xlabel("X (px)")
     right.set_ylabel("Y (px)")
@@ -745,7 +711,8 @@ def plot_detections(
             vmax=max(1, np.percentile(found[every > 0], 99)),
             interpolation="nearest",
         )
-        fig.colorbar(drawn, ax=right, extend="max", label="Rows per bin", shrink=0.9)
+        label = "PSF-only sources per bin"
+        fig.colorbar(drawn, ax=right, extend="max", label=label, shrink=0.9)
     right.set_xlim(0, nx)
     right.set_ylim(0, ny)
     _ticks(right)
@@ -753,21 +720,19 @@ def plot_detections(
 
 
 def _ring_density(
-    xy: np.ndarray, mag: np.ndarray, kind: np.ndarray, stars: np.ndarray, fwhm: float
+    xy: np.ndarray, mag: np.ndarray, stars: np.ndarray, fwhm: float
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Rows fainter than each of ``stars`` in rings of RING_FWHM around it: number for
-    the kinds 0 to 2 (3, n), area of the rings (FWHM^2, one star), edges (FWHM)."""
+    """Rows fainter than each of ``stars`` in rings of RING_FWHM around it: number, area
+    of the rings (FWHM^2, one star), edges (FWHM)."""
     edges = np.arange(0, OUTER_FWHM + RING_FWHM / 2, RING_FWHM)
-    counts = np.zeros((len(FRACFLUX_EDGES) - 1, len(edges) - 1), int)
+    r = np.zeros(0)
     if len(stars):
         hits = cKDTree(xy).query_ball_point(xy[stars], OUTER_FWHM * fwhm)
         i = np.repeat(stars, [len(h) for h in hits])
         j = np.concatenate(hits).astype(int)
         i, j = (k[mag[j] > mag[i]] for k in (i, j))
         r = np.hypot(*(xy[j] - xy[i]).T) / fwhm
-        for k, count in enumerate(counts):
-            count[:] = np.histogram(r[kind[j] == k], edges)[0]
-    return counts, np.pi * np.diff(edges**2), edges
+    return np.histogram(r, edges)[0], np.pi * np.diff(edges**2), edges
 
 
 def plot_neighbors(
@@ -783,7 +748,8 @@ def plot_neighbors(
 ) -> None:
     """
     How much do bright stars and close neighbors disturb the catalog? Left: density of the
-    fainter GOOD rows around bright unsaturated stars. Right: 2MASS minus PSF magnitude
+    fainter GOOD rows around bright unsaturated stars, relative to that at INNER_FWHM to
+    OUTER_FWHM; the FRACFLUX of these rows is low by construction and not used. Right: 2MASS minus PSF magnitude
     against the neighbor share.
 
     Parameters
@@ -809,7 +775,6 @@ def plot_neighbors(
     import matplotlib.pyplot as plt
 
     fig, (left, right) = plt.subplots(ncols=2, figsize=(15, 6), layout="constrained")
-    _title(fig, inputs, "how much do bright stars and close neighbors disturb?")
 
     # left: all from the GOOD rows
     catalog = catalog[: len(fitted)]
@@ -825,40 +790,23 @@ def plot_neighbors(
     weight, sat = _stamps(images, inputs.shape, *xy[stars].T, half)
     covered = (weight > 0).all(axis=(1, 2))
     stars = stars[covered & ((sat > 0).mean(axis=(1, 2)) <= RING_SATURATED)]
-    fracflux = np.asarray(catalog["FRACFLUX"], float)[good]
-    kind = np.digitize(fracflux, FRACFLUX_EDGES[1:-1])
-    kind[~np.isfinite(fracflux)] = -1
-    counts, area, edges = _ring_density(xy, mag, kind, stars, fwhm)
+    count, area, edges = _ring_density(xy, mag, stars, fwhm)
     outer = edges[:-1] >= INNER_FWHM
-    names = ("FRACFLUX < 0.5", "FRACFLUX 0.5-0.9", r"FRACFLUX $\geq$ 0.9")
-    if len(stars) < MIN_SOURCES:
-        _too_few(left, len(stars))
+    n = count[outer].sum()
+    if len(stars) < MIN_SOURCES or n < RING_MIN:
+        _too_few(left, min(len(stars), n))
     else:
         r = (edges[1:] + edges[:-1]) / 2
-        # a faint row near a bright star has a low FRACFLUX even if it is real: only the
-        # sum of the classes says whether there are too many or too few rows
-        names, counts = (*names, "all"), [*counts, counts.sum(axis=0)]
-        for name, count, color in zip(names, counts, (ORANGE, AQUA, BLUE, INK)):
-            n = count[outer].sum()
-            if n < RING_MIN:
-                left.plot([], [], " ", label=f"{name}: too few rows ({n})")
-                continue
-            scale = area * n / area[outer].sum()
-            y, dy = count / scale, np.sqrt(count) / scale
-            left.fill_between(r, y - dy, y + dy, color=color, alpha=0.25, lw=0)
-            label = f"{name} ({count.sum()} rows)"
-            left.plot(r, y, color=color, marker="o", ms=3, lw=1.5, label=label)
-        _note_if_empty(left, sum(count.sum() for count in counts[:3]))
-        left.legend(loc="upper right", fontsize=9)
+        scale = area * n / area[outer].sum()
+        y, dy = count / scale, np.sqrt(count) / scale
+        left.fill_between(r, y - dy, y + dy, color=BLUE, alpha=0.25, lw=0)
+        left.plot(r, y, color=BLUE, marker="o", ms=3, lw=1.5)
+        _corner(left, f"{len(stars)} bright stars", 0.97, 0.03)
     left.axhline(1, color=INK, lw=0.8, zorder=0)
     left.set_xlim(0, OUTER_FWHM)
     left.set_ylim(0, None)
-    left.set_xlabel(f"Distance to the bright star (FWHM of the tile, {fwhm:.2f} px)")
-    left.set_ylabel(f"Density of fainter GOOD rows / density at {INNER_FWHM}+ FWHM")
-    faintest = f" to {mag[stars].max():.1f}" if len(stars) else ""
-    left.set_title(
-        f"Rows around {len(stars)} unsaturated stars, {ref.limits[0]:.1f}{faintest} mag"
-    )
+    left.set_xlabel("Distance to bright star (FWHM)")
+    left.set_ylabel("Relative source density")
     _ticks(left)
 
     # right: the stars of the zero point and those that it leaves out for a neighbor
@@ -877,8 +825,8 @@ def plot_neighbors(
         rng = np.random.default_rng(0)
         spread = np.where(x == zero, rng.uniform(-0.12, 0.12, len(x)), 0)
         for of, color, name in (
-            (~kept, GREY, "not in the zero point"),
-            (kept, BLUE, "calibrators of the zero point"),
+            (~kept, GREY, "Other stars"),
+            (kept, BLUE, "Calibration stars"),
         ):
             right.scatter(
                 (x + spread)[of],
@@ -888,7 +836,7 @@ def plot_neighbors(
                 color=color,
                 alpha=0.5,
                 rasterized=True,
-                label=f"{of.sum()} {name}",
+                label=name,
             )
         # bin 0 holds the stars without a neighbor
         group = np.where(x == zero, 0, np.digitize(x, SHARE_EDGES))
@@ -904,7 +852,7 @@ def plot_neighbors(
             ms=5,
             lw=1.2,
             ls="none",
-            label="median, 16-84 %",
+            label="Median",
         )
         t = np.linspace(SHARE_EDGES[0], SHARE_EDGES[-1], 200)
         right.plot(
@@ -912,23 +860,29 @@ def plot_neighbors(
             -2.5 * np.log10(1 + 10**t),
             color=ORANGE,
             lw=1.2,
-            label="if 2MASS contains all the light of the neighbors",
+            label="Blended in 2MASS",
         )
-        right.legend(loc="lower left", fontsize=9, markerscale=1.5)
+    limit = {"color": "crimson", "ls": "--", "lw": 1.2, "label": "Isolation limit"}
+    right.axvline(np.log10(ISO_SHARE), **limit)
     right.axhline(0, color=INK, lw=0.8, zorder=0)
-    right.axvline(np.log10(ISO_SHARE), color="crimson", ls="--", lw=0.8)
+    if len(row) >= MIN_SOURCES:
+        handles = dict(zip(*right.get_legend_handles_labels()[::-1]))
+        names = ("Calibration stars", "Other stars", "Median", "Blended in 2MASS")
+        names += ("Isolation limit",)
+        right.legend(
+            [handles[k] for k in names],
+            names,
+            loc="lower left",
+            bbox_to_anchor=(0.085, 0),  # beside the stars without a neighbor
+            fontsize=9,
+            markerscale=1.5,
+        )
     ticks = np.arange(SHARE_EDGES[0], SHARE_EDGES[-1] + 1)
     right.set_xticks([zero, *ticks], ["0", *(f"$10^{{{int(t)}}}$" for t in ticks)])
     right.set_xlim(zero - 0.25, SHARE_EDGES[-1])
     right.set_ylim(-1, 0.5)
-    right.set_xlabel(
-        f"Flux of the neighbors within {ISO_RADIUS:g} arcsec / flux of the star"
-    )
-    right.set_ylabel(rf"$\Delta${inputs.band} (2MASS $-$ PSF, mag)")
-    right.set_title(
-        f"{len(row)} stars, 2MASS {inputs.band} {ref.limits[0]:.1f}-"
-        f"{ref.limits[1]:.1f} mag; dashed: isolation cut of the zero point"
-    )
+    right.set_xlabel("Neighbor flux / star flux")
+    right.set_ylabel("2MASS $-$ PSF (mag)")
     _save(fig, path, dpi)
 
 
@@ -970,7 +924,6 @@ def plot_morphology(
     good = np.asarray(catalog["GOOD"]) & np.isfinite(spread)
 
     fig, (left, right) = plt.subplots(ncols=2, figsize=(15, 6), layout="constrained")
-    _title(fig, inputs, "which sources are extended, and what flux do they lose?")
     if good.sum() < MIN_SOURCES:
         _too_few(left, int(good.sum()))
     else:
@@ -980,16 +933,12 @@ def plot_morphology(
         n = len(edges) - 1
         limit = 3 * _percentiles(group, error[good], n)[1]
         centers = (edges[1:] + edges[:-1]) / 2
-        left.plot(centers, limit, color="crimson", lw=1.5, label="$\\pm$ 3 SPREADERR")
+        left.plot(centers, limit, color="crimson", lw=1.5, label="$\\pm$3 SPREADERR")
         left.plot(centers, -limit, color="crimson", lw=1.5)
         left.axhline(0, color=INK, lw=0.8)
         left.legend(loc="upper left", fontsize=9)
-        above = 100 * np.mean(spread[good] > 3 * error[good])
-        left.set_title(
-            f"{good.sum()} GOOD rows, {above:.1f} % more than 3 SPREADERR above 0"
-        )
     left.set_ylim(*SPREAD)
-    left.set_xlabel(f"{inputs.band} (PSF, mag)")
+    left.set_xlabel(f"{inputs.band} (mag)")
     left.set_ylabel("SPREAD_MODEL")
 
     use = good & (np.asarray(catalog["SX_MATCH"]) == 1) & np.isfinite(total)
@@ -1000,25 +949,23 @@ def plot_morphology(
     edges = np.linspace(*SPREAD, 61)
     centers = (edges[1:] + edges[:-1]) / 2
     kinds = (
-        (star, BLUE, f"stars (SX class > {CLS_STAR})"),
-        (~star, ORANGE, "other sources"),
+        (star, BLUE, "SExtractor stars"),
+        (~star, ORANGE, "Other sources"),
     )
     for of, color, name in kinds:
         k = use[of]
         group = np.digitize(spread[k], edges) - 1
         lo, mid, hi = _percentiles(group, mag[k] - total[k], len(centers))
         right.fill_between(centers, lo, hi, color=color, alpha=0.25, lw=0)
-        label = f"{len(k)} {name}"
-        right.plot(centers, mid, color=color, marker="o", ms=3, lw=1.5, label=label)
+        right.plot(centers, mid, color=color, marker="o", ms=3, lw=1.5, label=name)
     _note_if_empty(right, len(use))
     right.axhline(0, color=INK, lw=0.8, zorder=0)
     right.axvline(0, color=INK, lw=0.8, zorder=0)
     right.legend(loc="upper left", fontsize=9)
-    right.set_title(f"S/N $\\geq$ {EXTENDED_SNR}, also in SX: median and 16-84 %")
     right.set_xlim(*SPREAD)
     right.set_ylim(*LOSS)
     right.set_xlabel("SPREAD_MODEL")
-    right.set_ylabel("PSF $-$ total SExtractor magnitude (SX_MAGTOT)")
+    right.set_ylabel("PSF $-$ SExtractor total (mag)")
     _ticks(right)
     _save(fig, path, dpi)
 
@@ -1105,7 +1052,6 @@ def plot_astrometry(
     top = fig.add_subplot(grid[0, 0])
     low = fig.add_subplot(grid[1, 0], sharex=top)
     right = fig.add_subplot(grid[:, 1])
-    _title(fig, inputs, "are the PSF positions and their errors right against Gaia?")
     if len(row) < MIN_SOURCES:
         for ax in (top, low, right):
             _too_few(ax, len(row))
@@ -1113,7 +1059,7 @@ def plot_astrometry(
         return
     lo, hi = np.floor(mag.min() / GAIA_BIN), np.floor(mag.max() / GAIA_BIN)
     edges = np.arange(lo, hi + 1.5) * GAIA_BIN
-    axes = zip(("RA cos(Dec)", "Dec"), (BLUE, ORANGE), diff, diff_sx, pull)
+    axes = zip(("RA", "Dec"), (BLUE, ORANGE), diff, diff_sx, pull)
     for name, color, all_rows, of_sx, in_errors in axes:
         kw = {"color": color, "marker": "o", "ms": 4, "lw": 1.8}
         x, median, _ = binned_median_sigma(mag, all_rows, edges, MIN_SOURCES)
@@ -1126,28 +1072,20 @@ def plot_astrometry(
         right.plot(x, width, label=name, **kw)
     for ax, n in ((top, len(row)), (low, both.sum()), (right, len(row))):
         _note_if_empty(ax, n)
-    where = (
-        f"{len(row)} GOOD rows with a Gaia star, {mag.min():.1f}-{mag.max():.1f} mag"
-    )
-    top.set_title(where)
     top.axhline(0, color=INK, lw=0.8, zorder=0)
-    top.set_ylabel("Median PSF $-$ Gaia (mas)")
+    top.set_ylabel("PSF $-$ Gaia (mas)")
     top.tick_params(labelbottom=False)
     top.legend(fontsize=9)
-    low.set_ylabel("1.4826 MAD of catalog $-$ Gaia (mas)")
+    low.set_ylabel("Scatter (mas)")
     low.set_ylim(0, None)
-    low.legend(
-        fontsize=9, title=f"the {both.sum()} also in the SX list", loc="upper left"
-    )
+    low.legend(fontsize=9, loc="upper left")
     right.axhline(1, color=INK, lw=0.8, zorder=0)
     right.set_ylim(0, max(2, right.get_ylim()[1]))
-    right.set_ylabel(
-        r"1.4826 MAD of (PSF $-$ Gaia) / $\sqrt{\sigma^2 + \sigma_{Gaia}^2}$"
-    )
-    right.set_title("Difference in units of its error: 1 if the errors are right")
+    right.set_ylabel("Scatter / error")
+    _corner(right, f"{len(row)} stars", 0.97, 0.03)
     right.legend(fontsize=9)
     for ax in (low, right):
-        ax.set_xlabel(f"{inputs.band} (PSF, mag)")
+        ax.set_xlabel(f"{inputs.band} (mag)")
     for ax in (top, low, right):
         _ticks(ax)
     top.tick_params(labelbottom=False)
@@ -1183,13 +1121,11 @@ def plot_quality(
     )
     in_sx = np.asarray(catalog["SX_MATCH"])[good] > 0
     fig, (left, right) = plt.subplots(ncols=2, figsize=(15, 6), layout="constrained")
-    _title(fig, inputs, "where does the fit go wrong?")
     edges = _magnitude_edges(mag)  # and from 1 mag above the limit of the calibration
     first = min(edges[0], np.floor((ref.limits[0] - 1) / MAG_BIN) * MAG_BIN)
     edges = np.arange(first, edges[-1] + MAG_BIN / 2, MAG_BIN)
-    n = f"{len(mag)} GOOD rows"
     limit = {"color": "crimson", "ls": "--", "lw": 1.8}
-    limit["label"] = f"bright limit of the calibration ({ref.limits[0]:.2f} mag)"
+    limit["label"] = "Bright calibration limit"
     if len(mag) < MIN_SOURCES:
         for ax in (left, right):
             _too_few(ax, len(mag))
@@ -1198,24 +1134,25 @@ def plot_quality(
         _density(fig, left, edges, mag, chi2, cells)
         x, median, _ = binned_median_sigma(mag, chi2, edges, MIN_SOURCES)
         kw = {"lw": 2, "path_effects": [withStroke(linewidth=4, foreground=INK)]}
-        left.plot(x, median, color=ORANGE, label="median", **kw)
+        left.plot(x, median, color=ORANGE, label="Median", **kw)
         _density(fig, right, edges, mag, fracflux, np.linspace(0, 1.05, 106))
-        for of, color, name in ((in_sx, ORANGE, "with"), (~in_sx, "white", "without")):
+        for of, color, label in (
+            (in_sx, ORANGE, "Median, in SExtractor"),
+            (~in_sx, "white", "Median, PSF only"),
+        ):
             x, median, _ = binned_median_sigma(
                 mag[of], fracflux[of], edges, MIN_SOURCES
             )
-            label = f"median of the {of.sum()} rows {name} an SX source"
             right.plot(x, median, color=color, label=label, **kw)
-        for ax in (left, right):
+        for ax, loc in ((left, "upper right"), (right, "lower left")):
             ax.axvline(ref.limits[0], **limit)
-            ax.legend(loc="lower left", fontsize=9)
+            ax.legend(loc=loc, fontsize=9, framealpha=1)
     left.set_yscale("log")
     left.set_ylim(*RCHI2)
     left.axhline(1, color=INK, lw=0.8)
     right.set_ylim(0, 1.05)
     left.set_ylabel("RCHI2")
-    right.set_ylabel("FRACFLUX (share of the light that is of this source)")
+    right.set_ylabel("FRACFLUX")
     for ax in (left, right):
-        ax.set_title(n)
-        ax.set_xlabel(f"{inputs.band} (PSF, mag)")
+        ax.set_xlabel(f"{inputs.band} (mag)")
     _save(fig, path, dpi)

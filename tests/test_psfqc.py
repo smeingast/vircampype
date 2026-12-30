@@ -1,7 +1,6 @@
 """QC plots of the PSF photometry (tools/psfqc.py)."""
 
 import os
-import re
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -13,6 +12,7 @@ from astropy.coordinates import SkyCoord
 from astropy.io import fits
 from astropy.table import QTable, Table, vstack
 from astropy.time import Time
+from matplotlib.text import Text
 
 from vircampype.pipeline.errors import (
     PipelineError,
@@ -225,7 +225,7 @@ class TestNewPlots(unittest.TestCase):
         return [t.get_text() for ax in axes for t in ax.texts]
 
     def test_residuals(self):
-        left, middle, _, low, *_ = self.plot("residuals")
+        left, middle, top, low, *_ = self.plot("residuals")
         star, rest = (np.asarray(ax.images[0].get_array()) for ax in (left, middle))
         self.assertEqual(star.shape, (25, 25))
         self.assertEqual(np.unravel_index(star.argmax(), star.shape), (12, 12))
@@ -233,7 +233,7 @@ class TestNewPlots(unittest.TestCase):
         self.assertAlmostEqual(low.lines[0].get_ydata()[0], 2.0, delta=0.6)
         self.assertLess(abs(low.lines[0].get_ydata()[-1]), 0.01)
         # the star next to the saturated pixel is not used
-        self.assertIn("99 isolated", low.figure.get_supxlabel())
+        self.assertEqual(self.texts([top]), ["99 stars"])
 
     def test_stamps(self):
         rng = np.random.default_rng(1)
@@ -250,14 +250,16 @@ class TestNewPlots(unittest.TestCase):
         n = 40000
         x, y = rng.uniform(-0.5, 9999.5, (2, n))
         z = rng.normal(5, 20, n) + 30 * (x >= 4999.5)
-        image, size, error = psfqc._median_map(x, y, z, (10000, 10000))
-        self.assertEqual((image.shape, size), ((20, 20), 500))
-        self.assertAlmostEqual(error, 1.2533 * 20 / np.sqrt(100), delta=0.2)
+        shape = (10000, 10000)
+        self.assertEqual([psfqc._map_bin(k, shape) for k in (n, 1000)], [500, 2000])
+        image = psfqc._median_map(x, y, z, shape, 500)
+        self.assertEqual(image.shape, (20, 20))
+        error = 1.2533 * 20 / np.sqrt(100)
         self.assertAlmostEqual(np.std(image[:, :10]), error, delta=0.4)
         self.assertAlmostEqual(image[:, :10].mean(), 5, delta=0.8)
         self.assertAlmostEqual(image[:, 10:].mean(), 35, delta=0.8)
-        few = psfqc._median_map(x[:20], y[:20], z[:20], (10000, 10000))
-        self.assertEqual(few[0].size, 1)
+        few = psfqc._median_map(x[:9], y[:9], z[:9], shape, 10000)
+        self.assertTrue(np.isnan(few).all())
 
     def test_phot2d(self):
         self.catalog["SNR"][:7] = 10
@@ -266,21 +268,31 @@ class TestNewPlots(unittest.TestCase):
         for ax, n, value in ((left, 100, 30), (right, 88, 20)):
             image = np.ma.filled(ax.images[0].get_array(), np.nan)
             np.testing.assert_allclose(image[np.isfinite(image)], value, atol=1e-3)
-            self.assertIn(f"{n} stars", ax.get_title())
+            self.assertEqual(self.texts([ax]), [f"{n} stars, rms 0 mmag"])
+
+    def test_phot2d_same_bins(self):
+        """The panel with fewer stars sets the size of the bins of both."""
+        self.catalog["SNR"][:70] = 10
+        with mock.patch.object(psfqc, "MAP_BIN", 1):
+            left, right, *_ = self.plot("phot2d")
+        size = int(np.ceil(np.sqrt(psfqc.MAP_STARS * 600 * 700 / 30)))
+        for ax in (left, right):
+            shape = ax.images[0].get_array().shape
+            self.assertEqual(shape, (-(-600 // size), -(-700 // size)))
 
     def test_detections(self):
         self.catalog["SX_MATCH"][:30] = 0
+        self.catalog["SX_MATCH"][30:35] = 2
         forced = self.catalog[:4].copy()  # one of them without a magnitude
         forced["ORIGIN"], forced["SX_MATCH"], forced["GOOD"] = 1, 3, False
         forced["MAG"][0], forced["VALID"][0] = np.nan, False
         self.catalog = vstack([self.catalog, forced])
         top, _, right, *_ = self.plot("detections")
-        legend = top.get_legend()
-        labels = " ".join(t.get_text() for t in legend.get_texts())
-        self.assertRegex(legend.get_title().get_text(), "^1 forced")
-        for part in (r"valid \(100", r"also in SX \(70", r"not in SX \(30", r"\(3\)"):
-            self.assertRegex(labels, part)
-        self.assertNotIn("linked", labels)
+        labels = [t.get_text() for t in top.get_legend().get_texts()]
+        names = ["SExtractor", "PSF, in SExtractor", "PSF only", "Forced fit"]
+        self.assertEqual(labels, names)
+        numbers = [np.nansum(p.get_data().values) for p in top.patches]
+        self.assertEqual(numbers, [100, 70, 30, 3])
         self.assertEqual(np.nansum(right.images[0].get_array()), 30)
 
     def test_rings(self):
@@ -288,20 +300,19 @@ class TestNewPlots(unittest.TestCase):
         xy = rng.uniform(0, 1000, (200000, 2))
         xy[:200] = rng.uniform(100, 900, (200, 2))
         mag = np.r_[np.full(200, 12.0), np.full(199800, 15.0)]
-        kind = rng.integers(-1, 3, len(xy))
-        counts, area, edges = psfqc._ring_density(xy, mag, kind, np.arange(200), 2.0)
+        count, area, edges = psfqc._ring_density(xy, mag, np.arange(200), 2.0)
         self.assertEqual((len(edges), edges[-1]), (31, 15))
         self.assertAlmostEqual(area.sum(), np.pi * 15**2)
-        # a quarter of 0.2 rows per px^2 in each kind, 4 px^2 per FWHM^2
-        expected = 200 * 0.2 / 4 * area * 4
-        self.assertLess(np.max(np.abs(counts - expected) / np.sqrt(expected)), 5)
+        expected = 200 * 0.2 * area * 4  # 0.2 rows per px^2, 4 px^2 per FWHM^2
+        self.assertLess(np.max(np.abs(count - expected) / np.sqrt(expected)), 5)
 
     def test_neighbors(self):
         self.share[:40], self.calibrators[:40] = 0.1, False
         _, right = self.plot("neighbors")
         labels = [t.get_text() for t in right.get_legend().get_texts()]
-        self.assertTrue(labels[0].startswith("40 not in"), labels)
-        self.assertTrue(labels[1].startswith("60 calibrators"), labels)
+        self.assertEqual(labels[:2], ["Calibration stars", "Other stars"])
+        numbers = [len(points.get_offsets()) for points in right.collections[:2]]
+        self.assertEqual(numbers, [40, 60])  # others first
 
     def test_neighbors_reference_of_the_window(self):
         """A nearer 2MASS star outside the window does not hide the one of the zero point."""
@@ -310,24 +321,27 @@ class TestNewPlots(unittest.TestCase):
         mag = np.r_[ref.mag, np.full(self.N, 16.0)]
         self.ref = Reference(ref.limits, sky, mag, np.r_[ref.err, ref.err])
         right = self.plot("neighbors")[1]
-        labels = [t.get_text() for t in right.get_legend().get_texts()]
-        self.assertTrue(labels[1].startswith("100 calibrators"), labels)
-        np.testing.assert_allclose(right.collections[1].get_offsets()[:, 1], 0.03)
+        y = right.collections[1].get_offsets()[:, 1]  # of the calibration stars
+        np.testing.assert_allclose(y, np.full(self.N, 0.03))
 
     def test_neighbors_without_coverage(self):
         """One pixel of weight 0 in its box, 25 px away: the star is not used."""
         x, y = (int(self.fitted[c][0]) for c in ("X_TILE", "Y_TILE"))
-        before = self.plot("neighbors")[0].get_title()
-        with fits.open(self.path("T.weight.fits"), mode="update") as hdus:
-            hdus[0].data[y - 25, x - 25] = 0
-        after = self.plot("neighbors")[0].get_title()
-        n, m = (int(re.search(r"(\d+) ", t)[1]) for t in (before, after))
-        self.assertEqual(n - m, 1, (before, after))
+        edges = np.arange(0, 15.5, 0.5)
+        area = np.pi * np.diff(edges**2)
+        rings = mock.Mock(return_value=(3 * area, area, edges))
+        with mock.patch.object(psfqc, "_ring_density", rings):
+            before = self.plot("neighbors")[0]
+            with fits.open(self.path("T.weight.fits"), mode="update") as hdus:
+                hdus[0].data[y - 25, x - 25] = 0
+            after = self.plot("neighbors")[0]
+        self.assertEqual(self.texts([before]), ["100 bright stars"])
+        self.assertEqual(self.texts([after]), ["99 bright stars"])
+        np.testing.assert_allclose(after.lines[0].get_ydata(), 1)
 
     def test_morphology(self):
         self.catalog["SPREAD_MODEL"][:10] = 0.01
-        left, right, *_ = self.plot("morphology")
-        self.assertIn("100 GOOD rows, 10.0 %", left.get_title())
+        _, right, *_ = self.plot("morphology")
         y = right.lines[0].get_ydata()  # of the stars
         np.testing.assert_allclose(y[np.isfinite(y)], 0.1, atol=1e-6)
 
@@ -346,8 +360,7 @@ class TestNewPlots(unittest.TestCase):
             self.assertAlmostEqual(
                 np.nanmean(y), sigma[k] / (5, 10)[k], delta=0.3, msg=str(y)
             )
-        self.assertIn("100 GOOD rows", top.get_title())
-        self.assertRegex(low.get_legend().get_title().get_text(), "^the 90 also")
+        self.assertEqual(self.texts([top, low, right]), ["100 stars"])
 
     def test_astrometry_epoch(self):
         """The error of the proper motion counts from the epoch of the Gaia errors."""
@@ -395,6 +408,16 @@ class TestNewPlots(unittest.TestCase):
             self.assertEqual(np.isfinite(y).sum(), 1)
         self.assertLess(left.get_xlim()[0], 11.1)
 
+    def test_short_texts(self):
+        """No titles, and neither SX nor GOOD in any text of a figure."""
+        names = ("residuals", "phot2d", "detections", "neighbors", "morphology")
+        for name in (*names, "astrometry", "quality"):
+            figure = self.plot(name)[0].figure
+            for part in figure.findobj(Text):
+                self.assertNotRegex(part.get_text(), r"\bSX\b|GOOD|\brows\b")
+            self.assertEqual(figure.get_suptitle() + figure.get_supxlabel(), "")
+            self.assertEqual({ax.get_title() for ax in figure.axes}, {""})
+
     def test_too_few(self):
         names = ("residuals", "phot2d", "detections", "neighbors", "morphology")
         names += ("astrometry", "quality")
@@ -420,7 +443,8 @@ class TestNewPlots(unittest.TestCase):
         self.catalog["MAG"] = np.linspace(8, 18, self.N)
         self.catalog["SPREAD_MODEL"] = np.linspace(-0.019, 0.019, self.N)
         axes = self.plot("astrometry")
-        self.assertEqual(self.texts(axes), ["too few sources (100)"] * 3)
+        notes = self.texts(axes)
+        self.assertEqual(notes.count("too few sources (100)"), 3, notes)
         right = self.plot("morphology")[1:2]
         self.assertEqual(self.texts(right), ["too few sources (100)"])
 

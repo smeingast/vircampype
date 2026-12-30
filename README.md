@@ -357,13 +357,13 @@ up to 5 GB in globular clusters.
 | `products/tile/<name>.psfmix.fits` | the PSF of the tile: PSF models, weights and positions of the stacks and the measured PSF wings. Keep it: the catalog can then be made again without the stacks |
 | `qc/photometry/<name>.psf.phot.1D.pdf` | difference to 2MASS, as for SX |
 | `qc/photometry/<name>.psf.compare.pdf` | difference to the SX magnitudes, and the tile without sky and fitted sources |
-| `qc/photometry/<name>.psf.residuals.pdf` | does the PSF describe the stars: median image and radial profile of isolated stars, and what is left of them after the fit |
-| `qc/photometry/<name>.psf.phot.2D.pdf` | is the photometry flat: median difference to 2MASS and to SX over the tile |
-| `qc/photometry/<name>.psf.detections.pdf` | number counts of the kinds of rows against SX, share and map of the `GOOD` rows without an SX source |
-| `qc/photometry/<name>.psf.neighbors.pdf` | density of fainter rows around bright stars, and difference to 2MASS against the flux of close neighbors |
-| `qc/photometry/<name>.psf.morphology.pdf` | `SPREAD_MODEL` against magnitude, and the flux that extended sources lose against `SX_MAGTOT` |
-| `qc/photometry/<name>.psf.astrom.pdf` | PSF minus Gaia positions: offset and scatter, with the scatter of the SX positions, and the width of the differences in units of their errors |
-| `qc/photometry/<name>.psf.quality.pdf` | `RCHI2` and `FRACFLUX` against magnitude |
+| `qc/photometry/<name>.psf.residuals.pdf` | median image and radial profile of up to 2000 isolated stars in the magnitude range of the calibration, before and after the fit is subtracted. The bands hold 16-84 % of the stars |
+| `qc/photometry/<name>.psf.phot.2D.pdf` | median magnitude differences over the tile, in bins of the same size: 2MASS minus PSF for all stars in the magnitude range of the calibration (also those with neighbors), and PSF minus SExtractor for isolated stars with S/N of 20 or more. The rms is that of the bins |
+| `qc/photometry/<name>.psf.detections.pdf` | number counts of the `GOOD` sources that SExtractor has or has not found, of the valid SExtractor sources, and of the `VALID` forced fits (`ORIGIN` 1). Below and right: share and position of the `GOOD` sources that only the PSF fit found |
+| `qc/photometry/<name>.psf.neighbors.pdf` | left: density of fainter `GOOD` sources around up to 5000 bright unsaturated stars, relative to the density at 10-15 FWHM. Right: 2MASS minus PSF magnitude against the flux of the neighbors within 3 arcsec; the curve is the difference if 2MASS contains all of that flux. The calibration stars are those of the zero point, all left of the isolation limit |
+| `qc/photometry/<name>.psf.morphology.pdf` | left: `SPREAD_MODEL` of the `GOOD` sources, extended ones lie above the upper line. Right: the flux that sources with S/N of 20 or more lose against the total SExtractor magnitude (`SX_MAGTOT`), for stars (SExtractor class above 0.5) and others; the bands hold 16-84 % |
+| `qc/photometry/<name>.psf.astrom.pdf` | median and robust scatter (1.4826 MAD) of PSF minus Gaia position for the `GOOD` sources, and the scatter of the SExtractor positions of the same sources; RA offsets are on the sky. Right: scatter in units of the errors of PSF and Gaia, 1 if the errors are right |
+| `qc/photometry/<name>.psf.quality.pdf` | `RCHI2` and `FRACFLUX` (share of the light that is of this source) of the `GOOD` sources with their medians, and the bright limit of the calibration |
 
 With `build_stacks: true` the PSF is made anew from the stacks of the run, without it the `psfmix` file of an earlier
 run is used; it must belong to the tile. `archive` keeps both files uncompressed.
