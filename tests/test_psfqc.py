@@ -7,11 +7,13 @@ from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
+from astropy import units as u
 from astropy.coordinates import SkyCoord
 from astropy.io import fits
-from astropy.table import QTable, Table
+from astropy.table import QTable, Table, vstack
+from astropy.time import Time
 
-from vircampype.pipeline.errors import PipelineValueError
+from vircampype.pipeline.errors import PipelineError, PipelineValueError
 from vircampype.tools import psfqc
 from vircampype.tools.psfrows import Reference
 
@@ -108,6 +110,262 @@ class TestPlots(unittest.TestCase):
         self.sources = self.sources[:0]
         with self.assertRaisesRegex(PipelineValueError, "T.sources.fits: no sources"):
             self.compare()
+
+
+class TestNewPlots(unittest.TestCase):
+    """600 x 700 px with a grid of stars; the model has 98 % of their light."""
+
+    N = 100
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = lambda name: os.path.join(tmp.name, name)
+        rng = np.random.default_rng(1)
+        n, shape = self.N, (600, 700)
+        grid = np.meshgrid(np.arange(10) * 65 + 50.0, np.arange(10) * 55 + 50.0)
+        x, y = (g.ravel() + rng.uniform(-0.5, 0.5, n) for g in grid)
+        self.mag = np.linspace(12.1, 14.4, n)
+        flux = 10 ** (-0.4 * (self.mag - 25))
+        yy, xx = np.indices(shape)
+        light = np.zeros(shape)
+        for a, b, f in zip(x, y, flux):
+            r2 = (xx - a) ** 2 + (yy - b) ** 2
+            light += f * np.exp(-r2 / 2) / (2 * np.pi)
+        satmap = np.zeros(shape, "u1")
+        satmap[int(y[0]) + 8, int(x[0])] = 1  # in the stamp of the first star
+        images = {"T": light + 20, "T.weight": np.ones(shape), "T.satmap": satmap}
+        for name, image in images.items():
+            fits.writeto(self.path(f"{name}.fits"), image.astype("f4"))
+        sky = fits.ImageHDU(np.full(shape, 20, "f4"), name="SKY")
+        model = fits.PrimaryHDU((0.98 * light).astype("f4"))
+        fits.HDUList([model, sky]).writeto(self.path("images.fits"))
+        self.inputs = SimpleNamespace(
+            band="H",
+            shape=shape,
+            path_tile=self.path("T.fits"),
+            path_weight=self.path("T.weight.fits"),
+            path_satmap=self.path("T.satmap.fits"),
+        )
+
+        ra = 280 + np.arange(n) * 0.01
+        sky = SkyCoord(ra, np.full(n, -37.0), unit="deg")
+        self.ref = Reference((12.0, 14.5), sky, self.mag + 0.03, np.full(n, 0.02))
+        self.sources = Table({"ID": [f"S{k:03d}" for k in range(n)]})
+        self.sources["MAG"], self.sources["CLS"] = self.mag - 0.02, 0.9
+        self.sources["CFLG"] = False
+        self.sources["RA_ICRS"] = ra + 0.02 / 3600 * np.arange(n) % 2
+        self.sources["DEC_ICRS"] = -37.0
+        self.sources.write(self.path("T.sources.fits"))
+        self.fitted = Table({"X_TILE": x, "Y_TILE": y, "FLUX": flux})
+        self.fitted["SX_ROW"] = np.arange(n)
+        c = QTable({"RA_ICRS": ra, "DEC_ICRS": np.full(n, -37.0), "MAG": self.mag})
+        c["GOOD"] = c["VALID"] = True
+        c["ORIGIN"], c["SX_MATCH"], c["SUPPORT"], c["SNR"] = 0, 1, 1.0, 100.0
+        c["FRACFLUX"], c["SPREAD_MODEL"], c["SPREADERR"] = 0.95, 0.001, 0.001
+        c["SX_MAGTOT"] = self.mag - 0.1
+        c["RCHI2"], c["MJD"], c["MAGERR"] = 2.0, 57754.0, 0.01
+        c["RAERR"], c["DECERR"] = 3.0, 6.0
+        # Gaia - PSF: scatter of 5 and 10 mas about 2 and -3 mas
+        mas, dec = 1 / 3.6e6, np.radians(-37)
+        offsets = rng.normal((2, -3), (5, 10), (n, 2)).T * mas
+        self.gaia = (
+            SkyCoord(
+                ra + offsets[0] / np.cos(dec),
+                -37 + offsets[1],
+                pm_ra_cosdec=np.zeros(n) * u.mas / u.yr,
+                pm_dec=np.zeros(n) * u.mas / u.yr,
+                obstime=Time(57754.0, format="mjd"),
+                unit="deg",
+            ),
+            np.array([np.full(n, 4.0), np.full(n, 8.0)]),
+        )
+        self.offsets = offsets / mas
+        self.catalog = c
+        self.share, self.calibrators = np.zeros(n), np.ones(n, bool)
+
+    def plot(self, name):
+        """Axes of a plot; its file must be there."""
+        catalog, common = self.catalog, {"fitted": self.fitted, "inputs": self.inputs}
+        zp = {"share": self.share, "ref": self.ref}
+        sources = {"path_sources": self.path("T.sources.fits")}
+        extra = {
+            "residuals": zp | {"path_images": self.path("images.fits")},
+            "phot2d": zp | sources,
+            "detections": sources,
+            "neighbors": zp | {"calibrators": self.calibrators, "fwhm": 2.4},
+            "morphology": sources,
+            "astrometry": sources | {"gaia": self.gaia},
+            "quality": {"ref": self.ref},
+        }[name]
+        if name == "quality":
+            del common["fitted"]
+        path, figures = self.path(f"{name}.pdf"), []
+        save = psfqc._save
+
+        def kept(fig, *args):
+            figures.append(fig)
+            save(fig, *args)
+
+        with mock.patch.object(psfqc, "_save", kept):
+            getattr(psfqc, f"plot_{name}")(
+                path=path, catalog=catalog, dpi=50, **common, **extra
+            )
+        self.assertGreater(os.path.getsize(path), 5000)
+        return figures[0].axes
+
+    def texts(self, axes):
+        return [t.get_text() for ax in axes for t in ax.texts]
+
+    def test_residuals(self):
+        left, middle, _, low, *_ = self.plot("residuals")
+        star, rest = (np.asarray(ax.images[0].get_array()) for ax in (left, middle))
+        self.assertEqual(star.shape, (25, 25))
+        self.assertEqual(np.unravel_index(star.argmax(), star.shape), (12, 12))
+        self.assertAlmostEqual(rest[12, 12], 2.0, delta=0.05)
+        self.assertAlmostEqual(low.lines[0].get_ydata()[0], 2.0, delta=0.6)
+        self.assertLess(abs(low.lines[0].get_ydata()[-1]), 0.01)
+        # the star next to the saturated pixel is not used
+        self.assertIn("99 isolated", low.figure.get_supxlabel())
+
+    def test_stamps(self):
+        rng = np.random.default_rng(1)
+        image = rng.normal(size=(2100, 60)).astype("f4")
+        path = self.path("tall.fits")
+        fits.writeto(path, image)
+        x, y = np.array([10.4, 48.6, 30.0]), np.array([1023.0, 1024.4, 2088.0])
+        cuts = psfqc._stamps([(path, 0)], image.shape, x, y, 10)[0]
+        for cut, i, j in zip(cuts, (1023, 1024, 2088), (10, 49, 30)):
+            np.testing.assert_array_equal(cut, image[i - 10 : i + 11, j - 10 : j + 11])
+
+    def test_median_map(self):
+        rng = np.random.default_rng(1)
+        n = 40000
+        x, y = rng.uniform(-0.5, 9999.5, (2, n))
+        z = rng.normal(5, 20, n) + 30 * (x >= 4999.5)
+        image, size, error = psfqc._median_map(x, y, z, (10000, 10000))
+        self.assertEqual((image.shape, size), ((20, 20), 500))
+        self.assertAlmostEqual(error, 1.2533 * 20 / np.sqrt(100), delta=0.2)
+        self.assertAlmostEqual(np.std(image[:, :10]), error, delta=0.4)
+        self.assertAlmostEqual(image[:, :10].mean(), 5, delta=0.8)
+        self.assertAlmostEqual(image[:, 10:].mean(), 35, delta=0.8)
+        few = psfqc._median_map(x[:20], y[:20], z[:20], (10000, 10000))
+        self.assertEqual(few[0].size, 1)
+
+    def test_phot2d(self):
+        self.catalog["SNR"][:7] = 10
+        self.share[7:12] = 0.5
+        left, right, *_ = self.plot("phot2d")
+        for ax, n, value in ((left, 100, 30), (right, 88, 20)):
+            image = np.ma.filled(ax.images[0].get_array(), np.nan)
+            np.testing.assert_allclose(image[np.isfinite(image)], value, atol=1e-3)
+            self.assertIn(f"{n} stars", ax.get_title())
+
+    def test_detections(self):
+        self.catalog["SX_MATCH"][:30] = 0
+        forced = self.catalog[:4].copy()  # one of them without a magnitude
+        forced["ORIGIN"], forced["SX_MATCH"], forced["GOOD"] = 1, 3, False
+        forced["MAG"][0], forced["VALID"][0] = np.nan, False
+        self.catalog = vstack([self.catalog, forced])
+        top, _, right, *_ = self.plot("detections")
+        legend = top.get_legend()
+        labels = " ".join(t.get_text() for t in legend.get_texts())
+        self.assertRegex(legend.get_title().get_text(), "^1 forced")
+        for part in (r"valid \(100", r"also in SX \(70", r"not in SX \(30", r"\(3\)"):
+            self.assertRegex(labels, part)
+        self.assertNotIn("linked", labels)
+        self.assertEqual(np.nansum(right.images[0].get_array()), 30)
+
+    def test_rings(self):
+        rng = np.random.default_rng(1)
+        xy = rng.uniform(0, 1000, (200000, 2))
+        xy[:200] = rng.uniform(100, 900, (200, 2))
+        mag = np.r_[np.full(200, 12.0), np.full(199800, 15.0)]
+        kind = rng.integers(-1, 3, len(xy))
+        counts, area, edges = psfqc._ring_density(xy, mag, kind, np.arange(200), 2.0)
+        self.assertEqual((len(edges), edges[-1]), (31, 15))
+        self.assertAlmostEqual(area.sum(), np.pi * 15**2)
+        # a quarter of 0.2 rows per px^2 in each kind, 4 px^2 per FWHM^2
+        expected = 200 * 0.2 / 4 * area * 4
+        self.assertLess(np.max(np.abs(counts - expected) / np.sqrt(expected)), 5)
+
+    def test_neighbors(self):
+        self.share[:40], self.calibrators[:40] = 0.1, False
+        _, right = self.plot("neighbors")
+        labels = [t.get_text() for t in right.get_legend().get_texts()]
+        self.assertTrue(labels[0].startswith("40 not in"), labels)
+        self.assertTrue(labels[1].startswith("60 calibrators"), labels)
+
+    def test_morphology(self):
+        self.catalog["SPREAD_MODEL"][:10] = 0.01
+        left, right, *_ = self.plot("morphology")
+        self.assertIn("100 GOOD rows, 10.0 %", left.get_title())
+        y = right.lines[2].get_ydata()  # of the stars
+        np.testing.assert_allclose(y[np.isfinite(y)], 0.1, atol=1e-6)
+
+    def test_astrometry(self):
+        self.catalog["SX_MATCH"][:10] = 0
+        top, low, right = self.plot("astrometry")
+        sigma = 1.4826 * np.median(
+            np.abs(self.offsets - np.median(self.offsets, axis=1)[:, None]), axis=1
+        )
+        # bins 12-12.5 to 14-14.5, some with too few stars: compare with the sample
+        for k in range(2):
+            y = top.lines[k].get_ydata()
+            self.assertEqual(len(y), 5)
+            self.assertAlmostEqual(np.nanmean(y), (2, -3)[k], delta=1.5 * (k + 1))
+            y = right.lines[k].get_ydata()
+            self.assertAlmostEqual(
+                np.nanmean(y), sigma[k] / (5, 10)[k], delta=0.3, msg=str(y)
+            )
+        self.assertIn("100 GOOD rows", top.get_title())
+        self.assertRegex(low.get_legend().get_title().get_text(), "^the 90 also")
+
+    def test_read_gaia(self):
+        columns = {"ra_error": [[[1e-8, 2e-8]]], "dec_error": [[[3e-8, 4e-8]]]}
+        master = SimpleNamespace(
+            paths_full=["M.tab"], skycoord=[["stars"]], get_columns=columns.__getitem__
+        )
+        stars, errors = psfqc.read_gaia(master)
+        self.assertEqual(stars, "stars")
+        np.testing.assert_allclose(errors, [[0.036, 0.072], [0.108, 0.144]])
+        del columns["dec_error"]
+        with self.assertRaisesRegex(PipelineError, "M.tab"):
+            psfqc.read_gaia(master)
+
+    def test_quality(self):
+        self.catalog["SX_MATCH"][::2] = 0
+        self.catalog["FRACFLUX"][::2] = 0.3
+        # all in one bin: 20 rows of each kind are needed for its medians
+        self.catalog["MAG"] = 12.6
+        left, right, *_ = self.plot("quality")
+        for line, value in (
+            (left.lines[0], 2),
+            (right.lines[0], 0.95),
+            (right.lines[1], 0.3),
+        ):
+            y = line.get_ydata()
+            np.testing.assert_allclose(y[np.isfinite(y)], value, atol=1e-6)
+            self.assertEqual(np.isfinite(y).sum(), 1)
+        self.assertLess(left.get_xlim()[0], 11.1)
+
+    def test_too_few(self):
+        names = ("residuals", "phot2d", "detections", "neighbors", "morphology")
+        names += ("astrometry", "quality")
+        for n in (5, 0):
+            self.catalog, self.fitted = self.catalog[:n], self.fitted[:n]
+            self.share, self.calibrators = self.share[:n], self.calibrators[:n]
+            for name in names:
+                with self.subTest(name=name, n=n):
+                    axes = self.plot(name)
+                    k = 4 if name == "residuals" and n == 5 else n
+                    self.assertIn(f"too few sources ({k})", self.texts(axes))
+
+    def test_named_errors(self):
+        os.remove(self.path("T.weight.fits"))
+        for name in ("residuals", "neighbors"):
+            with self.assertRaisesRegex(PipelineError, "T.weight.fits"):
+                self.plot(name)
 
 
 if __name__ == "__main__":

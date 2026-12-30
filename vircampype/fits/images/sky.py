@@ -4328,7 +4328,7 @@ class Tile(SkyImages):
         PSF photometry of the tile with the PSF of ``<tile>.psfmix.fits``: fit, zero
         point, a row for every valid source of the source list, and the catalog
         ``<tile>.psf.sources.fits`` (tools/psffit.py, psfrows.py, psfcatalog.py), and
-        its two QC plots (tools/psfqc.py).
+        its QC plots (tools/psfqc.py).
         """
         from vircampype.tools import psfcatalog, psfqc, psfrows
         from vircampype.tools.psffit import TileFit
@@ -4350,12 +4350,17 @@ class Tile(SkyImages):
         reference = psfrows.read_reference(master, inputs.band, path_ctab)
         sx = psfrows.read_sx(setup.path_coadd_sources, path_ctab, header)
         statistics = psfcatalog.read_statistics(path_ctab)
+        gaia = None
+        if setup.qc_plots:
+            gaia = psfqc.read_gaia(self.get_master_astrometry())
         fit = TileFit(inputs, setup.path_coadd_background, mix, setup.n_jobs_sex)
         try:
             with fit:
                 k_sigma, blocks = fit.noise()
                 cat = fit.fit(k_sigma, blocks, path_images)
-                zp = psfrows.zero_point(fit.tile.name, cat, header, reference)[0]
+                zp, share, calibrators = psfrows.zero_point(
+                    fit.tile.name, cat, header, reference
+                )
                 added = psfrows.assign_sources(sx, cat, fit.tile.fwhm, fit.match_px)
                 forced = psfrows.forced_rows(
                     fit, sx["X"][added], sx["Y"][added], k_sigma, path_images
@@ -4397,6 +4402,57 @@ class Tile(SkyImages):
                     ref=reference,
                     inputs=inputs,
                     path_images=path_images,
+                    dpi=setup.qc_plot_dpi,
+                )
+                rows = {
+                    "catalog": catalog,
+                    "fitted": cat,
+                    "inputs": inputs,
+                    "dpi": setup.qc_plot_dpi,
+                }
+                psfqc.plot_residuals(
+                    path=f"{base}.residuals.pdf",
+                    share=share,
+                    ref=reference,
+                    path_images=path_images,
+                    **rows,
+                )
+                psfqc.plot_phot2d(
+                    path=f"{base}.phot.2D.pdf",
+                    share=share,
+                    ref=reference,
+                    path_sources=setup.path_coadd_sources,
+                    **rows,
+                )
+                psfqc.plot_detections(
+                    path=f"{base}.detections.pdf",
+                    path_sources=setup.path_coadd_sources,
+                    **rows,
+                )
+                psfqc.plot_neighbors(
+                    path=f"{base}.neighbors.pdf",
+                    share=share,
+                    calibrators=calibrators,
+                    ref=reference,
+                    fwhm=fit.tile.fwhm,
+                    **rows,
+                )
+                psfqc.plot_morphology(
+                    path=f"{base}.morphology.pdf",
+                    path_sources=setup.path_coadd_sources,
+                    **rows,
+                )
+                psfqc.plot_astrometry(
+                    path=f"{base}.astrom.pdf",
+                    path_sources=setup.path_coadd_sources,
+                    gaia=gaia,
+                    **rows,
+                )
+                psfqc.plot_quality(
+                    path=f"{base}.quality.pdf",
+                    catalog=catalog,
+                    ref=reference,
+                    inputs=inputs,
                     dpi=setup.qc_plot_dpi,
                 )
         finally:

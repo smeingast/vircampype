@@ -32,6 +32,7 @@ class StepCase(unittest.TestCase):
             paths_full=[self.path],
             paths_weights=[self.path.replace(".fits", ".weight.fits")],
             get_master_photometry=lambda: self.master,
+            get_master_astrometry=lambda: "gaia",
         )
 
     def patch(self, module: str, **objects) -> None:
@@ -117,12 +118,23 @@ class TestPsfCatalog(StepCase):
         names = ("read_statistics", "join_rows", "build_catalog", "write_catalog")
         for n in names:
             self.patch("psfcatalog", **{n: getattr(calls, n)})
-        plots = {n: getattr(calls, n) for n in ("plot_reference", "plot_compare")}
+        self.plots = {
+            "plot_reference": "phot.1D",
+            "plot_compare": "compare",
+            "plot_residuals": "residuals",
+            "plot_phot2d": "phot.2D",
+            "plot_detections": "detections",
+            "plot_neighbors": "neighbors",
+            "plot_morphology": "morphology",
+            "plot_astrometry": "astrom",
+            "plot_quality": "quality",
+        }
+        plots = {n: getattr(calls, n) for n in self.plots}
         for f in plots.values():  # drawn while model and sky are there
             f.side_effect = lambda **_: self.assertTrue(
                 os.path.exists(self.setup.path_coadd_psf_images)
             )
-        self.patch("psfqc", **plots)
+        self.patch("psfqc", read_gaia=calls.read_gaia, **plots)
 
     def test_catalog(self):
         calls, setup = self.calls, self.setup
@@ -138,6 +150,7 @@ class TestPsfCatalog(StepCase):
         calls.read_reference.assert_called_once_with(
             self.master, inputs.band, path_ctab
         )
+        calls.read_gaia.assert_called_once_with("gaia")
         args = calls.read_sx.call_args[0]
         self.assertEqual(args[:2], (setup.path_coadd_sources, path_ctab))
         self.assertEqual(args[2]["CARD"], 1)
@@ -162,22 +175,24 @@ class TestPsfCatalog(StepCase):
             floor_source="GAIA",
         )
         self.assertFalse(os.path.exists(setup.path_coadd_psf_images))
-        for f, kind in (
-            (calls.plot_reference, "phot.1D"),
-            (calls.plot_compare, "compare"),
-        ):
+        for name, kind in self.plots.items():
+            kwargs = getattr(calls, name).call_args[1]
             path = f"{setup.folders['qc_photometry']}{setup.name}.psf.{kind}.pdf"
-            self.assertEqual(f.call_args[1]["path"], path)
+            self.assertEqual(kwargs["path"], path)
+            self.assertEqual(kwargs.get("fitted", "cat"), "cat")
+            self.assertEqual(kwargs.get("share", "share"), "share")
+        kwargs = calls.plot_neighbors.call_args[1]
+        self.assertEqual(kwargs["calibrators"], "calibrators")
 
     def test_no_plots(self):
         self.setup.qc_plots = False
         Tile.build_psf_catalog(self.tile)
         self.calls.write_catalog.assert_called_once()
-        self.calls.plot_reference.assert_not_called()
-        self.calls.plot_compare.assert_not_called()
+        for name in ("read_gaia", *self.plots):
+            getattr(self.calls, name).assert_not_called()
 
     def test_inputs_before_the_fit(self):
-        for name in ("read_reference", "read_sx", "read_statistics"):
+        for name in ("read_reference", "read_sx", "read_statistics", "read_gaia"):
             f = getattr(self.calls, name)
             f.side_effect = PipelineValueError(name)
             with self.assertRaisesRegex(PipelineValueError, name):

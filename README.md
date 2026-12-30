@@ -290,7 +290,14 @@ path_pype/
     │   └── tile/                   # Final co-added tile, its weight, exposure map, background model, source list and catalogs
     ├── qc/                         # Quality control plots
     │   ├── astrometry/
-    │   ├── photometry/
+    │   ├── photometry/             # Photometry QC; with build_psf_photometry also:
+    │   │   ├── <name>.psf.residuals.pdf   # Median star and what the PSF fit leaves of it
+    │   │   ├── <name>.psf.phot.2D.pdf     # PSF magnitudes against 2MASS and SExtractor over the tile
+    │   │   ├── <name>.psf.detections.pdf  # Number counts of the rows of the PSF catalog
+    │   │   ├── <name>.psf.neighbors.pdf   # Effect of bright stars and close neighbors
+    │   │   ├── <name>.psf.morphology.pdf  # Extended sources
+    │   │   ├── <name>.psf.astrom.pdf      # PSF positions and their errors against Gaia
+    │   │   └── <name>.psf.quality.pdf     # RCHI2 and FRACFLUX of the fit
     │   ├── sky/
     │   ├── illumcorr/
     │   ├── psf/                    # PSF diagnostic plots and PSFEx checkplots
@@ -350,6 +357,13 @@ up to 5 GB in globular clusters.
 | `products/tile/<name>.psfmix.fits` | the PSF of the tile: PSF models, weights and positions of the stacks and the measured PSF wings. Keep it: the catalog can then be made again without the stacks |
 | `qc/photometry/<name>.psf.phot.1D.pdf` | difference to 2MASS, as for SX |
 | `qc/photometry/<name>.psf.compare.pdf` | difference to the SX magnitudes, and the tile without sky and fitted sources |
+| `qc/photometry/<name>.psf.residuals.pdf` | does the PSF describe the stars: median image and radial profile of isolated stars, and what is left of them after the fit |
+| `qc/photometry/<name>.psf.phot.2D.pdf` | is the photometry flat: median difference to 2MASS and to SX over the tile |
+| `qc/photometry/<name>.psf.detections.pdf` | number counts of the kinds of rows against SX, share and map of the `GOOD` rows without an SX source |
+| `qc/photometry/<name>.psf.neighbors.pdf` | density of fainter rows around bright stars, and difference to 2MASS against the flux of close neighbors |
+| `qc/photometry/<name>.psf.morphology.pdf` | `SPREAD_MODEL` against magnitude, and the flux that extended sources lose against `SX_MAGTOT` |
+| `qc/photometry/<name>.psf.astrom.pdf` | positions against Gaia: offset and scatter, with those of the SX positions, and the width of the differences in units of their errors |
+| `qc/photometry/<name>.psf.quality.pdf` | `RCHI2` and `FRACFLUX` against magnitude |
 
 With `build_stacks: true` the PSF is made anew from the stacks of the run, without it the `psfmix` file of an earlier
 run is used; it must belong to the tile. `archive` keeps both files uncompressed.
