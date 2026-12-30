@@ -70,6 +70,14 @@ class TestGaiaRefscatter(unittest.TestCase):
         np.testing.assert_allclose(res["dx"], 0, atol=1e-6)
         np.testing.assert_allclose(res["dy"], 0, atol=1e-6)
 
+    def test_reference_index(self):
+        ra, dec = 10 + np.arange(5) * 0.01, np.full(5, -30.0)
+        pmra = np.array([0, np.nan, 0, 0, 0])  # star 1 cannot be used
+        res = _run(ra[[4, 0, 1, 2]], dec[:4], _gaia(ra, dec, pmra=pmra))
+        np.testing.assert_array_equal(res["rows"], [0, 1, 3])
+        np.testing.assert_array_equal(res["reference"], [4, 0, 2])
+        self.assertEqual(len(_run(ra + 1, dec, _gaia(ra, dec))["reference"]), 0)
+
     def test_signs_mas_and_cos_dec(self):
         # +100 mas in RA coordinate at Dec 60 is +50 mas on the sky; Dec -40 mas
         ra, dec = np.array([10.0, 10.01]), np.array([60.0, 60.01])

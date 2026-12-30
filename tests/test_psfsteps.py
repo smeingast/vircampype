@@ -106,7 +106,7 @@ class TestPsfCatalog(StepCase):
         self.fit = fit
         calls.read_sx.return_value = Table({"X": [1.0, 2.0], "Y": [3.0, 4.0]})
         calls.assign_sources.return_value = np.array([1])
-        calls.zero_point.return_value = (24.9, 0.001, 345)
+        calls.zero_point.return_value = (24.9, 0.001, 345), "share", "calibrators"
         calls.build_catalog.return_value = "catalog"
         self.patch("psffit", TileFit=calls.TileFit)
         self.patch("psfinputs", psf_inputs=calls.psf_inputs)

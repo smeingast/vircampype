@@ -166,7 +166,7 @@ def _block_error(
 
 def zero_point(
     name: str, cat: Table, header: fits.Header, ref: Reference
-) -> tuple[float, float, int]:
+) -> tuple[tuple[float, float, int], np.ndarray, np.ndarray]:
     """
     Zero point of the PSF fluxes from isolated valid stars.
 
@@ -185,6 +185,10 @@ def zero_point(
     -------
     tuple[float, float, int]
         Zero point, bootstrap error, number of stars that enter the mean.
+    ndarray
+        Neighbor share of every row of ``cat``, see ``_neighbor_share``.
+    ndarray
+        Mask of the rows of ``cat`` that enter the mean.
     """
     x, y, ra, dec, flux, dflux = (
         np.asarray(cat[c], float)
@@ -192,10 +196,11 @@ def zero_point(
     )
     use = np.asarray(cat["VALID"], bool) & (np.asarray(cat["SUPPORT"]) > ZP_SUPPORT)
     use &= np.isfinite(ra) & np.isfinite(dec)
+    share = _neighbor_share(x, y, flux, ISO_RADIUS / pixel_scale(header))
     with np.errstate(invalid="ignore", divide="ignore"):
         mag = np.where(flux > 0, -2.5 * np.log10(flux), np.nan)
         err = np.hypot(FLUX_SCALE * 2.5 / np.log(10) * dflux / flux, ZP_WEIGHT_FLOOR)
-        use &= _neighbor_share(x, y, flux, ISO_RADIUS / pixel_scale(header)) < ISO_SHARE
+        use &= share < ISO_SHARE
     use &= np.isfinite(mag) & np.isfinite(err)
     window = (ref.mag >= ref.limits[0]) & (ref.mag <= ref.limits[1])
 
@@ -244,7 +249,9 @@ def zero_point(
             f"{name}: no error of the zero point, a draw is without stars: {numbers}"
         )
     log.info(f"PSF zero point of {name}: {zp:.4f} +- {error:.4f} mag, {numbers}")
-    return zp, error, n[3]
+    calibrator = np.zeros(len(cat), bool)
+    calibrator[k[kept]] = True
+    return (zp, error, n[3]), share, calibrator
 
 
 def magnitude(flux: np.ndarray, zp: float) -> np.ndarray:

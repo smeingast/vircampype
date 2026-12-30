@@ -565,8 +565,8 @@ def gaia_refscatter(
     Returns
     -------
     dict
-        ``rows`` (index of each accepted source in the input), ``dx`` and ``dy``
-        (offsets in RA * cos(Dec) and Dec, mas), ``hisnr`` (high-S/N mask), and
+        ``rows`` (index of each accepted source in the input), ``reference`` (index
+        of its reference star in the input), ``dx`` and ``dy`` (offsets in RA * cos(Dec) and Dec, mas), ``hisnr`` (high-S/N mask), and
         ``stats``: per sample (``all``, ``hisnr``) the tuple (N, median dx, median dy,
         sigma dx, sigma dy) with sigma the scaled MAD (mas).
     """
@@ -579,16 +579,18 @@ def gaia_refscatter(
     rows = np.flatnonzero(
         np.isfinite(ra) & np.isfinite(dec) & np.isfinite(mjd) & (mjd > 0) & ~cflg
     )
-    reference = reference[
+    usable = np.flatnonzero(
         np.isfinite(reference.ra.deg)
         & np.isfinite(reference.dec.deg)
         & np.isfinite(reference.pm_ra_cosdec.value)
         & np.isfinite(reference.pm_dec.value)
-    ]
+    )
+    reference = reference[usable]
     if len(reference) == 0:
         rows = rows[:0]
 
     dx = dy = np.array([], dtype=float)
+    idx = np.array([], dtype=int)
     if len(rows) > 0:
         # Match at the median epoch
         with warnings.catch_warnings():
@@ -617,7 +619,7 @@ def gaia_refscatter(
         order = order[np.argsort(sep[order], kind="stable")]
         _, first = np.unique(idx[order], return_index=True)
         keep = np.sort(order[first])
-        rows = rows[keep]
+        rows, idx = rows[keep], idx[keep]
         dra, ddec = matched[keep].spherical_offsets_to(sc[keep])
         dx, dy = dra.to_value("mas"), ddec.to_value("mas")
 
@@ -627,7 +629,9 @@ def gaia_refscatter(
         mx, sx = median_sigma_mad(dx[sel])
         my, sy = median_sigma_mad(dy[sel])
         stats[key] = (int(sel.sum()), mx, my, sx, sy)
-    return dict(rows=rows, dx=dx, dy=dy, hisnr=hisnr, stats=stats)
+    return dict(
+        rows=rows, reference=usable[idx], dx=dx, dy=dy, hisnr=hisnr, stats=stats
+    )
 
 
 def pixelscale_from_header(header: fits.Header) -> float:

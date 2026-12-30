@@ -9,7 +9,7 @@ from unittest import mock
 import numpy as np
 from astropy.coordinates import SkyCoord
 from astropy.io import fits
-from astropy.table import Table
+from astropy.table import Table, vstack
 from astropy.wcs import WCS
 
 from tests.test_psffit import SATSTAR, SmallTile
@@ -56,7 +56,7 @@ class TestZeroPoint(unittest.TestCase):
         )
 
     def fit(self, cat=None, ref=None):
-        return zero_point("T", cat or self.cat, _header(), ref or self.ref)
+        return zero_point("T", cat or self.cat, _header(), ref or self.ref)[0]
 
     def test_zero_point(self):
         zp, err, n = self.fit()
@@ -72,6 +72,28 @@ class TestZeroPoint(unittest.TestCase):
             self.assertRaisesRegex(PipelineError, "^T: get_zeropoint gives nan"),
         ):
             self.fit()
+
+    def test_share_and_calibrators(self):
+        self.cat["FLUX"][5] *= 3  # clipped
+        near = self.cat[:3].copy()  # neighbors 5 px from the first three rows
+        near["X_TILE"] += 5
+        near["FLUX"] *= [0.02, 0.005, 0.02]
+        cat = vstack([self.cat, near])
+        (zp, _, n), share, used = zero_point("T", cat, _header(), self.ref)
+        x, y, flux = (np.asarray(cat[c]) for c in ("X_TILE", "Y_TILE", "FLUX"))
+        expected = psfrows._neighbor_share(x, y, flux, psfrows.ISO_RADIUS / 0.36)
+        np.testing.assert_array_equal(share, expected)
+        np.testing.assert_allclose(share[:4], [0.02, 0.005, 0.02, 0])
+        self.assertEqual((len(used), used.sum()), (len(cat), n))
+        self.assertFalse(used[[0, 2, 5]].any() or used[-3:].any())
+        self.assertLess(share[used].max(), psfrows.ISO_SHARE)
+        i = np.flatnonzero(used)  # row k of the first 400 is star k of the reference
+        w = 1 / (
+            self.ref.err[i] ** 2
+            + np.hypot(psfrows.FLUX_SCALE * 2.5 / np.log(10) * 0.001, 0.0095) ** 2
+        )
+        mean = np.average(self.ref.mag[i] + 2.5 * np.log10(flux[i]), weights=w)
+        self.assertAlmostEqual(mean, zp, places=9)
 
     def test_stars_that_do_not_count(self):
         n = self.fit()[2]
