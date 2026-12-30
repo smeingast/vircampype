@@ -1,4 +1,5 @@
 import itertools
+import logging
 import warnings
 from typing import List, Tuple
 
@@ -25,6 +26,7 @@ from skimage.filters import sobel
 from sklearn.neighbors import NearestNeighbors
 
 from vircampype.external.mmm import mmm
+from vircampype.pipeline.errors import PipelineValueError
 from vircampype.tools.mathtools import *
 from vircampype.tools.mmmtools import batch_is_vectorised
 from vircampype.tools.mmmtools import mmm as mmm_fast
@@ -35,6 +37,7 @@ __all__ = [
     "chop_image",
     "merge_chopped",
     "background_image",
+    "background_statistics",
     "upscale_image",
     "grid_value_2d",
     "grid_value_2d_nn",
@@ -45,6 +48,11 @@ __all__ = [
     "coordinate_array",
     "tile_image",
 ]
+
+logger = logging.getLogger(__name__)
+
+# Mesh size (pixels) of the background statistics in the image headers
+BACKGROUND_MESH_SIZE = 256
 
 
 def interpolate_image(data, kernel=None, max_bad_neighbors=None):
@@ -414,6 +422,112 @@ def background_image(image, mesh_size, mesh_filtersize=3, vectorized_mmm=False):
         bg_std,
         new_size=image.shape[::-1],  # noqa
     )
+
+
+def _clipped_background(values: np.ndarray) -> tuple[float, float, float]:
+    """
+    Background, sigma and skew of the pixels of one mesh (rule of SExtractor/SWarp).
+
+    Repeats: median, mean and standard deviation of the current pixels, then new
+    limits at median +- 3 sigma; stops when sigma changes by less than 1e-4
+    (relative), at most 100 passes. The background is 2.5 median - 1.5 mean, or the
+    median if the mean and the median differ by 0.3 sigma or more (crowded mesh).
+
+    Parameters
+    ----------
+    values : np.ndarray
+        1D array of finite pixel values (at least one).
+
+    Returns
+    -------
+    tuple[float, float, float]
+        Background, sigma and (mean - median) / sigma. Sigma is 0 and the skew NaN
+        if all pixels within the limits are equal.
+
+    """
+    # The limits select a slice of the sorted values: the median is read directly,
+    # mean and sigma come from cumulative sums (relative to a central value)
+    # Sorting is fastest in the native byte order and before the change to float64
+    values = np.sort(values.astype(values.dtype.newbyteorder("="))).astype(np.float64)
+    center = values[values.size // 2]
+    values -= center
+    sums = np.concatenate(([0.0], np.cumsum(values)))
+    squares = np.concatenate(([0.0], np.cumsum(values**2)))
+
+    lo, hi, sigma = 0, values.size, np.inf
+    for _ in range(100):
+        n, sigma_last = hi - lo, sigma
+        median = 0.5 * (values[lo + (n - 1) // 2] + values[lo + n // 2])
+        mean = (sums[hi] - sums[lo]) / n
+        sigma = np.sqrt(max((squares[hi] - squares[lo]) / n - mean**2, 0.0))
+        if sigma == 0:
+            return float(center + median), 0.0, np.nan
+        if abs(sigma / sigma_last - 1) < 1e-4:
+            break
+        lo = np.searchsorted(values, median - 3 * sigma, side="left")
+        hi = np.searchsorted(values, median + 3 * sigma, side="right")
+
+    skew = (mean - median) / sigma
+    background = 2.5 * median - 1.5 * mean if abs(skew) < 0.3 else median
+    return float(center + background), float(sigma), float(skew)
+
+
+def background_statistics(
+    image: np.ndarray, weight: np.ndarray | None = None, name: str = "image"
+) -> tuple[float, float, float]:
+    """
+    Typical background level, noise and skew of an image (BACKMODE, BACKSIG, BACKSKEW).
+
+    The image is cut into meshes of 256 x 256 pixels (smaller at the upper edges).
+    Each mesh is clipped as in SExtractor and SWarp, so that sigma is the pixel noise
+    between the sources. The results are the medians over the meshes, which makes them
+    independent of the image size. A mesh counts if at least half of its pixels are
+    usable and its sigma is > 0. One mesh is in memory at a time (memmap input).
+
+    Parameters
+    ----------
+    image : np.ndarray
+        2D image.
+    weight : np.ndarray | None, optional
+        Weight image of the same shape. Usable pixels are finite and have
+        weight > 0; without a weight image, all finite pixels are usable.
+    name : str, optional
+        File name for the error message.
+
+    Returns
+    -------
+    tuple[float, float, float]
+        Background level, sigma and skew ((mean - median) / sigma).
+
+    Raises
+    ------
+    PipelineValueError
+        If the image has no usable mesh.
+
+    """
+    size = BACKGROUND_MESH_SIZE
+    meshes = []
+    for y in range(0, image.shape[0], size):
+        for x in range(0, image.shape[1], size):
+            mesh = np.s_[y : y + size, x : x + size]
+            pixels = image[mesh]
+            good = np.isfinite(pixels)
+            if weight is not None:
+                good &= weight[mesh] > 0
+            if np.count_nonzero(good) < 0.5 * good.size:
+                continue
+            stats = _clipped_background(pixels[good])
+            if stats[1] > 0:
+                meshes.append(stats)
+
+    if not meshes:
+        raise PipelineValueError(
+            f"No background statistics for {name}: no {size} x {size} px mesh has at "
+            f"least 50% usable pixels (finite, weight > 0) and a noise > 0",
+            logger=logger,
+        )
+    mode, sigma, skew = np.median(meshes, axis=0)
+    return float(mode), float(sigma), float(skew)
 
 
 def upscale_image(image, new_size, method="pil", order=3):

@@ -376,7 +376,6 @@ class Setup:
     swarp_combine_bufsize: int = 12288  # RAM for SWarp co-addition buffer (MB)
     swarp_vmem_max: int = 524288  # Max virtual memory (disk swap) for SWarp (MB)
     swarp_post_sleep: int = 5  # Seconds to wait after SWarp for filesystem sync
-    mmm_max_pixels: int = 50_000_000  # Max pixels for tile background estimation
     n_offset_positions: int = 6  # Expected number of offset positions for stacks
 
     # Completeness
@@ -873,6 +872,10 @@ class Setup:
         "mask_sources_dilate": (
             "'mask_sources_dilate' was removed: the v3.0 source mask has no such "
             "option (compact sources always grow by 2 px). Drop it."
+        ),
+        "mmm_max_pixels": (
+            "'mmm_max_pixels' was removed: the background statistics of the tile "
+            "always use all pixels, in 256 px meshes. Drop it."
         ),
     }
 

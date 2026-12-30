@@ -20,14 +20,13 @@ from skimage.draw import disk
 from skimage.morphology import footprint_rectangle
 
 from vircampype.data.cube import ImageCube
-from vircampype.external.mmm import mmm
 from vircampype.fits.images.common import FitsImages, MasterImages
 from vircampype.miscellaneous.sourcemasks import SourceMasks
 from vircampype.pipeline.errors import *
 from vircampype.tools import gaiatools
 from vircampype.tools.astromatic import SextractorSetup, SwarpSetup, check_ahead_gaia
 from vircampype.tools.fitstools import *
-from vircampype.tools.imagetools import always_masked_fraction
+from vircampype.tools.imagetools import always_masked_fraction, background_statistics
 from vircampype.tools.mathtools import *
 from vircampype.tools.messaging import *
 from vircampype.tools.miscellaneous import *
@@ -2784,11 +2783,11 @@ def _write_pawprint(
     (ORIGIN, DATE, AUTHOR), SWarp's ORIGFILE (the tile name) and the stale
     CHECKSUM/DATASUM merged in from the processed frame (the finalizer trusts
     existing checksums). Image extensions (``exptime`` given) get BACKMODE,
-    BACKSIG, BACKSKEW from ``mmm`` on the pixels with weight > 0, BUNIT and EXPTIME;
-    weight extensions (``exptime`` None) get nothing. Every HDU ends with one
-    reserved block of 36 blank cards (Phase 3 cards are added in place later).
-    The input is opened with memmap, so one extension is in memory at a time; the
-    output is written via a local temp file and moved into place.
+    BACKSIG, BACKSKEW (``background_statistics``, pixels with weight > 0), BUNIT and
+    EXPTIME; weight extensions (``exptime`` None) get BUNIT only. Every HDU ends
+    with one reserved block of 36 blank cards (Phase 3 cards are added in place
+    later). The input is opened with memmap, so one extension is in memory at a
+    time; the output is written via a local temp file and moved into place.
 
     Parameters
     ----------
@@ -2816,12 +2815,12 @@ def _write_pawprint(
             if exptime is not None:
                 # Only pixels with weight: masked detector regions (e.g. a bad
                 # detector half) are resampled with values but weight 0
-                data = hdu.data
-                good = hdul_w[idx].data > 0
-                backmod, backsig, backskew = mmm(data[good])
-                hdr.set("BACKMODE", round(float(backmod), 3), "Background mode")
-                hdr.set("BACKSIG", round(float(backsig), 3), "Background sigma")
-                hdr.set("BACKSKEW", round(float(backskew), 3), "Background skew")
+                backmod, backsig, backskew = background_statistics(
+                    hdu.data, hdul_w[idx].data, name=f"{path_in}[{idx}]"
+                )
+                hdr.set("BACKMODE", round(backmod, 3), "Background mode")
+                hdr.set("BACKSIG", round(backsig, 3), "Background sigma")
+                hdr.set("BACKSKEW", round(backskew, 3), "Background skew")
                 hdr.set("BUNIT", "adu", "Pixel unit")
                 hdr.set("EXPTIME", exptime, "Total integration time (s)")
             else:
@@ -3106,9 +3105,11 @@ class SkyImagesResampled(SkyImagesProcessed):
                     skysig = np.mean(list(zip(*cpkw_dict["SKYSIG"]))[idx_iter_hdu])
                     hdul[0].header.set("OSKYSIG", value=np.round(skysig, 3))
                     # Only pixels with weight (masked regions keep values)
-                    stack_data = hdul[0].data
-                    good = fits.getdata(paths_temp_weights[-1]) > 0
-                    backmod, backsig, backskew = mmm(stack_data[good])
+                    backmod, backsig, backskew = background_statistics(
+                        hdul[0].data,
+                        fits.getdata(paths_temp_weights[-1]),
+                        name=f"{path_stack}[{idx_data_hdu}]",
+                    )
                     hdul[0].header.set(
                         "BACKMODE",
                         value=np.round(backmod, 3),
@@ -3636,15 +3637,10 @@ class SkyImagesResampled(SkyImagesProcessed):
                 fits.open(path_coadd_tmp, memmap=True) as hdul_coadd,
                 fits.open(path_weight_tmp, memmap=True) as hdul_cw,
             ):
-                coadd, cweight = hdul_coadd[0].data, hdul_cw[0].data
-
-                # Use a max of 50_000_000 pixels for sky calculation, only pixels
-                # with weight (masked regions may keep values)
-                step = max(coadd.size // self.setup.mmm_max_pixels, 1)
-                coadd_sub = coadd.ravel()[::step]
-                good = cweight.ravel()[::step] > 0
-                backmod, backsig, backskew = mmm(coadd_sub[good])
-                del coadd, cweight, coadd_sub, good
+                # Only pixels with weight (masked regions may keep values)
+                backmod, backsig, backskew = background_statistics(
+                    hdul_coadd[0].data, hdul_cw[0].data, name=self.setup.path_coadd
+                )
             log.info(f"Background mode: {backmod:.3f}")
             log.info(f"Background sigma: {backsig:.3f}")
             log.info(f"Background skew: {backskew:.3f}")
@@ -3703,9 +3699,9 @@ class SkyImagesResampled(SkyImagesProcessed):
                 path_weight_out_tmp,
                 primary,
                 image_cards=[
-                    ("BACKMODE", round(float(backmod), 3), "Background mode"),
-                    ("BACKSIG", round(float(backsig), 3), "Background sigma"),
-                    ("BACKSKEW", round(float(backskew), 3), "Background skew"),
+                    ("BACKMODE", round(backmod, 3), "Background mode"),
+                    ("BACKSIG", round(backsig, 3), "Background sigma"),
+                    ("BACKSKEW", round(backskew, 3), "Background skew"),
                 ],
                 extra_hdus=extra,
             )
