@@ -200,6 +200,7 @@ DEPRECATED = dict(
     build_public_catalog=True,
     source_classification=True,
     calibrate_pawprints=True,
+    mmm_max_pixels=50_000_000,
 )
 
 
