@@ -427,6 +427,11 @@ use `SNR` to cut.
 Rows with `QFLG` X are published too; do not use their magnitudes. The SX list (bit 4 of `CFLG_REASON`) says which stars
 are saturated.
 
+**Saturated stars.** The fit puts one source at each saturated star. Its center is that of the group of saturated pixels
+in the saturation map of the tile, with holes filled; from there it is fitted to the light around the masked pixels. The
+pieces of a broken ring belong to one star: each piece goes to the 2MASS star that gives it the most light. 2MASS is used
+for nothing else here, because stars can have moved since then.
+
 **Errors.** `MAGERR` is `sqrt((1.0857 / SNR)^2 + floor^2)` with `photometric_error_floor`; `--refresh-photometry` updates
 it together with `QFLG`. It is a repeat error: it describes the scatter between observations of the same field. Against
 artificial stars brighter than H = 16 in clean sky, `MAGERR` is too small by a factor of 1.2 to 1.45. That

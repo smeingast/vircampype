@@ -238,6 +238,64 @@ class TestMeasureWings(unittest.TestCase):
         np.testing.assert_allclose(t["MAG"][order], self.mag)
         self.assertEqual(t["npix"].sum(), self.satmap.sum())
 
+    def stars(self, rows, reference) -> Table:
+        """Stars of a map with a letter X on saturated pixels, for 2MASS stars at x, y
+        (0-based, from the first pixel of the map) with a magnitude."""
+        satmap = np.zeros(SHAPE, "u1")
+        part = np.array([[c == "X" for c in row] for row in rows])
+        satmap[1000 : 1000 + part.shape[0], 800 : 800 + part.shape[1]] = part
+        x, y, mag = np.array(reference, float).T
+        header = fits.getheader(self.path_tile)
+        ra, dec = WCS(header).all_pix2world(x + 800, y + 1000, 0)
+        path = os.path.join(self.folder, "stars.fits")
+        table = Table({"RAJ2000": ra, "DEJ2000": dec, "Hmag": mag})
+        table.write(path, overwrite=True)
+        t = saturated_stars(satmap, header, path, "Hmag")
+        t["x"], t["y"] = t["x"] - 800, t["y"] - 1000
+        return t
+
+    def test_broken_ring_is_one_star(self):
+        rows = (
+            "  XX   ",
+            " X   X ",
+            "X     X",
+            "       ",
+            "X      ",
+            " X   X ",
+            "  X X  ",
+        )
+        # a faint neighbor is nearer to one of the pieces; a star that moved since 2MASS
+        neighbor = (6.0, 8.0, 16.0)
+        for reference, mag in (
+            ([(4.0, 3.0, 8.5), neighbor], 8.5),
+            ([(23.0, 3.0, 8.5)], np.nan),
+        ):
+            t = self.stars(rows, reference)
+            self.assertEqual((len(t), t["npix"][0]), (1, 11))
+            np.testing.assert_allclose([t["x"][0], t["y"][0]], 3, atol=0.6)
+            np.testing.assert_equal(t["MAG"][0], mag)
+
+    def test_center_without_arm_and_ghost(self):
+        disk = np.hypot(*np.mgrid[-12:13, -12:13]) <= 12
+        disk &= np.hypot(*np.mgrid[-12:13, -12:13]) > 5  # the core is not marked
+        area = np.zeros((80, 160), bool)
+        area[20:45, 10:35] = disk
+        area[31:34, 34:90] = True  # an arm along a spike
+        area[60:70, 110:150] = True  # a ghost
+        rows = ["".join("X" if v else " " for v in row) for row in area]
+        t = self.stars(rows, [(25.0, 30.0, 2.0), (120.0, 40.0, 15.0)])
+        self.assertEqual((len(t), t["npix"][0]), (1, area.sum()))
+        np.testing.assert_allclose([t["x"][0], t["y"][0]], [22, 32], atol=0.5)
+
+    def test_two_saturated_neighbors_stay_two(self):
+        rows = ("XX          XX", "XX          XX")
+        t = self.stars(rows, [(0.5, 0.5, 9.0), (12.5, 0.5, 9.8)])
+        np.testing.assert_allclose(np.sort(t["x"]), [0.5, 12.5])
+        np.testing.assert_allclose(np.sort(t["MAG"]), [9.0, 9.8])
+
+    def test_no_saturated_pixel(self):
+        self.assertEqual(len(self.stars((" ",), [(0, 0, 9.0)])), 0)
+
     def test_other_band(self):
         with self.assertRaisesRegex(PipelineValueError, "band Y is not one of"):
             measure_wings(replace(self.inputs, band="Y"), self.path_2mass)

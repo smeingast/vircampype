@@ -59,7 +59,6 @@ __all__ = [
     "Wing",
     "load_wings",
     "measure_wings",
-    "saturated_groups",
     "saturated_stars",
 ]
 
@@ -81,7 +80,7 @@ N_UNSAT = 600  # unsaturated stars used at most
 R_TOTAL = 30.0  # px; the laws of the stacks agree there
 R_LIGHT = (6.4, 11.9)  # median radii of the rings used for single detectors (px)
 MIN_STARS = 15  # per detector, else dev = 0
-R_2MASS = 9.0  # 2MASS star of a group of saturated pixels (px)
+R_2MASS = 9.0  # 2MASS star of a saturated star, pieces of its core (px)
 
 
 @dataclass(frozen=True)
@@ -135,37 +134,80 @@ class Wing:
         return float((2 * np.pi * r * self(r) * 0.02).sum())
 
 
-def saturated_groups(
-    satmap: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Centers x, y and number of pixels of the connected groups of saturated pixels."""
-    sat = satmap > 0
-    lab, n = ndimage.label(sat, structure=np.ones((3, 3)))
-    ys, xs = np.nonzero(sat)
-    ids = lab[ys, xs]
-    npix = np.bincount(ids, minlength=n + 1)[1:]
-    x = np.bincount(ids, xs, minlength=n + 1)[1:] / npix
-    y = np.bincount(ids, ys, minlength=n + 1)[1:] / npix
-    return x, y, npix
+def _center(x: np.ndarray, y: np.ndarray) -> tuple[float, float]:
+    """Center of a group of pixels: holes filled, then the mean of the pixels at least
+    half as deep inside the group as the deepest one. An arm along a spike or a ghost is
+    thinner than the core and does not count."""
+    x0, y0 = x.min(), y.min()
+    group = np.zeros((y.max() - y0 + 1, x.max() - x0 + 1), bool)
+    group[y - y0, x - x0] = True
+    depth = np.pad(ndimage.binary_fill_holes(group), 1)
+    depth = ndimage.distance_transform_edt(depth)[1:-1, 1:-1]
+    rows, columns = np.nonzero(depth >= depth.max() / 2)
+    return float(columns.mean() + x0), float(rows.mean() + y0)
 
 
 def saturated_stars(
     satmap: np.ndarray, header: fits.Header, path_2mass: str, column: str
 ) -> Table:
-    """The groups of saturated pixels (x, y, npix), and MAG, the magnitude ``column`` of
-    the brightest star of the 2MASS master within 9 px (NaN if none)."""
-    x, y, npix = saturated_groups(satmap)
+    """
+    Saturated stars, from the connected groups of saturated pixels.
+
+    A group belongs to the 2MASS star that gives it the most light, with a halo that falls
+    as r^-3: the pieces of a broken ring, and ghosts, go to their star. The center is that
+    of the pixels: of the group nearest to the 2MASS star and all others of the star
+    within 9 px of it. It is not the 2MASS position, stars can have moved by more than
+    20 px since then.
+
+    Parameters
+    ----------
+    satmap : ndarray
+        Saturation map of the tile, above 0 where a pixel is saturated.
+    header : astropy.io.fits.Header
+        Header of the tile with its WCS.
+    path_2mass : str
+        2MASS master of the tile.
+    column : str
+        Magnitude in the band of the tile.
+
+    Returns
+    -------
+    Table
+        Center x, y, number of saturated pixels npix, and MAG, the 2MASS magnitude (NaN
+        if the 2MASS star is more than 9 px from the center).
+    """
     with named_errors(path_2mass):
         ref = fits.getdata(path_2mass, 1)
         ra, dec, mag = (ref[c] for c in ("RAJ2000", "DEJ2000", column))
+        mag = np.asarray(mag, dtype=float)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", FITSFixedWarning)
         rx, ry = WCS(header).all_world2pix(ra, dec, 0)
-    ok = np.isfinite(rx) & np.isfinite(ry)
-    hits = cKDTree(np.c_[rx, ry][ok]).query_ball_point(np.c_[x, y], R_2MASS)
-    mag = np.asarray(mag, dtype=float)[ok]
-    m = [np.nanmin(mag[i]) if len(i) else np.nan for i in hits]
-    return Table({"x": x, "y": y, "npix": npix, "MAG": m})
+    ok = np.isfinite(rx) & np.isfinite(ry) & np.isfinite(mag)
+    rx, ry, mag = rx[ok], ry[ok], mag[ok]
+    sat = satmap > 0
+    if sat.any() and not len(mag):
+        raise PipelineValueError(f"{path_2mass}: no star with a {column}")
+    groups, n = ndimage.label(sat, structure=np.ones((3, 3)))
+    ys, xs = np.nonzero(sat)
+    of = groups[ys, xs] - 1
+    npix = np.bincount(of, minlength=n)
+    gx, gy = (np.bincount(of, q, minlength=n) / npix for q in (xs, ys))
+    flux, star = 10 ** (-0.4 * mag), np.zeros(n, int)
+    for k in range(n):
+        r2 = np.maximum((rx - gx[k]) ** 2 + (ry - gy[k]) ** 2, 1)
+        star[k] = np.argmax(flux * r2**-1.5)
+    rows, owner = [], star[of]
+    order = np.argsort(owner, kind="stable")
+    for q in np.split(order, np.flatnonzero(np.diff(owner[order])) + 1) if n else []:
+        x, y, s = xs[q], ys[q], owner[q[0]]
+        first = of[q] == of[q][np.argmin((x - rx[s]) ** 2 + (y - ry[s]) ** 2)]
+        near = cKDTree(np.c_[x, y][first]).query(np.c_[x, y])[0] <= R_2MASS
+        cx, cy = _center(x[near], y[near])
+        same = np.hypot(cx - rx[s], cy - ry[s]) <= R_2MASS
+        rows.append((cx, cy, len(q), mag[s] if same else np.nan))
+    names, dtype = ("x", "y", "npix", "MAG"), (float, float, int, float)
+    return Table(rows=rows or None, names=names, dtype=dtype)
 
 
 def _read_field(inputs: PsfInputs, path_2mass: str) -> _Field:

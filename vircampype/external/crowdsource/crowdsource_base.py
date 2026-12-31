@@ -1064,7 +1064,7 @@ def fit_im(images, psfs, weights=None, dq=None, band_weights=None,
             xn, yn, sigim, modelsigim = peakfind([images[b]-models[b]-hskys[b] for b in range(B)],
                                             [models[b]-mskys[b] for b in range(B)],
                                             weights, dq, psfs, band_weights=band_weights,
-                                            keepsat=(titer == 0),
+                                            keepsat=False,  # vircampype patch 6: no peak on a masked pixel; upstream allowed them in the first pass
                                             blendthreshold=blendthresh,
                                             threshold=threshold,
                                             psfvalsharpcutfac=psfvalsharpcutfac,
@@ -1085,7 +1085,10 @@ def fit_im(images, psfs, weights=None, dq=None, band_weights=None,
 
             # Add bright-star list if provided
             if (titer == 0) and (blist is not None):
-                xnb, ynb = add_bright_stars(xn, yn, blist, images[0])
+                xnb, ynb = add_bright_stars([], [], blist, images[0])  # vircampype patch 6: a listed star replaces the peaks within 5 px, upstream left it out
+                if len(xn) > 0 and len(xnb) > 0:  # vircampype patch 6
+                    keep = neighbor_dist(xn, yn, xnb, ynb) > 5  # vircampype patch 6
+                    xn, yn = (c[keep] for c in (xn, yn))  # vircampype patch 6
                 xn = np.concatenate([xn, xnb]).astype('f4')
                 yn = np.concatenate([yn, ynb]).astype('f4')
 

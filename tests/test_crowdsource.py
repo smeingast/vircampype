@@ -18,14 +18,17 @@ SIGMA = 2.2 / 2.3548  # Gaussian PSF with a FWHM of 2.2 px
 class GaussPSF:
     """Analytic Gaussian with the calling convention of crowdsource PSF objects."""
 
+    def __init__(self, sigma: float = SIGMA):
+        self.sigma = sigma
+
     def __call__(self, x, y, stampsz=59, deriv=False):
         shape = np.broadcast(x, y).shape
         sx, sy = (np.atleast_1d(q) - np.round(np.atleast_1d(q)) for q in (x, y))
         grid = np.arange(stampsz) - stampsz // 2
         xc = grid[None, :, None] - sx[:, None, None]
         yc = grid[None, None, :] - sy[:, None, None]
-        p = np.exp(-(xc**2 + yc**2) / 2 / SIGMA**2) / (2 * np.pi * SIGMA**2)
-        out = [p] + ([xc / SIGMA**2 * p, yc / SIGMA**2 * p] if deriv else [])
+        p = np.exp(-(xc**2 + yc**2) / 2 / self.sigma**2) / (2 * np.pi * self.sigma**2)
+        out = [p] + ([xc / self.sigma**2 * p, yc / self.sigma**2 * p] if deriv else [])
         out = [o.astype("f4") if shape else o[0].astype("f4") for o in out]
         return out if deriv else out[0]
 
@@ -134,6 +137,27 @@ class TestPatches(unittest.TestCase):
             with self.assertRaisesRegex(cb.MaxStarsError, "in pass 1, more than 9"):
                 cb.fit_im(image, GaussPSF(), maxstars=9)
         self.assertEqual(set(result["iter_history"][0]), {"titer", "xn", "yn"})
+
+    def test_patch_6_listed_star(self):
+        """A star with a masked core comes from the list only, not from a peak on a masked
+        pixel, and is fitted at its center."""
+        psf, center = GaussPSF(4.0), (93.3, 87.6)  # along the first axis, the second
+        image = np.random.default_rng(1).normal(size=(200, 200))
+        stamp = np.s_[93 - 74 : 93 + 75, 88 - 74 : 88 + 75]
+        image[stamp] += 1e6 * psf(*center, stampsz=149)
+        r = np.hypot(*(np.mgrid[:200, :200] - np.array(center)[:, None, None]))
+        weight = (r > 10).astype("f4")
+        image[r < 9] = -500
+        listed = [np.array([95.0]), np.array([86.5]), np.zeros(1)]
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = cb.fit_im(image.astype("f4"), psf, weight, blist=listed)
+        self.assertEqual([len(h["xn"]) for h in result["iter_history"]], [0] * 4)
+        stars = result["stars"]
+        d = np.hypot(stars["x"] - center[0], stars["y"] - center[1])
+        self.assertEqual((d < 12).sum(), 1)
+        star = stars[np.argmin(d)]
+        self.assertLess(d.min(), 0.05)
+        self.assertAlmostEqual(star["flux"] / 1e6, 1, delta=0.03)
 
 
 if __name__ == "__main__":

@@ -36,6 +36,7 @@ from scipy import ndimage
 from scipy.spatial import cKDTree
 
 from vircampype.external.crowdsource import crowdsource_base as cb
+from vircampype.fits.tables.sources import MasterPhotometry2Mass
 from vircampype.pipeline.errors import PipelineError, PipelineValueError
 from vircampype.tools.detection import detection_arrays, model_cutout, read_background
 from vircampype.tools.psfinputs import (
@@ -47,7 +48,7 @@ from vircampype.tools.psfinputs import (
     replacing,
 )
 from vircampype.tools.psfmix import PsfMix, StackPSF, check_mix, read_mix
-from vircampype.tools.psfwing import RNORM, saturated_groups
+from vircampype.tools.psfwing import RNORM, saturated_stars
 
 log = logging.getLogger(__name__)
 
@@ -647,6 +648,8 @@ class TileFit:
         Tile, weight, saturation map and full catalog.
     path_background : str
         Detection background of the tile.
+    path_2mass : str
+        2MASS master of the tile, see ``psfwing.saturated_stars``.
     mix : PsfMix
         Everything of the stacks (``read_mix``); the kept file is checked here.
     n_workers : int
@@ -654,7 +657,12 @@ class TileFit:
     """
 
     def __init__(
-        self, inputs: PsfInputs, path_background: str, mix: PsfMix, n_workers: int
+        self,
+        inputs: PsfInputs,
+        path_background: str,
+        path_2mass: str,
+        mix: PsfMix,
+        n_workers: int,
     ):
         check_mix(mix.path, inputs.path_tile, inputs.path_weight)
         if mix.wing_radius < STAMP_SAT / 2:
@@ -667,7 +675,15 @@ class TileFit:
             cat = f[2].data
             xy = [np.asarray(cat[k], float) - 1 for k in ("XWIN_IMAGE", "YWIN_IMAGE")]
             flux_max = np.asarray(cat["FLUX_MAX"], "f4")
-        satstars = saturated_groups(read_pixels(inputs.path_satmap))[:2]
+        with named_errors(inputs.path_tile):
+            header = fits.getheader(inputs.path_tile, 0)
+            scale = pixel_scale(header)
+        satstars = saturated_stars(
+            read_pixels(inputs.path_satmap),
+            header,
+            path_2mass,
+            MasterPhotometry2Mass.translate_passband(inputs.band),
+        )
         self.tile = _Tile(
             name=os.path.basename(inputs.path_tile).removesuffix(".fits"),
             path_tile=inputs.path_tile,
@@ -681,10 +697,8 @@ class TileFit:
             fwhm=positive_card(background, "FWHMPIX", path_background),
             catalog=np.array(xy),
             flux_max=flux_max,
-            satstars=np.array(satstars),
+            satstars=np.array([satstars["x"], satstars["y"]]),
         )
-        with named_errors(inputs.path_tile):
-            scale = pixel_scale(fits.getheader(inputs.path_tile, 0))
         self.match_px = MATCH_RADIUS / scale
         self.blocks = make_blocks(inputs.shape)
         self.n_workers = n_workers

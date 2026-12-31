@@ -6,7 +6,7 @@ psf.py and galconv.py. They are kept as upstream wrote them, do not reformat the
 
 Changes, all in crowdsource_base.py and each marked with a ``vircampype`` comment:
 
-- Patch 1 (``fit_im``, lines 1302-1304): the S/N that decides which sources are removed
+- Patch 1 (``fit_im``, lines 1305-1307): the S/N that decides which sources are removed
   between iterations uses the flux error of the unit PSF. Upstream computed it from the
   PSF times flux, so the number of removed sources depended on the image units.
 - Patch 2 (``build_sparse_matrix``, lines 479-480): sources found in the current
@@ -17,12 +17,16 @@ Changes, all in crowdsource_base.py and each marked with a ``vircampype`` commen
   became NaN and every source was lost where more than half of the pixels have weight 0,
   and it raised zero weights to 1e-15, so masked pixels did not count as masked. A PSF
   with the attribute ``detection`` brings the PSF with which peaks are found.
-- Patch 4 (``fit_im``, lines 974 and 1101-1104): more than ``maxstars`` sources before
+- Patch 4 (``fit_im``, lines 974 and 1104-1107): more than ``maxstars`` sources before
   pruning raise ``MaxStarsError`` before their matrix is allocated. Upstream fitted them,
   stopped looking for more and did not report it.
 - Patch 5 (``fit_im``, line 1074): the history of the iterations does not keep the two
   significance images of every pass.
-- Imports (lines 22 and 1596): psf and galconv are imported from this package.
+- Patch 6 (``fit_im``, lines 1067 and 1088-1091): no peak on a masked pixel in the first
+  pass either, and a star of ``blist`` replaces the peaks within 5 px. Upstream took all
+  peaks on masked pixels as sources, several per saturated star, and left out the star of
+  the list if one of them was near.
+- Imports (lines 22 and 1599): psf and galconv are imported from this package.
 
 After an update of upstream, check again what vircampype replaces inside it:
 ``get_sizes``, exchanged during a fit in ``psffit.stamp_sizes``.
@@ -33,10 +37,10 @@ vendored (basisspline, util_efs).
 """
 
 UPSTREAM = "e648ee9b7a5d80701788efdbe88a58de8af72910"
-CSCOMMIT = f"{UPSTREAM[:7]}+5 patches"  # header card of the products
+CSCOMMIT = f"{UPSTREAM[:7]}+6 patches"  # header card of the products
 SHA256 = {
     "LICENSE": "c0548f0412ee2ca4aeb5fa4e56a798b76c93d5be09118e3c35baac696d414885",
-    "crowdsource_base.py": "4d8b59dab5715d07e7adba089f57f1757ee5b4d4484905d1a3835249dceae112",
+    "crowdsource_base.py": "2857787301de89b8507720ab730db8ec7ca845c2cfe72fcdc9b39b9053ae9db2",
     "galconv.py": "c5404af327780247a082dd763be4143e5d60096a4eaf4b1301acc70533d1f580",
     "psf.py": "dc1cedc6fafb480aaf2249318bef5d1cc5fac4eead7c764260bc099ca82a3b26",
 }

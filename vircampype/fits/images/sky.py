@@ -4352,7 +4352,13 @@ class Tile(SkyImages):
         gaia = None
         if setup.qc_plots:
             gaia = psfqc.read_gaia(self.get_master_astrometry())
-        fit = TileFit(inputs, setup.path_coadd_background, mix, setup.n_jobs_psf)
+        fit = TileFit(
+            inputs=inputs,
+            path_background=setup.path_coadd_background,
+            path_2mass=master.paths_full[0],
+            mix=mix,
+            n_workers=setup.n_jobs_psf,
+        )
         try:
             with fit:
                 k_sigma, blocks = fit.noise()

@@ -143,7 +143,11 @@ class TestPsfCatalog(StepCase):
         stacks = calls.read_mix.return_value.stacks
         calls.psf_inputs.assert_called_once_with(self.path, [], stacks=stacks)
         calls.TileFit.assert_called_once_with(
-            inputs, setup.path_coadd_background, calls.read_mix.return_value, 2
+            inputs=inputs,
+            path_background=setup.path_coadd_background,
+            path_2mass="2mass.fits",
+            mix=calls.read_mix.return_value,
+            n_workers=2,
         )
         calls.read_reference.assert_called_once_with(
             self.master, inputs.band, path_ctab

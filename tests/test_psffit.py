@@ -11,6 +11,7 @@ from unittest import mock
 import numpy as np
 from astropy.io import fits
 from astropy.table import Table
+from astropy.wcs import WCS
 
 from vircampype.external.crowdsource import crowdsource_base as cb
 from vircampype.pipeline.errors import (
@@ -110,6 +111,10 @@ class SmallTile:
         hdus = [fits.PrimaryHDU(), fits.BinTableHDU(), fits.BinTableHDU(cat)]
         fits.HDUList(hdus).writeto(self.inputs.path_catalog)
         write_mix(self.path_mix, self.inputs, folder, tables)
+        ra, dec = WCS(header).all_pix2world(*SATSTAR, 0)
+        self.path_2mass = self.path("T_2mass.fits")
+        cat = Table({"RAJ2000": [ra], "DEJ2000": [dec], "Hmag": [7.5]})
+        cat.write(self.path_2mass)
 
     @staticmethod
     def _model() -> fits.BinTableHDU:
@@ -130,7 +135,9 @@ class SmallTile:
 
     def fit(self, n_workers: int = 1) -> TileFit:
         mix = psfmix.read_mix(self.path_mix, self.path_tile)
-        return TileFit(self.inputs, self.path_background, mix, n_workers)
+        return TileFit(
+            self.inputs, self.path_background, self.path_2mass, mix, n_workers
+        )
 
 
 class TestBlocks(unittest.TestCase):
@@ -359,6 +366,26 @@ class TestTileFit(unittest.TestCase):
         win.image[571:630, 271:330] += flux * psf(600.2, 300.3, stampsz=59)
         return flux
 
+    def test_broken_ring_is_one_source(self):
+        """Also with a hot pixel 40 px away that no other star of 2MASS is near."""
+        tile, i, j = self.tile, round(SATSTAR[1]), round(SATSTAR[0])
+        satmap = fits.getdata(tile.inputs.path_satmap)
+        satmap[:, j] = 0  # two arcs
+        satmap[i + 40, j] = 1
+        path = tile.path("ring.satmap.fits")
+        fits.writeto(path, satmap, fits.getheader(tile.path_tile))
+        inputs = replace(tile.inputs, path_satmap=path)
+        mix = psfmix.read_mix(tile.path_mix, tile.path_tile)
+        fit = TileFit(inputs, tile.path_background, tile.path_2mass, mix, 1)
+        self.assertEqual(fit.tile.satstars.shape, (2, 1))
+        psffit._load(fit.tile)
+        block, win = fit.blocks[0], read_window(fit.blocks[0])
+        cat = psffit.fit_window(block, win, window_psf(block, win), 1.0)[0]
+        d = np.hypot(cat["X_TILE"] - SATSTAR[0], cat["Y_TILE"] - SATSTAR[1])
+        self.assertEqual((d < 20).sum(), 1)
+        self.assertLess(d.min(), 0.3)
+        self.assertAlmostEqual(cat["FLUX"][np.argmin(d)] / 1e7, 1, delta=0.05)
+
     def test_more_sources_than_the_limit(self):
         """Also if only one of them is left after pruning."""
         block, win = self.window()
@@ -402,7 +429,7 @@ class TestTileFit(unittest.TestCase):
                     psfmix.read_mix(path, tile.path_tile)
                 continue
             mix = psfmix.read_mix(path, tile.path_tile)
-            args = (tile.inputs, tile.path_background, mix, 1)
+            args = (tile.inputs, tile.path_background, tile.path_2mass, mix, 1)
             logger = "vircampype.tools.psffit"
             if radius < 150:
                 with self.assertLogs(logger, "WARNING") as logs:
@@ -420,7 +447,7 @@ class TestTileFit(unittest.TestCase):
             f[0].header["FWHMPIX"] = 0.0
             f.writeto(path)
         with self.assertRaisesRegex(PipelineValueError, "bad.background.fits: FWHMPIX"):
-            TileFit(tile.inputs, path, mix, 1)
+            TileFit(tile.inputs, path, tile.path_2mass, mix, 1)
         with self.assertRaisesRegex(PipelineValueError, "PSFWINGR"):
             other = tile.path("bad.psfmix.fits")
             with fits.open(tile.path_mix) as f:
@@ -468,7 +495,8 @@ class TestTileFit(unittest.TestCase):
             fits.writeto(path, satmap, fits.getheader(tile.path_tile))
             inputs = replace(tile.inputs, path_satmap=path)
             mix = psfmix.read_mix(tile.path_mix, tile.path_tile)
-            with TileFit(inputs, tile.path_background, mix, 1) as fit:
+            args = (inputs, tile.path_background, tile.path_2mass, mix, 1)
+            with TileFit(*args) as fit:
                 if expected:
                     k_sigma, blocks = fit.noise()
                     self.assertAlmostEqual(k_sigma, 1, delta=0.1)
