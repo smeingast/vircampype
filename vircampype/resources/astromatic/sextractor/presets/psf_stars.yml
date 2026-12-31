@@ -96,7 +96,7 @@ CHECKIMAGE_NAME:  check.fits     # Filename for the check-image
 
 #--------------------- Memory (change with caution!) -------------------------
 
-MEMORY_OBJSTACK:  3000          # number of objects in stack
+MEMORY_OBJSTACK:  20000          # number of objects in stack
 MEMORY_PIXSTACK:  2000000        # number of pixels in stack
 MEMORY_BUFSIZE:   1024           # number of lines in buffer
 

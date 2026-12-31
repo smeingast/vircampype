@@ -375,6 +375,12 @@ Clean sources are those with `QFLG` A, B or C. The other plots use all rows with
 With `build_stacks: true` the PSF is made anew from the stacks of the run, without it the `psfmix` file of an earlier
 run is used; it must belong to the tile. `archive` keeps both files uncompressed.
 
+**PSF models.** PSFEx makes one model per detector and stack from unsaturated stars; at least 50 are needed. In sharp
+images (FWHM up to 2.3 px) PSFEx leaves rings around the core. The median difference between the bright stars and the model
+is then added to the model, if there are 200 stars with S/N of 50 or more, and 30 of them at each of the four half-pixel
+positions of the star centers. The card `PSFCORR` in the PSFEx file says if a model is corrected; the log gives the reason if
+not. The paths of a run must have only letters, digits and `@%+:._~-`, no spaces: SExtractor and PSFEx cannot read others.
+
 **Rows.** The catalog has one row for every source that the PSF fit found. A source that only SX found has no row; it is
 in the SX list. The two lists are not mixed: the columns `SX_ID`, `SX_MATCH` and `SX_SEP` only say which SX source belongs
 to a row.
@@ -471,7 +477,8 @@ faint in `MAG`, by up to 0.7 mag. Use `SX_MAGTOT` for them.
 **Range.** A star at the seeing of the tile saturates at the magnitude in the card `ABMAGSAT` of the tile (AB; minus 1.39
 for H in Vega), in H at about 12.5. Some brighter stars do not saturate; they have a flux, but `QFLG` H if they are
 brighter than `REFMAGLO` (about 12 mag). The zero point uses stars fainter than that; brighter magnitudes are
-extrapolated, their scatter was tested up to H = 11.5.
+extrapolated, their scatter was tested up to H = 11.5. It needs at least 100 stars without a neighbor, spread over at
+least 10 blocks of 1000 x 1000 px; with fewer the run stops and names the tile.
 
 ## Logging
 

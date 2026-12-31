@@ -553,7 +553,7 @@ class StackPSF:
             if len(k) == 0:
                 continue
             col, row = y[k] + self.x0 - s.x0 + 1, x[k] + self.y0 - s.y0 + 1  # 1-based
-            p = np.array([psf_model_at(h, planes, a, b) for a, b in zip(col, row)])
+            p = psf_model_at(h, planes, col, row)
             f = (
                 w[i[k], j[k]]
                 / self.total[i[k], j[k]]
