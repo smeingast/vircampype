@@ -305,11 +305,18 @@ def _select_stack(files: dict[str, str], path_plot: str | None) -> list[dict]:
     return infos
 
 
-def psf_model_at(header: fits.Header, coeffs: np.ndarray, x: float, y: float):
+def psf_model_at(
+    header: fits.Header,
+    coeffs: np.ndarray,
+    x: float | np.ndarray,
+    y: float | np.ndarray,
+) -> np.ndarray:
     """PSF stamp of a PSFEx model (one PSF_DATA extension: ``header`` and the PSF_MASK
     planes ``coeffs``) at the 1-based image position (x, y): sum over the polynomial
     terms 1, x, x^2, ..., y, xy, ..., with x = (x - POLZERO1) / POLSCAL1 and the same
-    for y (PSFEx poly.c). Only the XWIN_IMAGE/YWIN_IMAGE context of stack_psf.yml."""
+    for y (PSFEx poly.c). Only the XWIN_IMAGE/YWIN_IMAGE context of stack_psf.yml.
+    Arrays of n positions give n stamps; one call for all of them is much faster, as
+    reading the cards takes longer than the sum."""
     if (
         header.get("POLNAXIS") != 2
         or header.get("POLNGRP") != 1
@@ -325,7 +332,7 @@ def psf_model_at(header: fits.Header, coeffs: np.ndarray, x: float, y: float):
         raise PipelineValueError(
             f"PSFEx model: {len(coeffs)} planes for {len(terms)} terms"
         )
-    return np.tensordot(np.array(terms), coeffs, axes=1)
+    return np.tensordot(np.stack(terms, axis=-1), coeffs, axes=1)
 
 
 def psf_fwhm(stamp: np.ndarray, sampling: float) -> float:

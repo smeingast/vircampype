@@ -217,6 +217,20 @@ class TestModelEvaluation(unittest.TestCase):
         with self.assertRaises(PipelineValueError):
             pm.psf_model_at(h.header, planes[:5], 1.0, 1.0)
 
+    def test_many_positions_in_one_call(self):
+        rng = np.random.default_rng(4)
+        planes = rng.normal(size=(6, 9, 9))
+        h = model_hdu(planes).header
+        x, y = rng.uniform(1, 100, (2, 50))
+        stamps = pm.psf_model_at(h, planes, x, y)
+        one = [pm.psf_model_at(h, planes, a, b) for a, b in zip(x, y)]
+        np.testing.assert_allclose(stamps, one, rtol=0, atol=1e-14)
+        self.assertEqual(pm.psf_model_at(h, planes, x[:0], y[:0]).shape, (0, 9, 9))
+        reads = mock.Mock(wraps=h.get)
+        with mock.patch.object(h, "get", reads):
+            pm.psf_model_at(h, planes, x, y)
+        self.assertLessEqual(reads.call_count, 4)  # not once per position
+
     def test_ellipticity(self):
         self.assertAlmostEqual(pm.psf_ellipticity(gaussian(), 0.5), 0.0, places=6)
         e = pm.psf_ellipticity(gaussian(sx=1.2, sy=0.9), 0.5)
