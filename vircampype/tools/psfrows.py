@@ -37,7 +37,7 @@ __all__ = [
     "zero_point",
 ]
 
-FLUX_SCALE = 1.135  # true over formal error of the PSF fluxes
+FLUX_SCALE = 1.07  # scatter of repeats over the errors of the fluxes; one pair in H
 ZP_WEIGHT_FLOOR = 0.0095  # mag; of the estimator, not the published error floor
 ISO_RADIUS = 3.0  # arcsec
 ISO_SHARE = 0.01  # flux of all other rows in ISO_RADIUS / flux of the star

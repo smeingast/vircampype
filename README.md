@@ -440,7 +440,11 @@ pixels (persistence, bad columns, ghosts) get a source too if there is light aro
 wings of the PSF out to 149 px and goes smoothly to zero at 199 px. Spikes and ghosts are not in it. A tile whose wings
 do not fall outwards stops the run with an error.
 
-**Errors.** `MAGERR` is `sqrt((1.0857 / SNR)^2 + floor^2)` with `photometric_error_floor`; `--refresh-photometry` updates
+**Errors.** The noise behind all errors is measured on what the fit leaves: in every block of 1024 x 1024 px, away from the
+fitted sources, and linear between the centers of the blocks. So it is right in crowded fields and nebulae too, where
+the noise differs from that of the rest of the tile (the threshold of the detection has one scale for the whole tile,
+`PSFKSIG`). `SNR` is the flux over its error times `PSFFSCAL`, a factor from repeated observations.
+`MAGERR` is `sqrt((1.0857 / SNR)^2 + floor^2)` with `photometric_error_floor`; `--refresh-photometry` updates
 it together with `QFLG`. It is a repeat error: it describes the scatter between observations of the same field. Against
 artificial stars brighter than H = 16 in clean sky, `MAGERR` is too small by a factor of 1.2 to 1.45. That
 factor is for `MAGERR` only. The position errors are repeat errors too and contain the astrometric floor of the tile.

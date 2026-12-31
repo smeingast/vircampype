@@ -371,11 +371,11 @@ class TestTileFit(unittest.TestCase):
             cat = Table({"X_TILE": x, "Y_TILE": np.full(len(x), 100.0)})
             cat["BLOCK"], cat["VALID"], cat["PSF_FALLBACK"] = block.number, True, 0.0
             cat["SATSTAR"] = -1
-            for c in ("DFLUX", "DX", "DY"):
+            for c in ("DFLUX", "DX", "DY", "SNR", "RCHI2", "DSPREAD_MODEL"):
                 cat[c] = 1.0
             if len(x) > 1:  # no error of the double row that has no coverage
                 cat["DX"][0] = np.nan
-            numbers = {"iterations": 5, "at_limit": 0}
+            numbers = {"iterations": 5, "at_limit": 0, "noise": 1.0}
             return cat, *np.zeros((2, *image[block.on_tile].shape)), numbers
 
         fit, image = tile.fit(), images["nimg"]
@@ -389,7 +389,7 @@ class TestTileFit(unittest.TestCase):
         ):
             cat = fit.fit(1.0, blocks, tile.path("C.images.fits"))
         self.assertIn(
-            " 1 double rows at their edges removed, 4 rows wi", logs.output[0]
+            " 1 double rows at their edges removed, 4 rows wi", logs.output[1]
         )
         self.assertEqual(cat["X_TILE"].tolist(), [*x[1:], 1023.7])
         self.assertEqual(cat["VALID"].tolist(), [False] * 4 + [True] * 2)
@@ -512,6 +512,46 @@ class TestTileFit(unittest.TestCase):
             self.assertEqual((len(none), none.dtype), (0, full.dtype))
             # and without any noise there is no width
             self.assertEqual(psffit.noise_width(block), (True, None))
+
+    def test_errors_are_for_the_noise_that_is_left(self):
+        """K_SIGMA 1.5 times too large: the same errors, another threshold."""
+        fit = self.in_process()
+        block, logger = fit.blocks[0], "vircampype.tools.psffit"
+        cats, lines = [], []
+        for k_sigma in (1.0, 1.5):
+            result = [(block.number, psffit._fit_block(block, k_sigma))]
+            with (
+                mock.patch.object(fit, "run", return_value=result),
+                self.assertLogs(logger, "INFO") as logs,
+            ):
+                cat = fit.fit(k_sigma, [block], self.tile.path(f"k_{k_sigma}.fits"))
+            lines.append(logs.output[0])
+            cats.append(cat[np.asarray(cat["VALID"]) & (np.asarray(cat["FLUX"]) > 600)])
+        a, b = cats
+        self.assertGreater(len(a), 200)
+        self.assertEqual(len(a), len(b))
+        np.testing.assert_allclose(a["X_TILE"], b["X_TILE"], atol=0.05)
+        for c in ("DFLUX", "DX", "DY", "SNR", "DSPREAD_MODEL", "RCHI2"):
+            ratio = np.asarray(b[c], float) / np.asarray(a[c], float)
+            self.assertAlmostEqual(np.median(ratio), 1, delta=0.03, msg=c)
+        for line, noise in zip(lines, ("0.98", "0.66")):
+            self.assertRegex(line, f"median {noise}")
+
+    def test_noise_between_the_blocks(self):
+        """The value of a block at its center, no steps, no value: the median."""
+        blocks = make_blocks((2100, 3000))  # cores of 1024 px, the last 52 and 952 px
+        noise = {0: 0.8, 1: 1.2, 2: 1.0, 100: 1.1, 101: None, 200: 0.9}
+        x = np.array([511.5, 1535.5, 2523.5])
+        rows = [[0.8, 1.2, 1.0], [1.1, 1.0, 1.0], [0.9, 1.0, 1.0]]
+        for y, row in zip((511.5, 1535.5, 2073.5), rows):
+            found = psffit._noise_at(blocks, noise, x, np.full(3, y))
+            np.testing.assert_allclose(found, row, rtol=1e-12)
+        x = np.arange(-1, 3001.0)  # over all edges
+        found = psffit._noise_at(blocks, noise, x, np.full(len(x), 100.0))
+        self.assertLess(np.abs(np.diff(found)).max(), 0.4 / 1023)
+        self.assertAlmostEqual(found[1025], 1.0, delta=1e-3)  # half way
+        self.assertEqual((found[0], found[-1]), (0.8, 1.0))
+        self.assertEqual(psffit._noise_at(blocks[:1], {0: None}, x[:1], x[:1]), [1])
 
     def star(self, win: psffit.Window, psf: psfmix.StackPSF) -> float:
         """Adds a star at x = 300.3, y = 600.2 to a window; returns its flux."""

@@ -2,10 +2,11 @@
 
 All rows of the fit in the layout of an ESO source list, with
 
-- the error model. MAGERR is the formal error times FLUX_SCALE and the photometric error
-  floor. The position error is the formal error in x and y times POS_SCALE, turned to the
-  sky with the CD matrix, and the astrometric floor (against Gaia) of the nearest SX row.
-  Both scales were measured in H and are used for all bands;
+- the error model. The formal errors are for the noise around the source (``psffit``).
+  MAGERR is the formal error times FLUX_SCALE and the photometric error floor. The
+  position error is the formal error in x and y times POS_SCALE, turned to the sky with
+  the CD matrix, and the astrometric floor (against Gaia) of the nearest SX row. Both
+  scales were measured in H and are used for all bands;
 - HALO, how bright the halo of the brightest star nearby is, see ``halo_level``;
 - QFLG, the only flag, see ``quality_flag``.
 """
@@ -46,7 +47,7 @@ __all__ = [
     "write_catalog",
 ]
 
-ERROR_MODEL = 1  # version, raised with every change of the errors or their scales
+ERROR_MODEL = 2  # version, raised with every change of the errors or their scales
 POS_SCALE = 0.785  # true over formal error of the PSF positions
 FLOOR_ARCMIN = 10.0  # farthest SX row with an astrometric floor: one cell of its map
 NO_GRADIENT = 1e10  # px; crowdsource writes 1e20 as error of such a position
@@ -532,7 +533,7 @@ def write_catalog(
         ("PSFERRV", ERROR_MODEL, "Version of the error model"),
         ("PSFFSCAL", FLUX_SCALE, "Scale of the formal flux errors"),
         ("PSFPSCAL", POS_SCALE, "Scale of the formal position errors"),
-        ("PSFKSIG", k_sigma, "Noise of the tile in units of its weight map"),
+        ("PSFKSIG", k_sigma, "Noise of the detection in units of the weight map"),
         ("PSFMIXID", mix_id, ""),
         ("PSFWINGR", wing_radius, "PSF wings measured to this radius (px)"),
         ("CSCOMMIT", CSCOMMIT, "crowdsource version"),

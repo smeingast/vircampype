@@ -205,11 +205,9 @@ class TestCatalog(unittest.TestCase):
         np.testing.assert_allclose(t["SX_SEP"][:2], [0.2 / 3, 0], atol=1e-5)
         np.testing.assert_allclose(t["SX_MAGTOT"], [14, 15, *[np.nan] * 5], atol=1e-5)
         self.assertEqual(t["QFLG"].tolist(), ["A", "A", "C", "X", "X", "E", "H"])
-        np.testing.assert_allclose(
-            t["SNR"][[0, 2, 3]], np.array([1e3, 6, -0.5]) / 1.135
-        )
+        np.testing.assert_allclose(t["SNR"][[0, 2, 3]], np.array([1e3, 6, -0.5]) / 1.07)
         self.assertAlmostEqual(t["MAG"][0], 15, places=5)
-        err = np.hypot(1.0857 * 1.135e-3, 0.01)
+        err = np.hypot(1.0857 * 1.07e-3, 0.01)
         self.assertAlmostEqual(t["MAGERR"][0], err, places=6)
         # no flux: no magnitude; no error: neither MAGERR nor SNR nor position errors
         self.assertTrue(np.isnan(t["MAG"][3]) and np.isnan(t["MAGERR"][3]))
@@ -439,8 +437,8 @@ class TestCatalog(unittest.TestCase):
             self.assertEqual(f[0].header["PHOTIERR"], 0.01)
             h = f[1].header
             expected = {"REFMAGLO": 12.25, "REFMAGHI": 14.5, "PSFZP": 25.0}
-            expected |= {"PSFZPERR": 0.0012, "PSFERRV": 1}
-            expected |= {"PSFFSCAL": 1.135, "PSFPSCAL": 0.785}
+            expected |= {"PSFZPERR": 0.0012, "PSFERRV": 2}
+            expected |= {"PSFFSCAL": 1.07, "PSFPSCAL": 0.785}
             expected |= {"PSFNZP": 345, "PSFKSIG": 1.14, "PSFMIXID": "a" * 64}
             expected |= {
                 "PSFWINGR": 240,
@@ -490,7 +488,7 @@ class TestCatalog(unittest.TestCase):
         files = self.files
         path, other = (f"{files.base}.{k}.fits" for k in ("psf.sources", "other"))
         rows = files.fitted()
-        rows["FLUX"][2] = 57.0  # S/N 5.02: C with the floor 0.01, D with 0.07
+        rows["FLUX"][2] = 53.7  # S/N 5.02: C with the floor 0.01, D with 0.07
 
         def content(name):
             with open(name, "rb") as f:

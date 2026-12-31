@@ -7,7 +7,8 @@ of the tile the window is moved inwards. Only sources, model and sky of the core
 Two passes over the blocks: the noise width of every block, whose median over the tile is
 the factor K_SIGMA between the noise of the detection images (``tools/detection.py``) and
 the one that makes the significance image of crowdsource have width 1 on blank sky; then
-the fits. Both run in one pool of processes.
+the fits. Both run in one pool of processes. K_SIGMA sets the threshold of the detection.
+The errors are for the noise that is left after the fit, measured in every block.
 
 Pixel coordinates are 0-based, x = NAXIS1 = second numpy axis. crowdsource calls the first
 numpy axis x; this is turned around only where it is called and where its table is read.
@@ -100,6 +101,7 @@ SIGMA_BAD = 1e29  # noise of pixels without data is above this
 WEIGHT_OFF_MAX = 0.1  # share of pixels with stack and tile weight more than 1 % apart
 MATCH_RADIUS = 0.3  # arcsec; two rows closer than this are the same source
 MIN_BLANK = 5000  # blank pixels needed to measure a noise width
+NOISE_RADIUS = 1.5  # FWHM around a source where its fit takes noise out of the residual
 MAD_FACTOR = 1.0 / 0.6744897501960817  # MAD of a normal distribution to its sigma
 
 
@@ -307,32 +309,60 @@ def _blank_sky(win: Window, fwhm: float) -> np.ndarray:
         xa, xb = max(0, int(a) - k), min(shape[1], int(a) + k + 1)
         gy, gx = np.ogrid[ya:yb, xa:xb]
         mask[ya:yb, xa:xb] |= (gx - a) ** 2 + (gy - b) ** 2 <= c * c
-    mask[:30] = mask[-30:] = True  # the kernel (59 px) runs off the window
-    mask[:, :30] = mask[:, -30:] = True
-    return ~mask
+    return _inside(~mask)
+
+
+def _inside(blank: np.ndarray) -> np.ndarray:
+    """Without the edge, where the kernel (59 px) of the significance runs off the window."""
+    out = np.zeros_like(blank)
+    out[30:-30, 30:-30] = blank[30:-30, 30:-30]
+    return out
+
+
+def _significance(image: np.ndarray, w: np.ndarray, psf: StackPSF) -> np.ndarray:
+    """Flux over its error of a star at every pixel, for the PSF of the window."""
+    stamp = psf.detection(SIZE // 2, SIZE // 2, deriv=False, stampsz=59)
+    return cb.significance_image([image], [np.zeros_like(image)], [w], [stamp], sz=59)[
+        0
+    ]
+
+
+def _lower_width(v: np.ndarray) -> float | None:
+    """Robust width of the half below the median, which stars do not reach: an offset of
+    the sky does not count as noise. None from fewer than MIN_BLANK values or without a
+    width."""
+    if len(v) < MIN_BLANK:
+        return None
+    med = float(np.median(v))
+    low = v[v < med]
+    width = float(np.median(med - low) * MAD_FACTOR) if len(low) else np.nan
+    return width if np.isfinite(width) and width > 0 else None
 
 
 def noise_width(b: Block) -> tuple[bool, float | None]:
-    """(core has good pixels, robust width of the significance image of the first pass on
-    blank sky; None if there is too little of it or no width). The width is that of the half without
-    stars, about the median, so that an offset of the sky does not count as noise."""
+    """(core has good pixels, ``_lower_width`` of the significance image of the first pass
+    on blank sky)."""
     win = read_window(b)
     if not win.good[b.core].any():
         return False, None
     psf = window_psf(b, win)
     blank = _blank_sky(win, _TILE[0].fwhm)
-    if blank.sum() < MIN_BLANK:
-        return True, None
     diff = win.image - win.background
-    stamp = psf.detection(SIZE // 2, SIZE // 2, deriv=False, stampsz=59)
-    v = cb.significance_image(
-        [diff], [np.zeros_like(diff)], [win.isig()], [stamp], sz=59
-    )
-    v = v[0][blank]
-    med = float(np.median(v))
-    low = v[v < med]
-    width = float(np.median(med - low) * MAD_FACTOR) if len(low) else np.nan
-    return True, width if np.isfinite(width) and width > 0 else None
+    return True, _lower_width(_significance(diff, win.isig(), psf)[blank])
+
+
+def _residual_width(
+    win: Window, residual: np.ndarray, w: np.ndarray, x, y, psf: StackPSF
+) -> float | None:
+    """``_lower_width`` of the significance image of the residual of the fit, away from
+    all fitted sources (x, y in the window) and from saturated stars: the noise of the
+    window in units of the one the fit was made with."""
+    sources = np.ones(win.image.shape, bool)
+    i, j = (np.clip(np.rint(q).astype(int), 0, SIZE - 1) for q in (y, x))
+    sources[i, j] = False
+    away = ndimage.distance_transform_edt(sources) > NOISE_RADIUS * _TILE[0].fwhm
+    blank = _inside(win.good & (win.to_sat > SKY_RADIUS) & away)
+    return _lower_width(_significance(residual, w, psf)[blank])
 
 
 # ------------------------------------------------------------------------- fit
@@ -573,18 +603,21 @@ def fit_window(
 
 def _fit_block(
     b: Block, k_sigma: float
-) -> tuple[Table, np.ndarray, np.ndarray, dict[str, int]]:
+) -> tuple[Table, np.ndarray, np.ndarray, dict[str, Any]]:
     """The fit of a window, cut to the core of its block. A saturated star belongs to the
     block of the center of its pixels, wherever the fit puts it: the fits of two blocks
     can move it across their common edge."""
     win = read_window(b)
     psf = window_psf(b, win)
     cat, model, sky, numbers = fit_window(b, win, psf, k_sigma)
+    residual = win.image - sky - model
     xy, star = np.array([cat["X_TILE"], cat["Y_TILE"]]), np.asarray(cat["SATSTAR"])
+    numbers["noise"] = _residual_width(
+        win, residual, win.isig(k_sigma), xy[0] - b.x0, xy[1] - b.y0, psf
+    )
     xy[:, star >= 0] = _TILE[0].records[:, star[star >= 0]]
     cat = cat[b.in_core(*xy)]
     x, y, flux = (np.asarray(cat[c], float) for c in ("X_TILE", "Y_TILE", "FLUX"))
-    residual = win.image - sky - model
     shapes = _fitted_shapes(residual, win.good, x - b.x0, y - b.y0, flux, psf)
     for name, v in zip(SHAPES, shapes, strict=True):
         cat[name] = v
@@ -652,6 +685,38 @@ def _epochs(path_tile: str, ra, dec) -> tuple[np.ndarray, np.ndarray]:
         x, y = WCS(images[0][1]).all_world2pix(ra, dec, 0)
     mjd, exptime = _sample_statistics_grid(x, y, *(data for data, _ in images))[:2]
     return mjd, exptime.astype("f4")
+
+
+def _noise_at(
+    blocks: list[Block], noise: dict[int, float | None], x: np.ndarray, y: np.ndarray
+) -> np.ndarray:
+    """Noise at positions of the tile, linear between the centers of the blocks (constant
+    beyond the outermost), so that the errors have no steps at the edges of the blocks.
+
+    Parameters
+    ----------
+    blocks : list[Block]
+        All blocks of the tile.
+    noise : dict[int, float | None]
+        Noise of the fitted blocks by number, see ``_residual_width``. A block without a
+        value takes the median of the others; 1 if no block has one.
+    x, y : ndarray
+        Positions (px).
+    """
+    known = [v for v in noise.values() if v is not None]
+    default = float(np.median(known)) if known else 1.0
+    rows, columns = (
+        sorted({getattr(b, k) for b in blocks}) for k in ("cy0", "cx0")
+    )  # starts of the cores
+    grid = np.empty((len(rows), len(columns)))
+    cy, cx = np.empty(len(rows)), np.empty(len(columns))
+    for b in blocks:
+        i, j = rows.index(b.cy0), columns.index(b.cx0)
+        value = noise.get(b.number)
+        grid[i, j] = default if value is None else value
+        cy[i], cx[j] = (b.cy0 + b.cy1 - 1) / 2, (b.cx0 + b.cx1 - 1) / 2
+    at = [np.interp(q, c, np.arange(len(c))) for q, c in ((y, cy), (x, cx))]
+    return ndimage.map_coordinates(grid, at, order=1, mode="nearest")
 
 
 class TileFit:
@@ -835,6 +900,7 @@ class TileFit:
         if sorted(cats) != sorted(by_number):
             raise PipelineError(f"{self.tile.name}: not every block came back once")
         cat = vstack([cats[n] for n in sorted(cats)], metadata_conflicts="silent")
+        self._scale_errors(cat, {n: q["noise"] for n, q in numbers.items()})
         with named_errors(self.tile.path_tile), warnings.catch_warnings():
             warnings.simplefilter("ignore", FITSFixedWarning)
             wcs = WCS(fits.getheader(self.tile.path_tile, 0))
@@ -855,13 +921,13 @@ class TileFit:
             fits.HDUList(hdus).writeto(tmp)
         valid = np.asarray(cat["VALID"])
         away = np.asarray(cat["PSF_FALLBACK"])[valid]
-        total = {k: sum(q[k] for q in numbers.values()) for k in numbers[min(numbers)]}
+        at_limit = sum(q["at_limit"] for q in numbers.values())
         most = max(q["iterations"] for q in numbers.values())
         log.info(
             f"PSF fit of {self.tile.name}: {len(cat)} sources, {valid.sum()} valid, "
             f"{len(blocks)} of {len(self.blocks)} blocks, {double.sum()} double rows at "
             f"their edges removed, {(~covered[~double]).sum()} rows without coverage, "
-            f"at most {most} iterations, {total['at_limit']} "
+            f"at most {most} iterations, {at_limit} "
             f"blocks at the limit; {(away > 0).sum()} valid sources with the PSF of "
             f"another pixel, up to {away.max(initial=0):.1f} px away"
         )
@@ -875,6 +941,22 @@ class TileFit:
             f"no good pixels: {where or 'none'}"
         )
         return cat
+
+    def _scale_errors(self, cat: Table, noise: dict[int, float | None]) -> None:
+        """All errors are for the noise that the fit leaves, block by block; the fit and
+        the threshold of the detection keep the one scale K_SIGMA of the tile."""
+        scale = _noise_at(self.blocks, noise, cat["X_TILE"], cat["Y_TILE"])
+        for c in ("DFLUX", "DX", "DY", "DSPREAD_MODEL"):
+            cat[c] = cat[c] * scale
+        cat["SNR"] = cat["SNR"] / scale
+        cat["RCHI2"] = cat["RCHI2"] / scale**2
+        known = [v for v in noise.values() if v is not None]
+        low, middle, high = np.percentile(known or [1.0], [5, 50, 95])
+        log.info(
+            f"PSF noise of the residual over the scale of the tile: median {middle:.3f}, "
+            f"5-95 %: {low:.3f} to {high:.3f} in {len(known)} blocks, taken for "
+            f"{len(noise) - len(known)} without enough blank sky"
+        )
 
     def _check(self, cat: Table) -> None:
         """Every source has a position, a VALID one also a usable error and shift."""
