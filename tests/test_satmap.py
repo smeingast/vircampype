@@ -13,6 +13,7 @@ from vircampype.tools.satmap import (
     add_saturation_counts,
     build_pawprint_saturation_map,
     build_saturation_count_map,
+    pawprint_map_is_current,
 )
 
 WCS = {
@@ -81,6 +82,17 @@ class TestSaturationMaps(unittest.TestCase):
             self.assertEqual(m[1].data[4, 4], 0)
             self.assertFalse(m[2].data.any())
             self.assertEqual(m[1].header["CRPIX1"], 1)
+
+    def test_map_of_another_level_is_not_current(self):
+        out, _ = self._map(self._pawprint("p2", [(1, 1)]))
+        self.assertTrue(pawprint_map_is_current(out))
+        for change in ("other level", "card missing"):
+            with fits.open(out, mode="update") as m:
+                if change == "other level":
+                    m[0].header["SATFRAC"] = 0.95
+                else:
+                    del m[0].header["SATFRAC"]
+            self.assertFalse(pawprint_map_is_current(out), change)
 
     def test_hollow_core_filled(self):
         # Ring of saturated pixels around a negative core (CDS wrap); one ring pixel and
