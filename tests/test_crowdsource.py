@@ -6,6 +6,7 @@ import io
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 
@@ -158,6 +159,30 @@ class TestPatches(unittest.TestCase):
         star = stars[np.argmin(d)]
         self.assertLess(d.min(), 0.05)
         self.assertAlmostEqual(star["flux"] / 1e6, 1, delta=0.03)
+
+    def test_patch_6_listed_star_replaces_a_good_peak(self):
+        """A peak on good pixels within 5 px of a listed star is not a second source."""
+        image = np.random.default_rng(1).normal(size=(200, 200))
+        psf = GaussPSF()
+        for x, y in ((100, 100), (100, 107)):
+            image[x - 9 : x + 10, y - 9 : y + 10] += 1e4 * psf(x, y, stampsz=19)
+        listed = [np.array([99.25]), np.array([99.5]), np.zeros(1)]
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            mock.patch.object(cb, "get_sizes", wraps=cb.get_sizes) as sizes,
+        ):
+            result = cb.fit_im(image.astype("f4"), psf, blist=listed)
+        peaks = result["iter_history"][0]
+        self.assertIn((100, 100), set(zip(peaks["xn"], peaks["yn"])))
+        x, y = sizes.call_args_list[0].args[:2]  # sources of the first pass
+        near = np.hypot(x - 100, y - 100) < 12
+        self.assertEqual(
+            sorted(zip(x[near].tolist(), y[near].tolist())), [(99.25, 99.5), (100, 107)]
+        )
+        stars = result["stars"]
+        d = np.hypot(stars["x"] - 100, stars["y"] - 100)
+        self.assertEqual((d < 5).sum(), 1)
+        self.assertLess(d.min(), 0.05)
 
 
 if __name__ == "__main__":

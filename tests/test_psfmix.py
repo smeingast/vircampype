@@ -445,7 +445,7 @@ class TestStackPSF(Files):
                 self.psf(np.array([40.0, x]), 40.0, stampsz=size)
 
     def test_largest_stamp_goes_to_zero(self):
-        """No step at its edge and no corners; the measured wing out to 149 px."""
+        """The measured wing out to 149 px, then times a cosine that ends at 199 px."""
         row, col, half = 30.4, 40.0, psfmix.STAMP_MAX // 2
         stamp = self.psf(row, col, stampsz=psfmix.STAMP_MAX)
         g = np.arange(-half, half + 1)
@@ -453,14 +453,12 @@ class TestStackPSF(Files):
         law = SCALE[1, 1] * self.read.wings[1](np.maximum(r, 0.5))
         ring = (r > 10) & (r < 148)
         np.testing.assert_allclose(stamp[ring], law[ring], rtol=1e-3)
-        level = law[half, half + 149]
-        edge = np.r_[stamp[0], stamp[-1], stamp[:, 0], stamp[:, -1]]
-        self.assertLess(np.abs(edge).max(), 1e-3 * level)
+        cosine = (1 + np.cos(np.pi * (np.clip(r, 149, 199) - 149) / 50)) / 2
         far = r > 140
-        for axis in (0, 1):
-            step = np.abs(np.diff(stamp, axis=axis))
-            step = step[far[1:] if axis == 0 else far[:, 1:]]
-            self.assertLess(step.max(), 0.06 * level)
+        level = law[half, half + 149]
+        np.testing.assert_allclose(
+            stamp[far] / level, (law * cosine)[far] / level, atol=1e-3
+        )
 
     def test_derivatives(self):
         at = (np.array([30.2, 130.3]), np.array([130.4, 60.1]))
