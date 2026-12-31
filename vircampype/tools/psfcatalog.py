@@ -52,6 +52,7 @@ POS_SCALE = 0.785  # true over formal error of the PSF positions
 FLOOR_ARCMIN = 10.0  # farthest SX row with an astrometric floor: one cell of its map
 NO_GRADIENT = 1e10  # px; crowdsource writes 1e20 as error of such a position
 MAG_SNR = 2.5 / np.log(10)
+FLAGS = "ABCDEHX"  # QFLG
 HALO_MAX = 1.0  # QFLG H from here: the halo is as bright as the noise of the sky
 SPREAD_MAX = 0.01  # QFLG E above; 20 times the scatter of stars
 STATISTICS = ("RCHI2", "FRACFLUX", "SPREAD_MODEL", "DSPREAD_MODEL")  # of crowdsource
@@ -167,7 +168,8 @@ def _unit_vectors(ra, dec) -> np.ndarray:
 
 def magnitude_errors(snr: np.ndarray, floor: float) -> np.ndarray:
     """
-    MAGERR, NaN without a positive S/N.
+    MAGERR as the catalog has it (float32, QFLG is its grade), NaN without a positive
+    S/N.
 
     Parameters
     ----------
@@ -181,7 +183,7 @@ def magnitude_errors(snr: np.ndarray, floor: float) -> np.ndarray:
     err = np.full(len(snr), np.nan)
     ok = np.isfinite(snr) & (snr > 0)
     err[ok] = np.hypot(MAG_SNR / snr[ok], floor)
-    return err
+    return err.astype("f4")
 
 
 def read_statistics(path_ctab: str) -> tuple[fits.FITS_rec, fits.FITS_rec, str]:
@@ -433,7 +435,7 @@ def build_catalog(
     out["MAG"] = magnitude(flux, zp).astype("f4")
     snr = snr.astype("f4")
     err = magnitude_errors(snr, floor)
-    out["MAGERR"], out["SNR"] = err.astype("f4"), snr
+    out["MAGERR"], out["SNR"] = err, snr
     for c in ("MAG", "MAGERR"):
         if (usable & ~np.isfinite(out[c])).any():
             raise PipelineValueError(f"{name}: usable rows without {c}")
@@ -462,7 +464,7 @@ def build_catalog(
     halo = halo_level(name, rows, header, reference, zp, law)
     out["HALO"] = halo.astype("f4")
     out["QFLG"] = quality_flag(err, usable, out["HALO"], out["SPREAD_MODEL"])
-    letters = {k: int((out["QFLG"] == k).sum()) for k in "ABCDEHX"}
+    letters = {k: int((out["QFLG"] == k).sum()) for k in FLAGS}
     log.info(
         f"PSF catalog of {name}: {len(out)} rows, QFLG {letters}, "
         f"{(~definite).sum()} without a position error, astrometric floor from {source}"
@@ -538,7 +540,7 @@ def write_catalog(
             os.path.basename(inputs.path_tile),
             fits.getheader(inputs.path_tile),
             inputs.band,
-            [("PHOTIERR", round(float(floor), 4), "Internal photometric error (mag)")],
+            [("PHOTIERR", float(floor), "Internal photometric error (mag)")],
             cards,
             columns=PSF_COLUMNS,
             image_cards=("PHOTSYS", "PSF_FWHM", "ELLIPTIC"),
@@ -550,7 +552,8 @@ def refresh_catalog(path: str, floor: float) -> None:
     """
     Bring the error model of a finished catalog up to date for another photometric error
     floor: PHOTIERR, MAGERR and the grades of QFLG. All else stays. All comes from the
-    columns of the file, so that a repeated refresh gives the same.
+    columns of the file, so that a repeated refresh gives the same. A file with checksums
+    gets new ones.
 
     Parameters
     ----------
@@ -564,11 +567,15 @@ def refresh_catalog(path: str, floor: float) -> None:
         named_errors(path),
         fits.open(path, memmap=False) as hdul,
     ):
-        hdul[0].header["PHOTIERR"] = round(float(floor), 4)
+        hdul[0].header["PHOTIERR"] = float(floor)
         data = hdul[1].data
-        err = magnitude_errors(data["SNR"], floor)
-        data["MAGERR"] = err.astype("f4")
+        if other := set(data["QFLG"]) - set(FLAGS):
+            raise PipelineValueError(f"QFLG {sorted(other)}, not one of {FLAGS}")
         usable = data["QFLG"] != "X"
+        err = magnitude_errors(data["SNR"], floor)
+        if bad := (usable & ~np.isfinite(err)).sum():
+            raise PipelineValueError(f"{bad} usable rows without a positive SNR")
+        data["MAGERR"] = err
         data["QFLG"] = quality_flag(err, usable, data["HALO"], data["SPREAD_MODEL"])
-        hdul.writeto(tmp)
+        hdul.writeto(tmp, checksum=any("CHECKSUM" in h.header for h in hdul))
     log.info(f"Refreshed: {path}, floor {floor:g} mag")

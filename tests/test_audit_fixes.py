@@ -223,8 +223,14 @@ class TestSetupStatusWorkerAndPipeline(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             make_test_setup(self._tmp.name, n_jobs_basic=0)
-        with self.assertRaisesRegex(ValueError, "n_jobs_psf"):
-            make_test_setup(self._tmp.name, n_jobs_psf=0)
+        for bad in (0, None, True, 2.5):  # None is not "all cores"
+            with self.assertRaisesRegex(ValueError, "n_jobs_psf"):
+                make_test_setup(self._tmp.name, n_jobs_psf=bad)
+        for bad in (-0.02, np.nan, np.inf, None, True, "0.01"):
+            with self.assertRaisesRegex(ValueError, "photometric_error_floor"):
+                make_test_setup(self._tmp.name, photometric_error_floor=bad)
+        s = make_test_setup(self._tmp.name, photometric_error_floor=0)
+        self.assertEqual(s.photometric_error_floor, 0)
         s = make_test_setup(self._tmp.name, n_jobs=2, n_jobs_sex=1)
         self.assertEqual(s.n_jobs_psf, 2)  # its own number, at most n_jobs
 

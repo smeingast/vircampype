@@ -4528,7 +4528,7 @@ class PhotometricCalibratedSextractorCatalogs(AstrometricCalibratedSextractorCat
             primary_cards = [
                 (
                     "PHOTIERR",
-                    round(float(photerr_internal), 4),
+                    float(photerr_internal),
                     "Internal photometric error (mag)",
                 )
             ]

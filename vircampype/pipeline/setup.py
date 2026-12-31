@@ -470,7 +470,7 @@ class Setup:
             "n_jobs_swarp",
         ):
             val = getattr(self, attr)
-            if val is None:
+            if val is None and attr != "n_jobs_psf":  # its number limits the memory
                 setattr(self, attr, self.n_jobs)
             else:
                 if not isinstance(val, int) or isinstance(val, bool) or val < 1:
@@ -486,6 +486,16 @@ class Setup:
             raise PipelineValueError(
                 "max_scamp_running must be a positive integer "
                 f"(got {self.max_scamp_running!r})"
+            )
+
+        floor = self.photometric_error_floor
+        if (
+            isinstance(floor, bool)
+            or not isinstance(floor, (int, float))
+            or not 0 <= floor < float("inf")
+        ):
+            raise PipelineValueError(
+                f"photometric_error_floor must be a number >= 0 (got {floor!r})"
             )
 
         # PSF photometry fits the tile

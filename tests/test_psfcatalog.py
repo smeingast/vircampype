@@ -28,7 +28,7 @@ from vircampype.tools.psfcatalog import (
 from vircampype.tools.psfinputs import PsfInputs
 from vircampype.tools.psfrows import Reference
 from vircampype.tools.psfwing import Wing
-from vircampype.tools.sdpcheck import check_product
+from vircampype.tools.sdpcheck import check_product, verify_checksums
 from vircampype.tools.tabletools import SOURCE_COLUMNS, quality_grade
 
 SIZE = 400
@@ -341,6 +341,19 @@ class TestCatalog(unittest.TestCase):
         err = magnitude_errors(snr, 0.1)
         self.assertAlmostEqual(err[0], np.hypot(0.1, 0.00108574), places=7)
 
+    def test_grade_of_the_stored_error(self):
+        """MAGERR is 0.21713999 before and 0.21714000 after it is stored as float32."""
+        files, rows = self.files, self.files.fitted()
+        rows["FLUX"][2] = 10 * psfcatalog.FLUX_SCALE * 5.004959
+        path = f"{files.base}.psf.sources.fits"
+        files.write(path, files.build(rows, 0.0095), 0.0095)
+        for _ in range(2):
+            t = fits.getdata(path, 1)
+            self.assertAlmostEqual(t["MAGERR"][2], 0.21714, places=7)
+            grade = quality_grade(t["MAGERR"], np.zeros(len(t), bool))
+            self.assertEqual((t["QFLG"][2], grade[2]), ("D", "D"))
+            psfcatalog.refresh_catalog(path, 0.0095)
+
     def test_astrometric_floor(self):
         files = self.files
         files.stats["ASTRMS1"][0] = np.nan  # then the floor of the nearest other row
@@ -475,6 +488,37 @@ class TestCatalog(unittest.TestCase):
         self.assertFalse([f for f in os.listdir(os.path.dirname(path)) if "tmp" in f])
         with self.assertRaisesRegex(PipelineFileNotFoundError, "none.fits"):
             psfcatalog.refresh_catalog(f"{files.base}.none.fits", 0.01)
+
+    def test_refresh_of_a_sealed_file(self):
+        files, floor = self.files, 0.070049
+        path = f"{files.base}.psf.sources.fits"
+        files.write(path, files.build())
+        with fits.open(path) as f:
+            f.writeto(path, checksum=True, overwrite=True)
+        psfcatalog.refresh_catalog(path, floor)
+        self.assertEqual(verify_checksums(path), [])
+        self.assertEqual(fits.getheader(path)["PHOTIERR"], floor)
+
+    def test_refresh_of_a_damaged_file(self):
+        files = self.files
+        path = f"{files.base}.psf.sources.fits"
+        for column, value, message in (
+            ("QFLG", "", "psf.sources.fits: QFLG .'', 'Q'., not one of ABCDEHX"),
+            ("SNR", np.nan, "psf.sources.fits: 1 usable rows without a positive SNR"),
+            ("SNR", 0.0, "psf.sources.fits: 1 usable rows without a positive SNR"),
+        ):
+            with self.subTest(column=column, value=value):
+                files.write(path, files.build())
+                with fits.open(path, mode="update") as f:
+                    f[1].data[column][0] = value
+                    if column == "QFLG":
+                        f[1].data[column][1] = "Q"
+                with open(path, "rb") as f:
+                    before = f.read()
+                with self.assertRaisesRegex(PipelineValueError, message):
+                    psfcatalog.refresh_catalog(path, 0.01)
+                with open(path, "rb") as f:
+                    self.assertEqual(f.read(), before)
 
     def test_columns_shared_with_the_sextractor_list(self):
         """Same name, same type and unit."""
