@@ -113,6 +113,15 @@ class TestPatches(unittest.TestCase):
             if not keepsat:
                 self.assertLess(max(p[1] for p in part), 80)
 
+    def test_patch_3_peak_on_a_masked_pixel(self):
+        # a bright star with a masked center is a peak in the first pass only
+        weight = np.ones((200, 200), "f4")
+        star = (180, 160)
+        self.assertIn(star, self.peaks(weight))
+        weight[star] = 0
+        self.assertIn(star, self.peaks(weight, keepsat=True))
+        self.assertNotIn(star, self.peaks(weight, keepsat=False))
+
     def test_patch_3_psf_for_the_peaks(self):
         ones = np.ones((200, 200), "f4")
         psf = SimpleNamespace(detection=GaussPSF())
