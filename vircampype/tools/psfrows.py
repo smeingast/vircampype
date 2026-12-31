@@ -16,12 +16,12 @@ from dataclasses import dataclass
 import numpy as np
 from astropy.coordinates import SkyCoord
 from astropy.io import fits
+from astropy.stats import sigma_clip
 from astropy.table import Table
 from astropy.wcs import WCS, FITSFixedWarning
 from scipy.spatial import cKDTree
 
 from vircampype.pipeline.errors import PipelineValueError
-from vircampype.tools.photometry import clipped_weighted_mean
 from vircampype.tools.psfinputs import BANDS, named_errors, pixel_scale
 
 log = logging.getLogger(__name__)
@@ -42,7 +42,7 @@ ISO_RADIUS = 3.0  # arcsec
 ISO_SHARE = 0.01  # flux of all other rows in ISO_RADIUS / flux of the star
 ZP_SUPPORT = 0.9999  # no masked pixel in the central 19 x 19 px
 MIN_CALIBRATORS = 100
-MATCH_ARCSEC = 1.0  # as in get_zeropoint
+MATCH_ARCSEC, CLIP_SIGMA, CLIP_ITER = 1.0, 2.5, 5  # as in get_zeropoint
 BOOT_BLOCK, BOOT_DRAWS, BOOT_SEED = 1000, 200, 3  # px, number, seed
 MIN_BLOCKS = 10  # with calibrators; the error of the zero point is then good to 30 %
 
@@ -149,6 +149,16 @@ def _neighbor_share(
     return out
 
 
+def _clipped_mean(diff: np.ndarray, w: np.ndarray) -> tuple[float, np.ndarray]:
+    """Weighted mean after sigma clipping, as in get_zeropoint, and the mask of the stars
+    that enter it. NaN if no star is left."""
+    clipped = sigma_clip(diff, sigma=CLIP_SIGMA, maxiters=CLIP_ITER)
+    kept = ~np.ma.getmaskarray(clipped) & np.isfinite(diff) & np.isfinite(w) & (w > 0)
+    if not kept.any():
+        return np.nan, kept
+    return float(np.average(diff[kept], weights=w[kept])), kept
+
+
 def _blocks(x: np.ndarray, y: np.ndarray) -> list[np.ndarray]:
     """Indices of the stars in every BOOT_BLOCK px block of the tile that has any."""
     block = (x // BOOT_BLOCK).astype(int) * 1000 + (y // BOOT_BLOCK).astype(int)
@@ -212,7 +222,7 @@ def zero_point(
     ok = np.isfinite(ref.err[i]) & (ref.err[i] > 0)  # the others must not clip either
     k, i = k[ok], i[ok]
     diff, w = ref.mag[i] - mag[k], 1 / (ref.err[i] ** 2 + err[k] ** 2)
-    zp, kept = clipped_weighted_mean(diff, w)
+    zp, kept = _clipped_mean(diff, w)
     k, diff, w = k[kept], diff[kept], w[kept]  # the calibrators
     n[3], blocks = len(k), _blocks(x[k], y[k])
     numbers = (
@@ -225,7 +235,9 @@ def zero_point(
             f"{name}: zero point needs {MIN_CALIBRATORS} stars in {MIN_BLOCKS} blocks: "
             f"{numbers}"
         )
-    zp, error = float(zp), _block_error(blocks, diff, w)
+    error = _block_error(blocks, diff, w)
+    if not (np.isfinite(zp) and np.isfinite(error)):
+        raise PipelineValueError(f"{name}: zero point {zp} +- {error}: {numbers}")
     log.info(f"PSF zero point of {name}: {zp:.4f} +- {error:.4f} mag, {numbers}")
     calibrator = np.zeros(len(cat), bool)
     calibrator[k] = True

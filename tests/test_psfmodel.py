@@ -679,20 +679,24 @@ class TestEmpiricalResidualCorrection(unittest.TestCase):
                 self.assertRegex(why, message)
                 np.testing.assert_array_equal(out, planes)
 
-    def test_bad_model_or_star(self):
+    def test_star_without_a_positive_flux(self):
+        """It is left out, and counts no longer for the stars needed."""
         hdr, coeffs, _, cat = self._synthetic_psf_and_stars()
         negative = cat.copy()
         negative["VIGNET"][7] *= -1
-        place = f"XWIN_IMAGE {cat['XWIN_IMAGE'][7]:.1f}, "
-        for stars, planes, message in (
-            (negative, coeffs, f"PSF star at {place}.*: flux -"),
-            (cat, coeffs[:, 1:-1, 1:-1], "49 x 49 steps .* not .47, 47"),
-        ):
-            with (
-                self.subTest(message),
-                self.assertRaisesRegex(PipelineValueError, message),
-            ):
-                pm.correct_psf_residuals(hdr, planes, stars)
+        out, why = pm.correct_psf_residuals(hdr, coeffs, negative)
+        expected, _ = pm.correct_psf_residuals(hdr, coeffs, np.delete(cat, 7))
+        self.assertEqual(why, "")
+        np.testing.assert_array_equal(out, expected)
+        self.assertFalse(np.array_equal(out[0], coeffs[0]))
+        out, why = pm.correct_psf_residuals(hdr, coeffs, negative[:200])
+        self.assertEqual(why, "199 stars, 200 needed")
+        np.testing.assert_array_equal(out, coeffs)
+
+    def test_bad_model(self):
+        hdr, coeffs, _, cat = self._synthetic_psf_and_stars()
+        with self.assertRaisesRegex(PipelineValueError, "49 x 49 .* not .47, 47"):
+            pm.correct_psf_residuals(hdr, coeffs[:, 1:-1, 1:-1], cat)
 
     def _write(self, folder: str, planes: list[np.ndarray], hdr, cat) -> dict[str, str]:
         """Model file with one detector per entry of ``planes``, all with the same stars."""

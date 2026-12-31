@@ -18,6 +18,7 @@ import glob
 import logging
 import os
 import re
+from contextlib import ExitStack
 
 import numpy as np
 from astropy.io import fits
@@ -582,11 +583,11 @@ def correct_psf_residuals(
     PSFEx interpolates every star with a Lanczos kernel. If the PSF is sampled with few
     pixels, this rings around the core. So the model at the position of each star with
     S/N of ``CORR_SN_MIN`` or more is fitted to its cutout (13 x 13 px, only the flux is
-    free), the residuals in units of the flux go to the nearest 0.5 px bin around the
-    star, and the median of every bin is added to the constant plane. A star fills the
-    bins of one of the four half-pixel phases of the grid. The sum of each phase stays as
-    it was: what the correction adds is taken off again at ``CORR_ANNULUS`` to
-    ``CORR_RADIUS``.
+    free; a star without a positive flux is left out), the residuals in units of the flux
+    go to the nearest 0.5 px bin around the star, and the median of every bin is added to
+    the constant plane. A star fills the bins of one of the four half-pixel phases of the
+    grid. The sum of each phase stays as it was: what the correction adds is taken off
+    again at ``CORR_ANNULUS`` to ``CORR_RADIUS``.
 
     Returns the planes and why they are not corrected (empty if they are): the PSF is wide
     enough for PSFEx, or there are not enough stars.
@@ -606,8 +607,6 @@ def correct_psf_residuals(
     if not fwhm <= CORR_FWHM_MAX:
         return coeffs, f"FWHM {fwhm:.2f} px"
     use = cat["SNR_WIN"] >= CORR_SN_MIN
-    if use.sum() < CORR_MIN_STARS:
-        return coeffs, f"{use.sum()} stars, {CORR_MIN_STARS} needed"
     vignet = vignet[use][:, HALF - 6 : HALF + 7, HALF - 6 : HALF + 7].astype(float)
     x, y = (np.asarray(cat[c][use], float) - 1 for c in ("XWIN_IMAGE", "YWIN_IMAGE"))
     residuals, bins = [], []
@@ -619,14 +618,13 @@ def correct_psf_residuals(
             n // 2 + (k[None, :] - (xx - np.round(xx))) / 0.5,
         )
         model = map_coordinates(stamp, at, order=3)
-        flux = np.sum(image * model) / np.sum(model**2)
-        if not (np.isfinite(flux) and flux > 0):
-            raise PipelineValueError(
-                f"PSF star at XWIN_IMAGE {xx + 1:.1f}, YWIN_IMAGE {yy + 1:.1f}: "
-                f"flux {flux:.4g}"
-            )
-        residuals.append(image / flux - model)
-        bins.append(np.ravel_multi_index(np.rint(at).astype(int), (n, n)))
+        with np.errstate(invalid="ignore", divide="ignore"):
+            flux = np.sum(image * model) / np.sum(model**2)
+        if np.isfinite(flux) and flux > 0:  # else it is left out
+            residuals.append(image / flux - model)
+            bins.append(np.ravel_multi_index(np.rint(at).astype(int), (n, n)))
+    if len(bins) < CORR_MIN_STARS:
+        return coeffs, f"{len(bins)} stars, {CORR_MIN_STARS} needed"
     bins = np.array(bins)
     row, column = np.divmod(bins[:, 6, 6], n)
     phases = np.bincount(2 * (row % 2) + column % 2, minlength=4)
@@ -654,20 +652,23 @@ def _correct_stack_models(files: dict[str, str], infos: list[dict]) -> None:
     path = files["model"]
     if not os.path.isfile(path):
         raise PipelineFileNotFoundError(f"{path}: PSFEx wrote no model")
-    with named_errors(files["stars"]), fits.open(files["stars"]) as hcat:
-        columns = ("XWIN_IMAGE", "YWIN_IMAGE", "SNR_WIN", "VIGNET")
-        stars = [{c: np.array(h.data[c]) for c in columns} for h in hcat[2::2]]
-    with named_errors(path):
-        hpsf = fits.open(path, lazy_load_hdus=False)
-    with hpsf:
-        if not len(hpsf) - 1 == len(stars) == len(infos):
+    columns = ("XWIN_IMAGE", "YWIN_IMAGE", "SNR_WIN", "VIGNET")
+    # the new file takes the place of the old one after that is closed
+    with replacing(path) as tmp, ExitStack() as stack:
+        with named_errors(files["stars"]):
+            hcat = stack.enter_context(fits.open(files["stars"]))
+        with named_errors(path):
+            hpsf = stack.enter_context(fits.open(path, lazy_load_hdus=False))
+        if not len(hpsf) - 1 == (len(hcat) - 1) / 2 == len(infos):
             raise PipelineValueError(
-                f"{path}: {len(hpsf) - 1} models for {len(infos)} detectors and "
-                f"{len(stars)} lists of PSF stars"
+                f"{path}: {len(hpsf) - 1} models for {len(infos)} detectors, and "
+                f"{len(hcat)} HDUs in the list of PSF stars"
             )
-        for hdu, cat, info in zip(hpsf[1:], stars, infos):
+        for i, (hdu, info) in enumerate(zip(hpsf[1:], infos), start=1):
             label = f"{path}[{info['hdu']}]"
             _check_model(hdu, label, info)
+            with named_errors(files["stars"]):
+                cat = {c: np.array(hcat[2 * i].data[c]) for c in columns}
             with named_errors(label):
                 planes = np.asarray(hdu.data["PSF_MASK"][0], dtype=float)
                 planes, why = correct_psf_residuals(hdu.header, planes, cat)
@@ -677,8 +678,7 @@ def _correct_stack_models(files: dict[str, str], infos: list[dict]) -> None:
             if why:
                 log.info(f"{label}: PSF model not corrected: {why}")
             _check_model(hdu, label, info)
-        with replacing(path) as tmp:
-            hpsf.writeto(tmp)
+        hpsf.writeto(tmp)
 
 
 def _check_model(hdu: fits.BinTableHDU, label: str, info: dict) -> None:

@@ -15,7 +15,6 @@ from vircampype.pipeline.errors import PipelineValueError
 
 __all__ = [
     "check_error_floor",
-    "clipped_weighted_mean",
     "illumination_correction_level",
     "get_zeropoint",
     "vega2ab",
@@ -39,39 +38,6 @@ def check_error_floor(floor: float) -> None:
         raise PipelineValueError(
             f"photometric_error_floor must be a number >= 0 (got {floor!r})"
         )
-
-
-def clipped_weighted_mean(
-    diff: np.ndarray, weights: np.ndarray
-) -> tuple[float | np.ndarray, np.ndarray]:
-    """
-    Zero point from magnitude differences: weighted mean after sigma clipping, along the
-    first axis.
-
-    Parameters
-    ----------
-    diff : ndarray
-        Reference minus measured magnitude of every star.
-    weights : ndarray
-        Their weights. Stars with one that is not finite and positive do not enter the
-        mean, but take part in the clipping.
-
-    Returns
-    -------
-    float | ndarray
-        Mean, NaN if no star enters it.
-    ndarray
-        Mask of the stars that enter it. Stars with a masked weight do not enter the
-        mean, but are in this mask: the reference catalog has such stars, and they count
-        for the error of the zero points of SExtractor.
-    """
-    bad = sigma_clip(diff, sigma=2.5, maxiters=5, axis=0).mask
-    bad = bad | np.isnan(diff) | ~np.isfinite(weights) | (weights <= 0)
-    bad = np.ma.getdata(bad)
-    diff, weights = diff.copy(), weights.copy()
-    diff[bad], weights[bad] = 0.0, 0.0
-    with np.errstate(invalid="ignore"):
-        return (diff * weights).sum(axis=0) / weights.sum(axis=0), ~bad
 
 
 def get_zeropoint(
@@ -185,14 +151,20 @@ def get_zeropoint(
             mag_err_ref = mag_err_ref[idx_ref]
             mag_err_cal = mag_err_cal[idx_sci]
 
-            # Stars without an error (NaN in either catalog) have no weight
+            # Sigma clip mag_diff array
+            clipped = sigma_clip(mag_diff, sigma=2.5, maxiters=5, axis=0).mask
             err_tot = np.sqrt(mag_err_ref**2 + mag_err_cal.T**2)
-            weights = (1 / err_tot**2).T
-            zp, used = clipped_weighted_mean(mag_diff, weights)
-            if not used.any(axis=0).all():
-                raise ValueError("No star with magnitudes and errors for the ZP!")
-            bad = ~used
-            temp = np.where(used, mag_diff, np.nan)
+            weights = (1 / err_tot**2).T.copy()
+
+            # Exclude clipped sources and sources with NaN data or unusable
+            # errors (NaN or zero in either catalog) from both the ZP and its error
+            bad = clipped | np.isnan(mag_diff) | ~np.isfinite(weights)
+            mag_diff[bad], weights[bad] = 0.0, 0.0
+
+            # Compute weighted average
+            zp = np.average(mag_diff, weights=weights, axis=0)
+            temp = mag_diff.copy()
+            temp[bad] = np.nan
             zp_err = sem(temp, nan_policy="omit", axis=0)
 
             """ I experimented with lots of options to compute the ZP error, including 

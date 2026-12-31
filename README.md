@@ -378,7 +378,7 @@ run is used; it must belong to the tile. `archive` keeps both files uncompressed
 images (FWHM up to 2.3 px) PSFEx leaves rings around the core. The median difference between the bright stars and the model
 is then added to the model, if there are 200 stars with S/N of 50 or more, and 30 of them at each of the four half-pixel
 positions of the star centers. The card `PSFCORR` in the PSFEx file says if a model is corrected; the log gives the reason if
-not. The folder names of a run must not contain spaces: SExtractor and PSFEx cannot read them.
+not. The paths of a run must have only letters, digits and `@%+:._~-`, no spaces: SExtractor and PSFEx cannot read others.
 
 **Rows.** The catalog has one row for every source that the PSF fit found. A source that only SX found has no row; it is
 in the SX list. The two lists are not mixed: the columns `SX_ID`, `SX_MATCH` and `SX_SEP` only say which SX source belongs

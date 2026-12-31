@@ -78,7 +78,7 @@ class TestZeroPoint(unittest.TestCase):
             magerr2=self.ref.err,
             mag_limits_ref=self.ref.limits,
         )
-        self.assertEqual(self.fit()[0], expected)
+        self.assertAlmostEqual(self.fit()[0], float(expected), places=12)
 
     def test_reference_without_an_error(self):
         """These stars have no part in the clipping: they would widen its limits, and the
@@ -112,11 +112,33 @@ class TestZeroPoint(unittest.TestCase):
             self.fit(cat)
 
     def test_error_from_the_calibrators_only(self):
-        """A block that is clipped away has no part in the error."""
-        expected = self.fit()[1]
+        """A block that is clipped away has no part in the error: it is that of the
+        catalog without the block."""
         away = (self.cat["X_TILE"] < 1000) & (self.cat["Y_TILE"] < 1000)
+        expected = self.fit(self.cat[~away])
         self.cat["FLUX"][away] *= 1.3
-        self.assertAlmostEqual(self.fit()[1] / expected, 1, delta=0.3)
+        self.assertEqual(self.fit(), expected)
+
+    def test_error_is_from_whole_blocks(self):
+        """Blocks with their own offsets: the error is that of the block means, far above
+        the error from the scatter of the stars."""
+        rng = np.random.default_rng(5)
+        offsets = rng.normal(0, 0.05, 20)
+        blocks = [np.arange(30) + 30 * j for j in range(20)]
+        diff = np.repeat(offsets, 30) + rng.normal(0, 0.01, 600)
+        w = rng.uniform(1, 3, 600)
+        error = psfrows._block_error(blocks, diff, w)
+        self.assertEqual(error, psfrows._block_error(blocks, diff, w))
+        means = [np.average(diff[b], weights=w[b]) for b in blocks]
+        self.assertAlmostEqual(error / (np.std(means) / np.sqrt(20)), 1, delta=0.25)
+        self.assertGreater(error, 3 * np.std(diff) / np.sqrt(600))
+        # stars of one block are drawn together
+        x, y = (
+            np.array([10.0, 990.0, 1000.0, 10.0]),
+            np.array([5.0, 999.0, 5.0, 1000.0]),
+        )
+        members = sorted(b.tolist() for b in psfrows._blocks(x, y))
+        self.assertEqual(members, [[0, 1], [2], [3]])
 
     def test_share_and_calibrators(self):
         self.cat["FLUX"][5] *= 3  # clipped
