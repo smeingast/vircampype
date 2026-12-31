@@ -435,7 +435,7 @@ class TestStackPSF(Files):
         for x, size, message in (
             (np.nan, 19, "not finite"),
             (30.0, 20, "stamp size 20"),
-            (30.0, 301, "stamp size 301"),
+            (30.0, 401, "stamp size 401"),
             (30.0, 0, "stamp size 0"),
         ):
             with (
@@ -443,6 +443,24 @@ class TestStackPSF(Files):
                 self.assertRaisesRegex(PipelineValueError, message),
             ):
                 self.psf(np.array([40.0, x]), 40.0, stampsz=size)
+
+    def test_largest_stamp_goes_to_zero(self):
+        """No step at its edge and no corners; the measured wing out to 149 px."""
+        row, col, half = 30.4, 40.0, psfmix.STAMP_MAX // 2
+        stamp = self.psf(row, col, stampsz=psfmix.STAMP_MAX)
+        g = np.arange(-half, half + 1)
+        r = np.hypot(g[:, None] - 0.4, g[None, :])
+        law = SCALE[1, 1] * self.read.wings[1](np.maximum(r, 0.5))
+        ring = (r > 10) & (r < 148)
+        np.testing.assert_allclose(stamp[ring], law[ring], rtol=1e-3)
+        level = law[half, half + 149]
+        edge = np.r_[stamp[0], stamp[-1], stamp[:, 0], stamp[:, -1]]
+        self.assertLess(np.abs(edge).max(), 1e-3 * level)
+        far = r > 140
+        for axis in (0, 1):
+            step = np.abs(np.diff(stamp, axis=axis))
+            step = step[far[1:] if axis == 0 else far[:, 1:]]
+            self.assertLess(step.max(), 0.06 * level)
 
     def test_derivatives(self):
         at = (np.array([30.2, 130.3]), np.array([130.4, 60.1]))

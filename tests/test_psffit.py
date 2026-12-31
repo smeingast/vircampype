@@ -88,15 +88,15 @@ class SmallTile:
         far &= ~((np.abs(x - 230) < 45) & (np.abs(y - 915) < 30))
         self.x, self.y = x[far], y[far]
         self.flux = 10 ** rng.uniform(2.6, 4.8, self.x.size)  # S/N 20 to 3500
-        image = rng.normal(SKY, NOISE, (SIZE + 300, SIZE + 300))
+        image = rng.normal(SKY, NOISE, (SIZE + 400, SIZE + 400))
         mix = psfmix.read_mix(self.path_mix, self.path_tile)
         psf = psfmix.StackPSF(mix, 0, 0, SIZE, "test")
         stars = zip(np.r_[self.x, SATSTAR[0]], np.r_[self.y, SATSTAR[1]])
         for (x0, y0), f in zip(stars, np.r_[self.flux, 1e7]):
-            i, j = round(y0) + 150, round(x0) + 150
-            stamp = psf(y0, x0, stampsz=299)
-            image[i - 149 : i + 150, j - 149 : j + 150] += f * stamp
-        image = image[150:-150, 150:-150].astype("f4")
+            i, j = round(y0) + 200, round(x0) + 200
+            stamp = psf(y0, x0, stampsz=399)
+            image[i - 199 : i + 200, j - 199 : j + 200] += f * stamp
+        image = image[200:-200, 200:-200].astype("f4")
         sat = image > SATURATE
         image[sat] = SATURATE
         i, j = round(SATSTAR[1]), round(SATSTAR[0])
@@ -291,11 +291,11 @@ class TestTileFit(unittest.TestCase):
         self.assertGreater(np.corrcoef(model[i, j], tile.flux)[0, 1], 0.95)
 
         # stamps: bright stars and the saturated one get larger ones
-        self.assertEqual(set(cat["STAMPSZ"]), {19, 59, 299})
+        self.assertEqual(set(cat["STAMPSZ"]), {19, 59, 399})
         d = np.hypot(cat["X_TILE"] - SATSTAR[0], cat["Y_TILE"] - SATSTAR[1])
         star = cat[np.argmin(d)]
         self.assertLess(d.min(), 0.3)
-        self.assertEqual(star["STAMPSZ"], 299)
+        self.assertEqual(star["STAMPSZ"], 399)
         self.assertFalse(star["VALID"])  # its center is masked
         self.assertAlmostEqual(star["FLUX"] / 1e7, 1, delta=0.05)
 
@@ -587,7 +587,7 @@ class TestStampSizes(unittest.TestCase):
         with psffit.stamp_sizes(peak, large, blist) as last:
             sizes = cb.get_sizes(x, y, None)
         # 5 px from the listed star is too far, 4.9 px is not
-        self.assertEqual(sizes.tolist(), [59, 299, 299, 19])
+        self.assertEqual(sizes.tolist(), [59, 399, 399, 19])
         self.assertIs(last[0], sizes)
 
 

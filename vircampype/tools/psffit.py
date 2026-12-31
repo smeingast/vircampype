@@ -47,7 +47,14 @@ from vircampype.tools.psfinputs import (
     read_pixels,
     replacing,
 )
-from vircampype.tools.psfmix import PsfMix, StackPSF, check_mix, read_mix
+from vircampype.tools.psfmix import (
+    STAMP_MAX,
+    TAPER,
+    PsfMix,
+    StackPSF,
+    check_mix,
+    read_mix,
+)
 from vircampype.tools.psfwing import RNORM, saturated_stars
 
 log = logging.getLogger(__name__)
@@ -66,7 +73,7 @@ __all__ = [
 ]
 
 CORE = 1024  # px
-MARGIN = 150  # px
+MARGIN = 150  # px; of a star farther out the last 49 px of the model are missing
 SIZE = CORE + 2 * MARGIN  # window (px)
 
 THRESHOLD = 5.0  # detection, sigma
@@ -76,7 +83,7 @@ THRESHOLD = 5.0  # detection, sigma
 MAX_STARS = 80000
 MAX_ITER = 10  # passes of crowdsource, one more for the final numbers
 SHARP_FACTOR = 0.35  # psfvalsharpcutfac of fit_im, applied to all pixels
-STAMP_FAINT, STAMP_BRIGHT, STAMP_SAT = 19, 59, 299  # px
+STAMP_FAINT, STAMP_BRIGHT, STAMP_SAT = 19, 59, STAMP_MAX  # px
 PEAK_BRIGHT = 100.0  # significance of the peak pixel above which a star is bright
 DEBLEND_RADIUS = 12.0  # px around saturated pixels where peaks are not split
 BLIST_RADIUS = 5.0  # px, the rule of crowdsource itself in get_sizes
@@ -665,7 +672,7 @@ class TileFit:
         n_workers: int,
     ):
         check_mix(mix.path, inputs.path_tile, inputs.path_weight)
-        if mix.wing_radius < STAMP_SAT / 2:
+        if mix.wing_radius < TAPER[0]:
             log.warning(
                 f"{mix.path}: PSF wings measured out to {mix.wing_radius:g} px, "
                 f"extrapolated beyond in the stamps of bright stars"

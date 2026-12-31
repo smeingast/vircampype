@@ -6,7 +6,9 @@ the detectors that cover it, mixed by the stack weights there.
 
 A model is the PSFEx stamp inside 5 px, the wing law of its stack outside 7 px and a
 cosine blend between them, with unit flux inside r <= 6 px, times the flux scale of its
-detector (``psfwing``).
+detector (``psfwing``). From 149 to 199 px the wing goes to zero with a cosine: a step at the
+edge of a stamp would be found as sources, and a model that falls earlier leaves more light
+of spikes to be found.
 
 ``<tile>.psfmix.fits`` keeps everything needed of the stacks, so that a tile can be fitted
 again after they are gone:
@@ -52,10 +54,11 @@ WCS_CARDS = [f"{k}{i}" for k in ("CTYPE", "CUNIT", "CRVAL", "CRPIX") for i in (1
 WCS_CARDS += ["CD1_1", "CD1_2", "CD2_1", "CD2_2"]
 
 SAMPLING = 0.5  # px per step of the model grid
-GRID_HALF = 304  # half size of the model grid (steps): 299 px stamps at any shift
-STAMP_MAX = 299  # largest stamp (px)
+GRID_HALF = 404  # half size of the model grid (steps): 399 px stamps at any shift
+STAMP_MAX = 399  # largest stamp (px)
 STAMP_DEFAULT = 149
 BLEND = (5.0, 7.0)  # PSFEx model inside, wing outside, cosine between (px)
+TAPER = (149.0, 199.0)  # the wing goes to zero with a cosine (px); 199 = STAMP_MAX // 2
 CORE = 24  # half size of the PSFEx plane (steps)
 HALF_SMALL = 30  # half size of the grid of the core stamps (steps)
 STAMP_CORE = 25  # px; the core ends at 7 px
@@ -355,6 +358,12 @@ def _db3(t: np.ndarray) -> np.ndarray:
     )
 
 
+def _falling(r: np.ndarray, radii: tuple[float, float]) -> np.ndarray:
+    """Cosine from 1 inside the first radius to 0 outside the second."""
+    t = np.clip((r - radii[0]) / (radii[1] - radii[0]), 0, 1)
+    return 0.5 * (1 + np.cos(np.pi * t))
+
+
 class GridPSF:
     """Constant PSF: cubic spline of a 0.5 px grid, evaluated at the pixel centers. Same
     call as the PSF classes of crowdsource; the derivatives are those of the spline with
@@ -414,9 +423,9 @@ class _Renderer:
         g = GRID_HALF
         ax = np.arange(-g, g + 1) * SAMPLING
         r = np.hypot(ax[:, None], ax[None, :])
-        t = np.clip((r - BLEND[0]) / (BLEND[1] - BLEND[0]), 0, 1)
-        w = 0.5 * (1 + np.cos(np.pi * t))
-        self.outer = wing(np.maximum(r, 0.5)) * (1 - w)  # grid of the wing alone
+        w = _falling(r, BLEND)
+        # grid of the wing alone
+        self.outer = wing(np.maximum(r, 0.5)) * (1 - w) * _falling(r, TAPER)
         par = np.arange(-g, g + 1) % 2
         phase = 2 * par[:, None] + par[None, :]
         self.wing_sum = np.array([self.outer[phase == p].sum() for p in range(4)])
