@@ -222,10 +222,10 @@ def verify_mix(path: str, tile: str) -> None:
             f"{path}: no CHECKSUM or DATASUM in {len(bare)} HDUs: {', '.join(bare[:5])}"
         )
     with fits.open(path, disable_image_compression=True) as f:
-        names, scale = {h.name for h in f}, load_wings(f, path)[1]
+        names, scale = [h.name for h in f], load_wings(f, path)[1]
     keys = [f"{k}_{o:02d}_{d:02d}" for o, d in scale for k in ("PSF", "WEIGHT")]
-    if missing := [k for k in keys if k not in names]:
-        raise PipelineValueError(f"{path}: without {', '.join(missing[:5])}")
+    if bad := [k for k in keys if names.count(k) != 1]:
+        raise PipelineValueError(f"{path}: needs one HDU {', '.join(bad[:5])}")
 
 
 def check_mix(path: str, path_tile: str, path_weight: str) -> None:
@@ -519,9 +519,11 @@ class StackPSF:
         g = np.arange(DETECTION_STEP // 2, size, DETECTION_STEP)
         r, c = (a.ravel() for a in np.meshgrid(g, g, indexing="ij"))
         use = self.total[r, c] > 0
-        if not use.any():  # a thin strip of data: the mixtures of the nearest pixels
-            use[:] = True
-        core, share = self.mixture(r[use], c[use])
+        if use.any():
+            r, c = r[use], c[use]
+        else:  # a thin strip of data: the PSF at the nearest pixels that have a stack
+            r, c = self.nearest[0][r, c], self.nearest[1][r, c]
+        core, share = self.mixture(r, c)
         grid = np.sum([v.mean() * self.ren[o].outer for o, v in share.items()], axis=0)
         sl = slice(GRID_HALF - CORE, GRID_HALF + CORE + 1)
         grid[sl, sl] += core.mean(0)

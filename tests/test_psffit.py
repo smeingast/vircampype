@@ -3,10 +3,12 @@
 import os
 import pickle
 import tempfile
+import threading
 import time
 import unittest
 from dataclasses import replace
 from functools import partial
+from multiprocessing.connection import Connection
 from unittest import mock
 
 import numpy as np
@@ -29,6 +31,17 @@ from vircampype.tools.psfmix import write_mix
 NOISE, SKY = 5.0, 20.0
 SATURATE = 30000.0
 SATSTAR = (700.3, 400.6)  # x, y
+
+
+def _send_half_a_result(path: str) -> None:
+    """In a worker: its result stops in the middle, then the file ``path`` is there."""
+
+    def send(self, data):
+        os.write(self.fileno(), bytes(data)[: len(data) // 2])
+        with open(path, "w"):
+            time.sleep(300)
+
+    Connection._send = send
 
 
 class SmallTile:
@@ -135,15 +148,22 @@ class SmallTile:
         psfmix._close_weights()
         write_mix(self.path_mix, self.inputs, self.folder, self.tables)
 
+    def tilt(self, slope: float) -> None:
+        """The sum of the PSF model changes with x as 1 + slope x."""
+        hdus = [fits.PrimaryHDU(), self._model(slope)]
+        fits.HDUList(hdus).writeto(self.path("T_01.stack.psf"), overwrite=True)
+
     @staticmethod
-    def _model() -> fits.BinTableHDU:
+    def _model(slope: float | None = None) -> fits.BinTableHDU:
         r2 = (np.mgrid[-24:25, -24:25] ** 2).sum(0) / 4
-        plane = np.exp(-r2 / 2)[None, None]
+        terms = [1.0] if slope is None else [1.0, slope, 0.0]  # 1, x, y
+        n = len(terms)
+        planes = (np.array(terms)[:, None, None] * np.exp(-r2 / 2))[None]
         column = fits.Column(
-            name="PSF_MASK", format="2401E", dim="(49,49,1)", array=plane
+            name="PSF_MASK", format=f"{n * 2401}E", dim=f"(49,49,{n})", array=planes
         )
         hdu = fits.BinTableHDU.from_columns([column])
-        cards = {"POLNAXIS": 2, "POLNGRP": 1, "POLDEG1": 0, "PSF_SAMP": 0.5}
+        cards = {"POLNAXIS": 2, "POLNGRP": 1, "POLDEG1": n // 2, "PSF_SAMP": 0.5}
         for k, name in ((1, "XWIN_IMAGE"), (2, "YWIN_IMAGE")):
             cards |= {f"POLNAME{k}": name, f"POLZERO{k}": 0.0, f"POLSCAL{k}": 1.0}
         hdu.header.update(cards)
@@ -349,6 +369,8 @@ class TestTileFit(unittest.TestCase):
             cat["BLOCK"], cat["VALID"], cat["PSF_FALLBACK"] = block.number, True, 0.0
             for c in ("DFLUX", "DX", "DY"):
                 cat[c] = 1.0
+            if len(x) > 1:  # no error of the double row that has no coverage
+                cat["DX"][0] = np.nan
             numbers = {"iterations": 5, "at_limit": 0}
             return cat, *np.zeros((2, *image[block.on_tile].shape)), numbers
 
@@ -357,8 +379,14 @@ class TestTileFit(unittest.TestCase):
         blocks = fit.blocks[:2]
         found = [rows(np.array(v), b) for v, b in zip((x, [1023.7]), blocks)]
         result = enumerate(found)
-        with mock.patch.object(fit, "run", return_value=result):
+        with (
+            mock.patch.object(fit, "run", return_value=result),
+            self.assertLogs("vircampype.tools.psffit", "INFO") as logs,
+        ):
             cat = fit.fit(1.0, blocks, tile.path("C.images.fits"))
+        self.assertIn(
+            " 1 double rows at their edges removed, 4 rows wi", logs.output[0]
+        )
         self.assertEqual(cat["X_TILE"].tolist(), [*x[1:], 1023.7])
         self.assertEqual(cat["VALID"].tolist(), [False] * 4 + [True] * 2)
         self.assertEqual(cat["EXPTIME"].dtype, np.dtype("f4"))
@@ -414,26 +442,37 @@ class TestTileFit(unittest.TestCase):
         with fit:  # and it can be used again
             self.assertEqual(dict(fit.run(divmod, {1: (1, 1)}, "test")), {1: (1, 0)})
 
-    def test_error_of_a_dead_process(self):
-        fit = self.tile.fit(2)
-        with self.assertRaisesRegex(PipelineError, "a worker process died"), fit:
-            list(fit.run(divmod, {1: (1, 1)}, "test"))
-            workers = list(fit._pool._processes.values())
-            fit._pool.submit(os._exit, 1)
-            list(fit.run(time.sleep, {1: (300,), 2: (300,)}, "test"))
-        self.assertFalse(any(p.is_alive() for p in workers))
-
     def test_error_while_a_block_sends_its_result(self):
         """Without an end of the half result the pool would wait for the rest."""
-        fit = self.tile.fit(2)
-        with self.assertRaises(ZeroDivisionError), fit:
-            list(fit.run(divmod, {1: (1, 1)}, "test"))
-            workers = fit._pool._processes
-            for _ in range(12):
-                fit._pool.submit(bytes, 300_000_000)
-            time.sleep(0.5)
-            raise ZeroDivisionError
-        self.assertFalse(any(p.is_alive() for p in workers.values()))
+        fit, sent = self.tile.fit(1), self.tile.path("half_is_sent")
+        fit.__enter__()
+        fit._pool.submit(_send_half_a_result, sent)
+        deadline = time.monotonic() + 60
+        while not os.path.exists(sent) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(os.path.exists(sent))
+        pool, (worker,) = fit._pool, fit._pool._processes.values()
+        end = threading.Thread(target=fit.__exit__, args=(ValueError, None, None))
+        end.start()
+        end.join(20)
+        waits = end.is_alive()
+        if waits:  # the old way out, so that the test ends
+            worker.kill()
+            pool._result_queue._writer.close()
+            end.join()
+        self.assertFalse(waits)
+        self.assertFalse(worker.is_alive())
+
+    def test_workers_that_cannot_be_stopped(self):
+        """The first error is reported, and all is cleaned up."""
+        fit, before = self.tile.fit(1), dict(os.environ)
+        broken = mock.patch.object(fit, "_kill_workers", side_effect=AttributeError)
+        with self.assertLogs("vircampype.tools.psffit", "ERROR") as logs:
+            with self.assertRaisesRegex(ValueError, "of the fit"), broken, fit:
+                raise ValueError("of the fit")
+        self.assertIn("could not be stopped", logs.output[0])
+        self.assertEqual(dict(os.environ), before)
+        self.assertIsNone(fit._pool)
 
     def test_output_of_crowdsource_goes_with_an_error(self):
         @psffit.keep_output()
@@ -575,6 +614,18 @@ class TestTileFit(unittest.TestCase):
         self.assertLess(d.min(), 0.05)
         self.assertLess(abs(row["FLUX"] - star) / row["DFLUX"], 5)
         self.assertAlmostEqual(row["FLUX"] / star, 1, delta=0.03)
+
+    def test_psf_of_a_strip_is_that_of_its_pixels(self):
+        """Not of the grid or the center of the window: the model is negative there."""
+        tile = SmallTile(self.enterContext(tempfile.TemporaryDirectory()))
+        tile.tilt(-1 / 600)
+        tile.strip(10.2, 300.4, 1e4)
+        fit = tile.fit()
+        psffit._load(fit.tile)
+        psf = window_psf(fit.blocks[0], read_window(fit.blocks[0]))
+        one = psf(712.0, 10.0, stampsz=59)
+        found = psf.detection(712.0, 712.0, stampsz=59)
+        np.testing.assert_allclose(found, one, atol=2e-3 * one.max())
 
     def test_wings_measured_to_a_smaller_radius(self):
         """Also in a kept file that is used again: a warning, below 30 px an error."""

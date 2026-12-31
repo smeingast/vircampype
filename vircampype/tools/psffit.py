@@ -282,7 +282,8 @@ def window_psf(b: Block, win: Window) -> StackPSF:
     """PSF of a window; stops if it is not normalized or if the weights of the stacks do
     not add up to the weight of the tile, i.e. the stacks are not those of the tile."""
     psf = StackPSF(_MIX[0], b.x0, b.y0, SIZE, win.where)
-    stamp = psf(SIZE // 2, SIZE // 2, stampsz=STAMP_BRIGHT)
+    center = psf.nearest[:, SIZE // 2, SIZE // 2]  # or the nearest pixel with a stack
+    stamp = psf(*center, stampsz=STAMP_BRIGHT)
     g = np.arange(STAMP_BRIGHT) - STAMP_BRIGHT // 2
     total = float(stamp[g[:, None] ** 2 + g[None, :] ** 2 <= RNORM**2].sum())
     if not abs(total - 1) < 0.05:
@@ -758,14 +759,22 @@ class TileFit:
         return self
 
     def __exit__(self, kind, *args) -> None:
-        if kind is not None:
-            self._kill_workers()
-        self._stack.__exit__(kind, *args)
-        self._pool = None
+        try:
+            if kind is not None:
+                self._kill_workers()
+        except Exception:  # the error of the fit is the one to report
+            log.exception("The processes of the PSF fit could not be stopped")
+        finally:
+            self._stack.__exit__(kind, *args)
+            self._pool = None
 
     def _kill_workers(self) -> None:
         """Stop the processes at once: the blocks they still fit take minutes. They write
-        no files. The executor itself can do this only since Python 3.14."""
+        no files. The executor itself can do this only since Python 3.14.
+
+        Not covered: a process killed from outside while it sends its result (the pool
+        waits for the rest), and Ctrl-C while the pool starts its processes (one can be
+        left)."""
         for p in list(self._pool._processes.values()):
             p.kill()
         # the last writer: a result that was cut off ends here, else the pool waits for
@@ -859,7 +868,6 @@ class TileFit:
             warnings.simplefilter("ignore", FITSFixedWarning)
             wcs = WCS(fits.getheader(self.tile.path_tile, 0))
         cat["RA"], cat["DEC"] = wcs.all_pix2world(cat["X_TILE"], cat["Y_TILE"], 0)
-        self._check(cat)
         cat["MJD"], cat["EXPTIME"] = _epochs(self.tile.path_tile, cat["RA"], cat["DEC"])
         covered = np.ones(len(cat), bool)
         for c in ("MJD", "EXPTIME"):
@@ -867,6 +875,7 @@ class TileFit:
         cat["VALID"] &= covered
         double = _double_rows(cat, self.match_px)
         cat = cat[~double]
+        self._check(cat)
         hdus = [fits.PrimaryHDU(model), fits.ImageHDU(sky, name="SKY")]
         with replacing(path_images) as tmp:
             fits.HDUList(hdus).writeto(tmp)
@@ -877,7 +886,7 @@ class TileFit:
         log.info(
             f"PSF fit of {self.tile.name}: {len(cat)} sources, {valid.sum()} valid, "
             f"{len(blocks)} of {len(self.blocks)} blocks, {double.sum()} double rows at "
-            f"their edges removed, {(~covered).sum()} rows without coverage, "
+            f"their edges removed, {(~covered[~double]).sum()} rows without coverage, "
             f"at most {most} iterations, {total['at_limit']} "
             f"blocks at the limit; {(away > 0).sum()} valid sources with the PSF of "
             f"another pixel, up to {away.max(initial=0):.1f} px away"
