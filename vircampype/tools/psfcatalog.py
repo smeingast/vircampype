@@ -3,10 +3,10 @@
 All rows of the fit in the layout of an ESO source list, with
 
 - the error model. The formal errors are for the noise around the source (``psffit``).
-  MAGERR is the formal error times FLUX_SCALE and the photometric error floor. The
-  position error is the formal error in x and y times POS_SCALE, turned to the sky with
-  the CD matrix, and the astrometric floor (against Gaia) of the nearest SX row. Both
-  scales were measured in H and are used for all bands;
+  MAGERR is the formal error times FLUX_SCALE, measured in H and used for all bands, and
+  the photometric error floor. The position error is the covariance of the fit in x and
+  y, turned to the sky with the CD matrix, and the astrometric floor (against Gaia) of
+  the nearest SX row;
 - HALO, how bright the halo of the brightest star nearby is, see ``halo_level``;
 - QFLG, the only flag, see ``quality_flag``.
 """
@@ -47,10 +47,8 @@ __all__ = [
     "write_catalog",
 ]
 
-ERROR_MODEL = 2  # version, raised with every change of the errors or their scales
-POS_SCALE = 0.785  # true over formal error of the PSF positions
+ERROR_MODEL = 3  # version, raised with every change of the errors or their scales
 FLOOR_ARCMIN = 10.0  # farthest SX row with an astrometric floor: one cell of its map
-NO_GRADIENT = 1e10  # px; crowdsource writes 1e20 as error of such a position
 MAG_SNR = 2.5 / np.log(10)
 FLAGS = "ABCDEHX"  # QFLG
 HALO_MAX = 1.0  # QFLG H from here: the halo is as bright as the noise of the sky
@@ -235,14 +233,14 @@ def _astrometric_floor(cat, stats, ra, dec, path: str) -> np.ndarray:
     return out
 
 
-def _covariance(dx, dy, cd: np.ndarray, floor: np.ndarray) -> np.ndarray:
+def _covariance(dx, dy, corr, cd: np.ndarray, floor: np.ndarray) -> np.ndarray:
     """
-    Covariance of the positions on the sky, C = J diag(dx^2, dy^2) J^T + F.
+    Covariance of the positions on the sky, C = J P J^T + F, P that of x and y.
 
     Parameters
     ----------
-    dx, dy : ndarray
-        Formal errors (px) in x and y. NaN, < 0 or > NO_GRADIENT: none.
+    dx, dy, corr : ndarray
+        Errors (px) in x and y, not finite: none; their correlation.
     cd : ndarray
         CD matrix (deg / px).
     floor : ndarray
@@ -254,16 +252,19 @@ def _covariance(dx, dy, cd: np.ndarray, floor: np.ndarray) -> np.ndarray:
         Var(RA cos Dec), Var(Dec), Cov (mas^2), shape (3, n).
     """
     (j11, j12), (j21, j22) = np.asarray(cd, float) * 3.6e6  # mas / px
-    var = []
-    for d in (dx, dy):
-        d = np.asarray(d, float)
-        var.append(np.where((d >= 0) & (d < NO_GRADIENT), POS_SCALE * d, np.nan) ** 2)
+    dx, dy, corr = (np.asarray(v, float) for v in (dx, dy, corr))
+    ok = np.isfinite(dx) & np.isfinite(dy)
+    dx, dy = np.where(ok, dx, np.nan), np.where(ok, dy, np.nan)
+    xx, yy, xy = dx**2, dy**2, corr * dx * dy
     a1, a2, r = floor
     return np.array(
         [
-            j11**2 * var[0] + j12**2 * var[1] + a1**2,
-            j21**2 * var[0] + j22**2 * var[1] + a2**2,
-            j11 * j21 * var[0] + j12 * j22 * var[1] + r * a1 * a2,
+            j11**2 * xx + j12**2 * yy + 2 * j11 * j12 * xy + a1**2,
+            j21**2 * xx + j22**2 * yy + 2 * j21 * j22 * xy + a2**2,
+            j11 * j21 * xx
+            + j12 * j22 * yy
+            + (j11 * j22 + j12 * j21) * xy
+            + r * a1 * a2,
         ]
     )
 
@@ -422,7 +423,7 @@ def build_catalog(
     header = fits.getheader(inputs.path_tile)
     limits = _astrometric_floor(cat, stats, ra, dec, f"{path_ctab}.stats")
     cd = _wcs(header).pixel_scale_matrix
-    cov = _covariance(rows["DX"], rows["DY"], cd, limits)
+    cov = _covariance(*(rows[c] for c in ("DX", "DY", "XYCORR")), cd, limits)
     definite = (cov[0] > 0) & (cov[1] > 0) & (cov[0] * cov[1] > cov[2] ** 2)
     if (usable & ~definite).any():
         raise PipelineValueError(
@@ -532,7 +533,6 @@ def write_catalog(
         ("PSFNZP", n, "Number of stars of PSFZP"),
         ("PSFERRV", ERROR_MODEL, "Version of the error model"),
         ("PSFFSCAL", FLUX_SCALE, "Scale of the formal flux errors"),
-        ("PSFPSCAL", POS_SCALE, "Scale of the formal position errors"),
         ("PSFKSIG", k_sigma, "Noise of the detection in units of the weight map"),
         ("PSFMIXID", mix_id, ""),
         ("PSFWINGR", wing_radius, "PSF wings measured to this radius (px)"),

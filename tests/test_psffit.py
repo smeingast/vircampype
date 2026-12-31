@@ -17,6 +17,7 @@ from astropy.coordinates import SkyCoord
 from astropy.io import fits
 from astropy.table import Table
 from scipy import ndimage
+from scipy.spatial import cKDTree
 
 from vircampype.external.crowdsource import crowdsource_base as cb
 from vircampype.pipeline.errors import (
@@ -48,10 +49,14 @@ def _send_half_a_result(path: str) -> None:
 
 
 class SmallTile:
-    """Files of a tile of one window (four blocks) with one stack of the same size."""
+    """Files of a tile of one window (four blocks) with one stack of the same size. The
+    PSF is a Gaussian (``fwhm`` in px, ``corr`` = xy / (sx sy)) with a power law wing;
+    ``step`` (px) between the stars."""
 
-    def __init__(self, folder: str):
-        self.folder = folder
+    def __init__(
+        self, folder: str, fwhm: float = 2.355, corr: float = 0, step: int = 58
+    ):
+        self.folder, self.fwhm, self.corr = folder, fwhm, corr
         rng = np.random.default_rng(1)
         header = fits.Header({"CTYPE1": "RA---TAN", "CTYPE2": "DEC--TAN"})
         header["CRVAL1"], header["CRVAL2"] = 280.0, -37.0
@@ -68,7 +73,7 @@ class SmallTile:
         self.path_background = self.path("T.background.fits")
         paths = [self.path_tile, self.path("T.weight.fits"), self.path("T.satmap.fits")]
 
-        # stack and kept file: Gaussian of 1 px, power law wing
+        # stack and kept file
         hdus = [fits.PrimaryHDU(header=header), fits.ImageHDU(weight, header)]
         for name in (".fits", ".weight.fits", ".satmap.fits"):
             fits.HDUList(hdus).writeto(self.path(f"T_01.stack{name}"))
@@ -101,9 +106,12 @@ class SmallTile:
         tables[0].header["PSFWINGR"] = 300.0
         write_mix(self.path_mix, self.inputs, folder, tables)
 
-        # stars at least 25 px apart, drawn with the PSF that is fitted later
-        grid = np.arange(25, SIZE - 25, 58)
-        x, y = (g.ravel() + rng.uniform(-9, 9, g.size) for g in np.meshgrid(grid, grid))
+        # stars at least 0.69 x step apart, drawn with the PSF that is fitted later
+        grid = np.arange(25, SIZE - 25, step)
+        far = step * 9 / 58
+        x, y = (
+            g.ravel() + rng.uniform(-far, far, g.size) for g in np.meshgrid(grid, grid)
+        )
         far = np.hypot(x - SATSTAR[0], y - SATSTAR[1]) > 40
         far &= ~((np.abs(x - 230) < 45) & (np.abs(y - 915) < 30))
         self.x, self.y = x[far], y[far]
@@ -152,9 +160,9 @@ class SmallTile:
         hdus = [fits.PrimaryHDU(), self._model(slope)]
         fits.HDUList(hdus).writeto(self.path("T_01.stack.psf"), overwrite=True)
 
-    @staticmethod
-    def _model(slope: float | None = None) -> fits.BinTableHDU:
-        r2 = (np.mgrid[-24:25, -24:25] ** 2).sum(0) / 4
+    def _model(self, slope: float | None = None) -> fits.BinTableHDU:
+        y, x = np.mgrid[-24:25, -24:25] / 2 / (self.fwhm / 2.355)
+        r2 = (x**2 + y**2 - 2 * self.corr * x * y) / (1 - self.corr**2)
         terms = [1.0] if slope is None else [1.0, slope, 0.0]  # 1, x, y
         n = len(terms)
         planes = (np.array(terms)[:, None, None] * np.exp(-r2 / 2))[None]
@@ -536,6 +544,33 @@ class TestTileFit(unittest.TestCase):
             self.assertAlmostEqual(np.median(ratio), 1, delta=0.03, msg=c)
         for line, noise in zip(lines, ("0.98", "0.66")):
             self.assertRegex(line, f"median {noise}")
+
+    def test_position_errors_at_two_seeings(self):
+        """Width of (position - truth) / error: x, y, and across the axes, for a PSF that
+        is turned to them, so that the errors in x and y are correlated."""
+        self.addCleanup(psfmix._close_weights)
+        for fwhm in (1.8, 3.2):
+            folder = self.enterContext(tempfile.TemporaryDirectory())
+            tile = SmallTile(folder, fwhm, corr=0.4, step=30)
+            fit = tile.fit()
+            psffit._load(fit.tile)
+            cat = psffit._fit_block(fit.blocks[0], 1.0)[0]
+            cat = cat[np.asarray(cat["VALID"])]
+            d, k = cKDTree(np.column_stack([tile.x, tile.y])).query(
+                np.column_stack([cat["X_TILE"], cat["Y_TILE"]])
+            )
+            cat, k = cat[d < 0.5], k[d < 0.5]
+            self.assertGreater(len(cat), 1000)
+            dx, dy, corr = (np.asarray(cat[c]) for c in ("DX", "DY", "XYCORR"))
+            x, y = cat["X_TILE"] - tile.x[k], cat["Y_TILE"] - tile.y[k]
+            self.assertGreater(np.median(corr), 0.3)
+            for pull in (
+                np.append(x / dx, y / dy),
+                (x + y) / np.sqrt(dx**2 + dy**2 + 2 * corr * dx * dy),
+                (x - y) / np.sqrt(dx**2 + dy**2 - 2 * corr * dx * dy),
+            ):
+                width = 1.4826 * np.median(np.abs(pull))
+                self.assertAlmostEqual(width, 1, delta=0.05, msg=f"{fwhm} px")
 
     def test_noise_between_the_blocks(self):
         """The value of a block at its center, no steps, no value: the median."""

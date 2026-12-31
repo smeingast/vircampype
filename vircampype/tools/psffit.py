@@ -93,6 +93,7 @@ SAT_MOVE = 3.0  # px, a saturated star stays this close to the center of its pix
 PEAK_BRIGHT = 100.0  # significance of the peak pixel above which a star is bright
 DEBLEND_RADIUS = 12.0  # px around the masks of saturated stars, peaks are not split
 SKY_RADIUS = 60  # px around them that are no blank sky; the larger of the two zones
+STAMP_PIXELS = 1_000_000  # of the stamps whose errors are computed together
 SUPPORT_MIN = 0.8  # share of the PSF on usable pixels of a VALID source
 SHAPES = ("FWHM", "ELLIPTICITY")  # px, 1 - b/a; see source_shapes
 SHAPE_WEIGHT = 1.5  # sigma of the weight of the moments / sigma of the tile PSF
@@ -408,31 +409,81 @@ def stamp_sizes(peak: np.ndarray) -> Iterator[list[np.ndarray]]:
 
 
 def _fit_errors(
-    x: np.ndarray, y: np.ndarray, sizes: np.ndarray, w: np.ndarray, psf: StackPSF
-) -> tuple[np.ndarray, np.ndarray]:
-    """(flux error from the fit stamp, share of the PSF in 19 x 19 px on good pixels) of
-    sources at x, y in the axes of crowdsource."""
+    x: np.ndarray,
+    y: np.ndarray,
+    flux: np.ndarray,
+    sizes: np.ndarray,
+    w: np.ndarray,
+    psf: StackPSF,
+) -> dict[str, np.ndarray]:
+    """
+    Errors of sources from the pixels of their fit stamps, for the noise 1 / w.
+
+    The position errors are those of a fit of flux and position together: the inverse of
+    H = sum w^2 g g^T, with the derivatives g of flux x PSF by flux, x and y. They are
+    infinite where the pixels do not fix the position.
+
+    Parameters
+    ----------
+    x, y : ndarray
+        Positions in the window, in the axes of crowdsource.
+    flux : ndarray
+        Fluxes.
+    sizes : ndarray
+        Sizes of the stamps (px).
+    w : ndarray
+        1 / noise of the window, 0 on masked pixels.
+    psf : StackPSF
+        PSF of the window.
+
+    Returns
+    -------
+    dict[str, ndarray]
+        ``dflux`` (at a fixed position; a free one adds less than 1 %), ``dx``, ``dy``
+        (px), ``corr`` (correlation of the errors in x and y) and ``support``, the share
+        of the PSF in 19 x 19 px on good pixels.
+    """
     pad = max(STAMP_SAT, int(sizes.max(initial=0))) // 2 + 1
     wp = np.pad(w, pad)
-    dflux, support = np.full(len(x), np.inf), np.zeros(len(x))
+    out = {k: np.full(len(x), np.inf) for k in ("dflux", "dx", "dy")}
+    out |= {k: np.zeros(len(x)) for k in ("corr", "support")}
     i, j = np.round(x).astype(int) + pad, np.round(y).astype(int) + pad
     for sz in np.unique(sizes):
         idx = np.flatnonzero(sizes == sz)
         h = sz // 2
-        for part in np.array_split(idx, len(idx) // 500 + 1):
-            p = np.asarray(psf(x[part], y[part], stampsz=int(sz)), dtype=float)
+        for part in np.array_split(idx, len(idx) * sz**2 // STAMP_PIXELS + 1):
             ws = np.array(
                 [
                     wp[a - h : a + h + 1, b - h : b + h + 1]
                     for a, b in zip(i[part], j[part])
                 ]
             )
-            s2 = np.sum((p * ws) ** 2, axis=(1, 2))
-            dflux[part] = np.where(s2 > 0, 1 / np.sqrt(np.where(s2 > 0, s2, 1)), np.inf)
+            g = np.array(psf(x[part], y[part], stampsz=int(sz), deriv=True))
             c = slice(h - 9, h + 10)
-            pc, wc = p[:, c, c], ws[:, c, c]
-            support[part] = np.sum(pc * (wc > 0), axis=(1, 2)) / np.sum(pc, axis=(1, 2))
-    return dflux, support
+            p, good = g[0][:, c, c].astype(float), ws[:, c, c] > 0
+            out["support"][part] = (p * good).sum((1, 2)) / p.sum((1, 2))
+            # H for flux 1: with flux f the rows and columns of x and y are times f
+            g = (g * ws).reshape(3, len(part), -1).astype(float)
+            hff, hfx, hfy, hxx, hyy, hxy = (
+                np.einsum("np,np->n", g[a], g[b])
+                for a, b in ((0, 0), (0, 1), (0, 2), (1, 1), (2, 2), (1, 2))
+            )
+            with np.errstate(divide="ignore", invalid="ignore"):
+                # Schur complement: the errors of x and y with the flux left free
+                hxx, hyy = hxx - hfx**2 / hff, hyy - hfy**2 / hff
+                hxy = hxy - hfx * hfy / hff
+                det = hxx * hyy - hxy**2
+                ok = (hff > 0) & (hxx > 0) & (det > 0) & (flux[part] != 0)
+                f2 = det * flux[part] ** 2
+                new = {
+                    "dflux": np.where(hff > 0, 1 / np.sqrt(hff), np.inf),
+                    "dx": np.where(ok, np.sqrt(hyy / f2), np.inf),
+                    "dy": np.where(ok, np.sqrt(hxx / f2), np.inf),
+                    "corr": np.where(ok, -hxy / np.sqrt(hxx * hyy), 0),
+                }
+            for k, v in new.items():
+                out[k][part] = v
+    return out
 
 
 def source_shapes(
@@ -518,7 +569,8 @@ def _catalog(
 ) -> Table:
     """Table of the sources of a window. x and y of crowdsource are swapped here."""
     cx, cy = stars["x"], stars["y"]
-    dflux, support = _fit_errors(cx, cy, sizes, w, psf)
+    errors = _fit_errors(cx, cy, stars["flux"].astype(float), sizes, w, psf)
+    dflux, support = errors["dflux"], errors["support"]
     ok = np.isfinite(dflux)
     flux = np.where(ok, stars["flux"].astype(float), np.nan)
     if not np.isfinite(flux[ok]).all():
@@ -534,8 +586,7 @@ def _catalog(
         t["VALID"] &= t["SATSTAR"] < 0
     t["FLUX"], t["DFLUX"] = flux, dflux
     t["SNR"] = np.where(ok, flux / dflux, 0.0)
-    for name, of in (("DX", "dy"), ("DY", "dx")):
-        t[name] = stars[of]
+    t["DX"], t["DY"], t["XYCORR"] = errors["dy"], errors["dx"], errors["corr"]
     for name in ("rchi2", "fracflux", "spread_model", "dspread_model"):
         t[name.upper()] = stars[name]
     t["STAMPSZ"], t["SUPPORT"] = sizes, support

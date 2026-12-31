@@ -412,8 +412,8 @@ inside 3.5 px), and `BACKSIG` the noise of a sky pixel in the header of the tile
 not X.
 
 **Cards.** The catalog has the cards of its own photometry: zero point (`PSFZP`, `PSFZPERR`, `PSFNZP`), the 2MASS magnitudes
-used for it (`REFMAGLO`, `REFMAGHI`), and the error model with its version (`PSFERRV`), the scales of the flux and position
-errors (`PSFFSCAL`, `PSFPSCAL`), the photometric floor (`PHOTIERR`) and the origin of the astrometric floor (`ASTRFSRC`).
+used for it (`REFMAGLO`, `REFMAGHI`), and the error model with its version (`PSFERRV`), the scale of the flux
+errors (`PSFFSCAL`), the photometric floor (`PHOTIERR`) and the origin of the astrometric floor (`ASTRFSRC`).
 The cards `PHOTZP`, `PHOTZPER`, `ABMAGLIM` and `ABMAGSAT` of the tile belong to the SExtractor photometry and are not in
 this catalog.
 
@@ -447,8 +447,10 @@ the noise differs from that of the rest of the tile (the threshold of the detect
 `MAGERR` is `sqrt((1.0857 / SNR)^2 + floor^2)` with `photometric_error_floor`; `--refresh-photometry` updates
 it together with `QFLG`. It is a repeat error: it describes the scatter between observations of the same field. Against
 artificial stars brighter than H = 16 in clean sky, `MAGERR` is too small by a factor of 1.2 to 1.45. That
-factor is for `MAGERR` only. The position errors are repeat errors too and contain the astrometric floor of the tile.
-The scales of both errors were measured in H and are used unchanged for J and Ks.
+factor is for `MAGERR` only. The factor `PSFFSCAL` was measured in H and is used unchanged for J and Ks. The position errors
+come from the covariance of flux, x and y of the source, with the derivatives of its PSF. They are repeat errors too and
+contain the astrometric floor of the tile. Neighbors do not enter any of these errors, so the errors of blended sources
+are too small.
 
 **Reliability.** Rows without an SX source (`SX_MATCH` 0) are less certain, and most false rows lie next to bright stars
 or in nebulae. The letters H and E take most of them out. Test against a deeper tile or another band, for rows with S/N of

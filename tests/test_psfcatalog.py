@@ -120,8 +120,9 @@ class Files:
         t["RA"], t["DEC"] = self.wcs.all_pix2world(x, y, 0)
         t["FLUX"] = [1e4, 1e4, 60.0, -5.0, 1e3, 1e4, 1e4]
         t["DFLUX"] = [10.0, 10.0, 10.0, 10.0, np.inf, 10.0, 10.0]
-        t["DX"] = np.array([0.05, 0.05, 0.2, 0.2, 1e20, 0.05, 0.05], "f4")
-        t["DY"] = np.array([0.01, 0.01, 0.2, 0.2, 1e20, 0.01, 0.01], "f4")
+        t["DX"] = [0.05, 0.05, 0.2, 0.2, np.inf, 0.05, 0.05]
+        t["DY"] = [0.01, 0.01, 0.2, 0.2, np.inf, 0.01, 0.01]
+        t["XYCORR"] = [0.6, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
         t["SUPPORT"] = [1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0]
         for c in STATISTICS:
             t[c] = np.array([0.5, 0.25, 1, 1, 0, 1, 1], "f4")  # 0: not measured
@@ -172,7 +173,8 @@ class TestCatalog(unittest.TestCase):
         """Against shifts of the pixel position drawn at random and put on the sky."""
         files, rng, n = self.files, np.random.default_rng(1), 400_000
         t = files.build()[0]
-        dx, dy = rng.normal(0, 0.785 * np.array([0.05, 0.01]), (n, 2)).T
+        cov = [[0.05**2, 0.6 * 0.05 * 0.01], [0.6 * 0.05 * 0.01, 0.01**2]]
+        dx, dy = rng.multivariate_normal([0, 0], cov, n).T
         ra, dec = files.wcs.all_pix2world(50.2 + dx, 50.0 + dy, 0)
         a1, a2, r = FLOOR
         floor = [[a1**2, r * a1 * a2], [r * a1 * a2, a2**2]]
@@ -405,7 +407,7 @@ class TestCatalog(unittest.TestCase):
     def test_rows_that_cannot_be_published(self):
         for change, message in (
             (lambda t: t["RA"].__setitem__(4, np.nan), "rows without a position"),
-            (lambda t: t["DX"].__setitem__(0, 1e20), "1 usable rows without a legal"),
+            (lambda t: t["DX"].__setitem__(0, np.inf), "1 usable rows without a legal"),
             (lambda t: t["FLUX"].__setitem__(0, np.nan), "usable rows without MAG"),
             (lambda t: t["DFLUX"].__setitem__(0, 0), "usable rows without MAGERR"),
         ):
@@ -437,8 +439,8 @@ class TestCatalog(unittest.TestCase):
             self.assertEqual(f[0].header["PHOTIERR"], 0.01)
             h = f[1].header
             expected = {"REFMAGLO": 12.25, "REFMAGHI": 14.5, "PSFZP": 25.0}
-            expected |= {"PSFZPERR": 0.0012, "PSFERRV": 2}
-            expected |= {"PSFFSCAL": 1.07, "PSFPSCAL": 0.785}
+            expected |= {"PSFZPERR": 0.0012, "PSFERRV": 3}
+            expected |= {"PSFFSCAL": 1.07}
             expected |= {"PSFNZP": 345, "PSFKSIG": 1.14, "PSFMIXID": "a" * 64}
             expected |= {
                 "PSFWINGR": 240,
