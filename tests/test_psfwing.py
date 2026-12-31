@@ -229,7 +229,8 @@ class TestMeasureWings(unittest.TestCase):
 
     def test_saturated_stars(self):
         header = fits.getheader(self.path_tile)
-        t = saturated_stars(self.satmap, header, self.path_2mass, "Hmag")
+        xy = np.array([self.x, self.y])
+        t = saturated_stars(self.satmap, header, self.path_2mass, "Hmag", xy)
         self.assertEqual(len(t), 10)
         order = np.lexsort((t["x"], np.rint(t["y"] / 400)))
         np.testing.assert_allclose(t["x"][order], self.x[-10:], atol=0.5)
@@ -238,9 +239,10 @@ class TestMeasureWings(unittest.TestCase):
         np.testing.assert_allclose(t["MAG"][order], self.mag)
         self.assertEqual(t["npix"].sum(), self.satmap.sum())
 
-    def stars(self, rows, reference) -> Table:
+    def stars(self, rows, reference, catalog=((-500.0, 0.0),)) -> Table:
         """Stars of a map with a letter X on saturated pixels, for 2MASS stars at x, y
-        (0-based, from the first pixel of the map) with a magnitude."""
+        (0-based, from the first pixel of the map) with a magnitude, and sources of the
+        tile catalog at x, y."""
         satmap = np.zeros(SHAPE, "u1")
         part = np.array([[c == "X" for c in row] for row in rows])
         satmap[1000 : 1000 + part.shape[0], 800 : 800 + part.shape[1]] = part
@@ -250,7 +252,8 @@ class TestMeasureWings(unittest.TestCase):
         path = os.path.join(self.folder, "stars.fits")
         table = Table({"RAJ2000": ra, "DEJ2000": dec, "Hmag": mag})
         table.write(path, overwrite=True)
-        t = saturated_stars(satmap, header, path, "Hmag")
+        xy = np.array(catalog).T + np.array([[800], [1000]])
+        t = saturated_stars(satmap, header, path, "Hmag", xy)
         t["x"], t["y"] = t["x"] - 800, t["y"] - 1000
         return t
 
@@ -284,7 +287,8 @@ class TestMeasureWings(unittest.TestCase):
         area[60:70, 110:150] = True  # a ghost
         rows = ["".join("X" if v else " " for v in row) for row in area]
         t = self.stars(rows, [(25.0, 30.0, 2.0), (120.0, 40.0, 15.0)])
-        self.assertEqual((len(t), t["npix"][0]), (1, area.sum()))
+        # the ghost does not count as a part of the star
+        self.assertEqual((len(t), t["npix"][0]), (1, area[:50].sum()))
         np.testing.assert_allclose([t["x"][0], t["y"][0]], [22, 32], atol=0.5)
 
     def test_two_saturated_neighbors_stay_two(self):
@@ -292,6 +296,32 @@ class TestMeasureWings(unittest.TestCase):
         t = self.stars(rows, [(0.5, 0.5, 9.0), (12.5, 0.5, 9.8)])
         np.testing.assert_allclose(np.sort(t["x"]), [0.5, 12.5])
         np.testing.assert_allclose(np.sort(t["MAG"]), [9.0, 9.8])
+
+    def test_group_far_from_its_2mass_star(self):
+        """A star of its own if the tile catalog has a source on it, else nothing. The
+        2MASS star does not need a group."""
+        rows = ("XX" + 60 * " " + "XX", "XX" + 60 * " " + "XX")
+        near, far, reference = [0.5, 0.5], [62.5, 0.5], [(0.0, 0.0, 5.0)]
+        for catalog, x, mag in (
+            ([near], [0.5], [5.0]),
+            ([near, (62.5, 4.0)], [0.5], [5.0]),  # a source next to it
+            ([near, far], [0.5, 62.5], [5.0, np.nan]),
+        ):
+            t = self.stars(rows, reference, catalog)
+            np.testing.assert_allclose(t["x"], x)
+            np.testing.assert_equal(np.array(t["MAG"]), mag)
+            self.assertEqual(set(t["npix"]), {4})
+        self.assertEqual(len(self.stars(("X",), [(40.0, 0.0, 5.0)])), 0)
+
+    def test_close_pair_with_one_2mass_star(self):
+        rows = ("XX     XX", "XX     XX")
+        star, sources = [(2.0, 0.5, 9.0)], [(0.5, 0.5), (7.5, 0.5)]
+        t = self.stars(rows, star, sources)
+        np.testing.assert_allclose(np.sort(t["x"]), [0.5, 7.5])
+        self.assertTrue(np.isnan(t["MAG"]).all())
+        # pieces of a ring: not every one has a source
+        t = self.stars(rows, star, sources[:1])
+        self.assertEqual((len(t), t["npix"][0], t["MAG"][0]), (1, 8, 9.0))
 
     def test_no_saturated_pixel(self):
         self.assertEqual(len(self.stars((" ",), [(0, 0, 9.0)])), 0)
@@ -451,12 +481,12 @@ class TestMeasureWings(unittest.TestCase):
                 self.assertRaisesRegex(PipelineValueError, message),
             ):
                 measure_wings(replace(self.inputs, **changes), self.path_2mass)
-        header = fits.getheader(self.path_tile)
+        header, xy = fits.getheader(self.path_tile), np.array([self.x, self.y])
         with self.assertRaisesRegex(PipelineFileNotFoundError, "none.fits"):
             path = os.path.join(self.folder, "none.fits")
-            saturated_stars(self.satmap, header, path, "Hmag")
+            saturated_stars(self.satmap, header, path, "Hmag", xy)
         with self.assertRaisesRegex(PipelineValueError, "T_2mass.fits: .*Jmag"):
-            saturated_stars(self.satmap, header, self.path_2mass, column="Jmag")
+            saturated_stars(self.satmap, header, self.path_2mass, "Jmag", xy)
 
 
 if __name__ == "__main__":

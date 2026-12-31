@@ -81,6 +81,11 @@ R_TOTAL = 30.0  # px; the laws of the stacks agree there
 R_LIGHT = (6.4, 11.9)  # median radii of the rings used for single detectors (px)
 MIN_STARS = 15  # per detector, else dev = 0
 R_2MASS = 9.0  # 2MASS star of a saturated star, pieces of its core (px)
+# Saturated pixels farther from their 2MASS star are not that star (px). Measured: stars
+# that moved are up to 23 px away; persistence, bad columns and stars that 2MASS does not
+# have come from 47 px on, ghosts of the brightest star from 26 px on
+R_OWNER = 30.0
+R_CATALOG = 1.5  # source of the tile catalog on such pixels (px), or no star
 
 
 @dataclass(frozen=True)
@@ -148,7 +153,11 @@ def _center(x: np.ndarray, y: np.ndarray) -> tuple[float, float]:
 
 
 def saturated_stars(
-    satmap: np.ndarray, header: fits.Header, path_2mass: str, column: str
+    satmap: np.ndarray,
+    header: fits.Header,
+    path_2mass: str,
+    column: str,
+    xy: np.ndarray,
 ) -> Table:
     """
     Saturated stars, from the connected groups of saturated pixels.
@@ -158,6 +167,12 @@ def saturated_stars(
     of the pixels: of the group nearest to the 2MASS star and all others of the star
     within 9 px of it. It is not the 2MASS position, stars can have moved by more than
     20 px since then.
+
+    A group more than 30 px from its 2MASS star is a star of its own if a source of the
+    tile catalog is on it: 2MASS misses stars in the light of a very bright one. All
+    others are persistence, bad columns or ghosts and give no source. If a star has
+    several groups and there is a source on each of them, they are close stars that 2MASS
+    sees as one, and stay separate; the pieces of a ring do not all have a source.
 
     Parameters
     ----------
@@ -169,12 +184,15 @@ def saturated_stars(
         2MASS master of the tile.
     column : str
         Magnitude in the band of the tile.
+    xy : ndarray
+        Positions x, y of the tile catalog (2, n).
 
     Returns
     -------
     Table
-        Center x, y, number of saturated pixels npix, and MAG, the 2MASS magnitude (NaN
-        if the 2MASS star is more than 9 px from the center).
+        Center x, y, number npix of the saturated pixels it was measured on, and MAG, the
+        2MASS magnitude (NaN if the 2MASS star is more than 9 px from the center or is
+        more than one star).
     """
     with named_errors(path_2mass):
         ref = fits.getdata(path_2mass, 1)
@@ -197,15 +215,32 @@ def saturated_stars(
     for k in range(n):
         r2 = np.maximum((rx - gx[k]) ** 2 + (ry - gy[k]) ** 2, 1)
         star[k] = np.argmax(flux * r2**-1.5)
+    distance = np.full(n, np.inf)
+    np.minimum.at(distance, of, np.hypot(xs - rx[star[of]], ys - ry[star[of]]))
+    far = distance > R_OWNER
+    pixel = cKDTree(np.c_[xs, ys]).query(xy.T, distance_upper_bound=R_CATALOG)[1]
+    in_catalog = np.isin(np.arange(n), of[pixel[pixel < len(of)]])
+    # a far group is its own star, without a magnitude, or none
+    star[far] = len(mag) + np.flatnonzero(far)
+    # every piece of a star has a source: more than one star
+    pieces = np.bincount(star, minlength=len(mag) + n)
+    sources = np.bincount(star[in_catalog], minlength=len(mag) + n)
+    pair = ((pieces > 1) & (pieces == sources))[star]
+    star[pair] = len(mag) + np.flatnonzero(pair)
+    rx, ry, mag = np.r_[rx, gx], np.r_[ry, gy], np.r_[mag, np.full(n, np.nan)]
+    use = (in_catalog | ~far)[of]
+    xs, ys, of = xs[use], ys[use], of[use]
     rows, owner = [], star[of]
     order = np.argsort(owner, kind="stable")
-    for q in np.split(order, np.flatnonzero(np.diff(owner[order])) + 1) if n else []:
+    for q in (
+        np.split(order, np.flatnonzero(np.diff(owner[order])) + 1) if len(of) else []
+    ):
         x, y, s = xs[q], ys[q], owner[q[0]]
         first = of[q] == of[q][np.argmin((x - rx[s]) ** 2 + (y - ry[s]) ** 2)]
         near = cKDTree(np.c_[x, y][first]).query(np.c_[x, y])[0] <= R_2MASS
         cx, cy = _center(x[near], y[near])
         same = np.hypot(cx - rx[s], cy - ry[s]) <= R_2MASS
-        rows.append((cx, cy, len(q), mag[s] if same else np.nan))
+        rows.append((cx, cy, near.sum(), mag[s] if same else np.nan))
     names, dtype = ("x", "y", "npix", "MAG"), (float, float, int, float)
     return Table(rows=rows or None, names=names, dtype=dtype)
 
@@ -235,7 +270,7 @@ def _read_field(inputs: PsfInputs, path_2mass: str) -> _Field:
         flux_max=flux_max,
         flags=flags,
         ellipticity=ellipticity,
-        sat=saturated_stars(satmap, header, path_2mass, column),
+        sat=saturated_stars(satmap, header, path_2mass, column, np.array([x, y])),
     )
 
 

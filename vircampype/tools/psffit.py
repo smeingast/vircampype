@@ -681,6 +681,7 @@ class TileFit:
         with named_errors(inputs.path_catalog), fits.open(inputs.path_catalog) as f:
             cat = f[2].data
             xy = [np.asarray(cat[k], float) - 1 for k in ("XWIN_IMAGE", "YWIN_IMAGE")]
+            xy = np.array(xy)
             flux_max = np.asarray(cat["FLUX_MAX"], "f4")
         with named_errors(inputs.path_tile):
             header = fits.getheader(inputs.path_tile, 0)
@@ -690,6 +691,7 @@ class TileFit:
             header,
             path_2mass,
             MasterPhotometry2Mass.translate_passband(inputs.band),
+            xy,
         )
         self.tile = _Tile(
             name=os.path.basename(inputs.path_tile).removesuffix(".fits"),
@@ -702,7 +704,7 @@ class TileFit:
             saturate=inputs.saturate,
             sigfac=background["SIGFAC"],
             fwhm=positive_card(background, "FWHMPIX", path_background),
-            catalog=np.array(xy),
+            catalog=xy,
             flux_max=flux_max,
             satstars=np.array([satstars["x"], satstars["y"]]),
         )

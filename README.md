@@ -429,10 +429,12 @@ are saturated.
 
 **Saturated stars.** The fit puts one source at each saturated star. Its center is that of the group of saturated pixels
 in the saturation map of the tile, with holes filled; from there it is fitted to the light around the masked pixels. The
-pieces of a broken ring belong to one star: each piece goes to the 2MASS star that gives it the most light. 2MASS is used
-for nothing else here, because stars can have moved since then. The model follows the measured wings of the PSF out to
-149 px and goes smoothly to zero at 199 px. Spikes and ghosts are not in it. A tile whose wings do not fall outwards stops
-the run with an error.
+pieces of a broken ring belong to one star: each piece goes to the 2MASS star that gives it the most light. 2MASS is
+used for nothing else here, because stars can have moved since then. Saturated pixels more than 30 px from their 2MASS
+star are a star of their own if SX has a source on them; if not (persistence, bad columns, ghosts), they are only
+masked. Close stars that are one in 2MASS stay separate if SX has a source on each of their groups. The model follows
+the measured wings of the PSF out to 149 px and goes smoothly to zero at 199 px. Spikes and ghosts are not in it. A tile
+whose wings do not fall outwards stops the run with an error.
 
 **Errors.** `MAGERR` is `sqrt((1.0857 / SNR)^2 + floor^2)` with `photometric_error_floor`; `--refresh-photometry` updates
 it together with `QFLG`. It is a repeat error: it describes the scatter between observations of the same field. Against
