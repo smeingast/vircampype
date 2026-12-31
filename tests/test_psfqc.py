@@ -447,6 +447,14 @@ class TestNewPlots(unittest.TestCase):
                     k = 4 if name == "residuals" and n == 5 else n
                     self.assertIn(f"too few sources ({k})", self.texts(axes))
 
+    def test_flags_of_a_catalog_read_from_a_file(self):
+        flags = [*"ABCDEHX"]
+        QTable({"QFLG": flags}).write(self.path("flags.fits"))
+        read = QTable.read(self.path("flags.fits"))
+        for catalog in (QTable({"QFLG": flags}), read):
+            self.assertEqual(psfqc._clean(catalog).tolist(), [True] * 3 + [False] * 4)
+            self.assertEqual(psfqc._usable(catalog).tolist(), [True] * 6 + [False])
+
     def test_nothing_in_the_axes(self):
         """Enough rows, but none in the range of the density."""
         self.catalog["SPREAD_MODEL"] = 5.0
