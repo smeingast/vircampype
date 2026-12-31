@@ -11,6 +11,7 @@ from tests.test_sdpcheck import WCS
 from vircampype.pipeline.errors import PipelineValueError
 from vircampype.tools.photometry import (
     aperture_error_inflation,
+    clipped_weighted_mean,
     get_default_extinction,
     get_zeropoint,
     illumination_correction_level,
@@ -447,24 +448,44 @@ class TestGetZeropoint(unittest.TestCase):
         self.assertLess(float(zp_err), 1.5 * sigma / np.sqrt(n - 15))
         self.assertGreater(float(zp_err), 0.5 * sigma / np.sqrt(n))
 
-    def test_weighted_ignores_nan_reference_error(self):
+    def test_weighted_ignores_stars_without_a_reference_error(self):
         rng = np.random.default_rng(8)
         n = 50
-        ra = 10.0 + rng.uniform(-0.001, 0.001, n)
-        dec = 20.0 + rng.uniform(-0.001, 0.001, n)
-        sc = SkyCoord(ra=ra * Unit("deg"), dec=dec * Unit("deg"))
-        mag1 = 15.0 + rng.normal(0, 0.01, n)
-        mag2 = mag1 + 3.0
-        magerr1 = np.full(n, 0.02)
-        magerr2 = np.full(n, 0.02)
-        magerr2[3] = np.nan
-        magerr2[4] = 0.0
+        sc = SkyCoord(ra=10.0 + np.arange(n) * 0.01, dec=np.full(n, 20.0), unit="deg")
+        mag1, err = 15.0 + rng.normal(0, 0.01, n), np.full(n, 0.02)
+        mag2 = mag1 + 3.0 + rng.normal(0, 0.02, n)
+        mag2[3] += 0.03
+        good = np.arange(n) != 3
+        expected = np.average((mag2 - mag1)[good])
+        below = err.copy()  # a masked value does not count, whatever is stored there
+        below[3] = 1e-3
+        for err2 in (np.where(good, err, np.nan), np.ma.array(below, mask=~good)):
+            zp, zp_err = get_zeropoint(sc, mag1, sc, mag2, magerr1=err, magerr2=err2)
+            with self.subTest(type(err2).__name__):
+                self.assertAlmostEqual(float(zp), expected, places=10)
+                self.assertTrue(0 < float(zp_err) < 0.01)
 
-        zp, zp_err = get_zeropoint(
-            sc, mag1, sc, mag2, magerr1=magerr1, magerr2=magerr2, method="weighted"
-        )
-        self.assertTrue(np.isfinite(float(zp)) and np.isfinite(float(zp_err)))
-        self.assertAlmostEqual(float(zp), 3.0, delta=0.01)
+    def test_weighted_column_without_a_star(self):
+        """One aperture without any magnitude."""
+        sc = SkyCoord(ra=10.0 + np.arange(9) * 0.01, dec=np.full(9, 20.0), unit="deg")
+        mag1, err = np.full((9, 2), 15.0), np.full((9, 2), 0.02)
+        mag1[:, 1] = np.nan
+        with self.assertRaisesRegex(ValueError, "No star with magnitudes and errors"):
+            get_zeropoint(sc, mag1, sc, mag1[:, 0], magerr1=err, magerr2=err[:, 0])
+
+    def test_clipped_weighted_mean(self):
+        diff = np.array([25.0, 25.02, 25.04, 24.99, 24.96, 25.06, 27.0, np.nan])
+        weights = np.array([1.0, 1, 1, 1, 0, -5, 1, 1])
+        mean, used = clipped_weighted_mean(diff, weights)
+        np.testing.assert_array_equal(np.flatnonzero(used), [0, 1, 2, 3])
+        self.assertAlmostEqual(mean, diff[:4].mean(), places=12)
+        for weight in (0.0, -1.0, np.nan):
+            mean, used = clipped_weighted_mean(diff, np.full(8, weight))
+            self.assertTrue(np.isnan(mean) and not used.any())
+        both, _ = clipped_weighted_mean(
+            np.c_[diff, diff], np.c_[weights, np.zeros(8)]
+        )  # one zero point per column
+        np.testing.assert_allclose(both, [diff[:4].mean(), np.nan])
 
     def test_weighted_without_errors_raises(self):
         sc = SkyCoord(ra=[10.0] * Unit("deg"), dec=[20.0] * Unit("deg"))

@@ -42,22 +42,25 @@ def clipped_weighted_mean(
     diff : ndarray
         Reference minus measured magnitude of every star.
     weights : ndarray
-        Their weights. Values that are not finite do not enter the mean, but take part in
-        the clipping.
+        Their weights. Stars with one that is not finite and positive do not enter the
+        mean, but take part in the clipping.
 
     Returns
     -------
     float | ndarray
-        Mean.
+        Mean, NaN if no star enters it.
     ndarray
-        Mask of the values that enter it.
+        Mask of the stars that enter it. Stars with a masked weight do not enter the
+        mean, but are in this mask: the reference catalog has such stars, and they count
+        for the error of the zero points of SExtractor.
     """
-    used = ~sigma_clip(diff, sigma=2.5, maxiters=5, axis=0).mask
-    used &= ~np.isnan(diff) & np.isfinite(weights)
-    mean = np.average(
-        np.where(used, diff, 0.0), weights=np.where(used, weights, 0.0), axis=0
-    )
-    return mean, used
+    bad = sigma_clip(diff, sigma=2.5, maxiters=5, axis=0).mask
+    bad = bad | np.isnan(diff) | ~np.isfinite(weights) | (weights <= 0)
+    bad = np.ma.getdata(bad)
+    diff, weights = diff.copy(), weights.copy()
+    diff[bad], weights[bad] = 0.0, 0.0
+    with np.errstate(invalid="ignore"):
+        return (diff * weights).sum(axis=0) / weights.sum(axis=0), ~bad
 
 
 def get_zeropoint(
@@ -171,10 +174,12 @@ def get_zeropoint(
             mag_err_ref = mag_err_ref[idx_ref]
             mag_err_cal = mag_err_cal[idx_sci]
 
-            # Stars without usable errors (NaN or zero in either catalog) have no weight
+            # Stars without an error (NaN in either catalog) have no weight
             err_tot = np.sqrt(mag_err_ref**2 + mag_err_cal.T**2)
             weights = (1 / err_tot**2).T
             zp, used = clipped_weighted_mean(mag_diff, weights)
+            if not used.any(axis=0).all():
+                raise ValueError("No star with magnitudes and errors for the ZP!")
             bad = ~used
             temp = np.where(used, mag_diff, np.nan)
             zp_err = sem(temp, nan_policy="omit", axis=0)

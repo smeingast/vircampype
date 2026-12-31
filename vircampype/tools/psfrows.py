@@ -44,7 +44,7 @@ ZP_SUPPORT = 0.9999  # no masked pixel in the central 19 x 19 px
 MIN_CALIBRATORS = 100
 MATCH_ARCSEC = 1.0  # as in get_zeropoint
 BOOT_BLOCK, BOOT_DRAWS, BOOT_SEED = 1000, 200, 3  # px, number, seed
-MIN_BLOCKS = 10  # with calibrators; the error of the zero point is then good to 25 %
+MIN_BLOCKS = 10  # with calibrators; the error of the zero point is then good to 30 %
 
 WCS_PX = 0.01  # largest offset between the SX list and the full catalog
 MAG_NONE = 90  # SExtractor writes 99 for a magnitude it could not measure
@@ -150,14 +150,14 @@ def _blocks(x: np.ndarray, y: np.ndarray) -> list[np.ndarray]:
 
 
 def _block_error(blocks: list[np.ndarray], diff: np.ndarray, w: np.ndarray) -> float:
-    """Bootstrap error of the zero point: whole blocks are drawn."""
+    """Bootstrap error of the weighted mean: whole blocks are drawn."""
     rng = np.random.default_rng(BOOT_SEED)
     draws = []
     for _ in range(BOOT_DRAWS):
         k = np.concatenate(
             [blocks[j] for j in rng.integers(len(blocks), size=len(blocks))]
         )
-        draws.append(clipped_weighted_mean(diff[k], w[k])[0])
+        draws.append(np.average(diff[k], weights=w[k]))
     return float(np.std(draws))
 
 
@@ -206,10 +206,9 @@ def zero_point(
     ok = np.isfinite(ref.err[i]) & (ref.err[i] > 0)  # the others must not clip either
     k, i = k[ok], i[ok]
     diff, w = ref.mag[i] - mag[k], 1 / (ref.err[i] ** 2 + err[k] ** 2)
-    blocks = _blocks(x[k], y[k])
-    if len(k):
-        zp, kept = clipped_weighted_mean(diff, w)
-        n[3] = int(kept.sum())
+    zp, kept = clipped_weighted_mean(diff, w)
+    k, diff, w = k[kept], diff[kept], w[kept]  # the calibrators
+    n[3], blocks = len(k), _blocks(x[k], y[k])
     numbers = (
         f"{n[0]} isolated valid stars, {n[1]} 2MASS stars at {ref.limits[0]}-"
         f"{ref.limits[1]} mag, {n[2]} matched, {n[3]} with an error and after clipping, "
@@ -223,7 +222,7 @@ def zero_point(
     zp, error = float(zp), _block_error(blocks, diff, w)
     log.info(f"PSF zero point of {name}: {zp:.4f} +- {error:.4f} mag, {numbers}")
     calibrator = np.zeros(len(cat), bool)
-    calibrator[k[kept]] = True
+    calibrator[k] = True
     return (zp, error, n[3]), share, calibrator
 
 

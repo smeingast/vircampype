@@ -107,6 +107,16 @@ class TestZeroPoint(unittest.TestCase):
             self.fit(cat)
         cat["VALID"] |= cat["Y_TILE"] < 1000  # one block more
         self.assertGreater(self.fit(cat)[1], 0)
+        cat["FLUX"][cat["X_TILE"] > 3000] *= 1.3  # its stars are all clipped
+        with self.assertRaisesRegex(PipelineValueError, "^T: .* in 9 blocks"):
+            self.fit(cat)
+
+    def test_error_from_the_calibrators_only(self):
+        """A block that is clipped away has no part in the error."""
+        expected = self.fit()[1]
+        away = (self.cat["X_TILE"] < 1000) & (self.cat["Y_TILE"] < 1000)
+        self.cat["FLUX"][away] *= 1.3
+        self.assertAlmostEqual(self.fit()[1] / expected, 1, delta=0.3)
 
     def test_share_and_calibrators(self):
         self.cat["FLUX"][5] *= 3  # clipped
