@@ -20,7 +20,6 @@ from astropy.table import QTable, Table
 from scipy.spatial import cKDTree
 
 from vircampype.external.crowdsource import CSCOMMIT
-from vircampype.fits.tables.sextractor import _sample_statistics_grid
 from vircampype.pipeline.errors import PipelineValueError
 from vircampype.tools.miscellaneous import skycoord2visionsid
 from vircampype.tools.psffit import SHAPES
@@ -30,7 +29,6 @@ from vircampype.tools.psfinputs import (
     pixel_scale,
     positive_card,
     replacing,
-    same_grid,
 )
 from vircampype.tools.psfrows import FLUX_SCALE, Reference, _wcs, magnitude
 from vircampype.tools.psfwing import R_NEAR, Wing
@@ -312,6 +310,8 @@ def halo_level(
     law : Wing
         S, the wing law of the tile (``PsfMix.tile_law``), taken constant inside R_NEAR.
     """
+    if not np.isfinite(zp):
+        raise PipelineValueError(f"{name}: zero point {zp}")
     x, y = (np.asarray(rows[c], float) for c in ("X_TILE", "Y_TILE"))
     sky, noise = reference.bright_sky, positive_card(header, "BACKSIG", name)
     xs, ys = _wcs(header).all_world2pix(sky.ra.deg, sky.dec.deg, 0)
@@ -322,7 +322,7 @@ def halo_level(
             f"the tile"
         )
     flux, level = 10 ** (-0.4 * (reference.bright_mag - zp)), np.zeros(len(x))
-    for a, b, f in zip(xs, ys, flux):
+    for a, b, f in zip(xs, ys, flux, strict=True):
         r = np.maximum(np.hypot(x - a, y - b), R_NEAR)
         level = np.maximum(level, f * law(r) / noise)
     return level
@@ -340,18 +340,6 @@ def quality_flag(
 
 
 # --------------------------------------------------------------------- catalog
-
-
-def _epochs(inputs: PsfInputs, ra, dec) -> tuple[np.ndarray, np.ndarray]:
-    """MJD and EXPTIME from the statistics images of the tile; NaN and 0 without any."""
-    base, images = inputs.path_tile.removesuffix(".fits"), []
-    for kind in ("mjd.eff", "exptime", "nimg"):
-        path = f"{base}.{kind}.fits"
-        with named_errors(path):
-            images.append(fits.getdata(path, header=True))
-        same_grid(images[0][1], images[-1][1], path)
-    x, y = _wcs(images[0][1]).all_world2pix(ra, dec, 0)
-    return _sample_statistics_grid(x, y, *(data for data, _ in images))[:2]
 
 
 def build_catalog(
@@ -375,7 +363,7 @@ def build_catalog(
     sx : Table
         ``read_sx``.
     inputs : PsfInputs
-        Of the tile. Reads the statistics images.
+        Of the tile.
     statistics : tuple[fits.FITS_rec, fits.FITS_rec, str]
         ``read_statistics`` of the calibrated full catalog.
     reference, law
@@ -408,11 +396,8 @@ def build_catalog(
         )
     out["RA_ICRS"], out["DEC_ICRS"] = ra, dec
 
-    # usable: with a flux on good pixels, and covered by the statistics images
-    out["MJD"], exptime = _epochs(inputs, ra, dec)
-    out["EXPTIME"] = exptime.astype("f4")
-    covered = np.isfinite(out["MJD"]) & np.isfinite(exptime) & (exptime > 0)
-    usable = np.asarray(rows["VALID"], bool) & covered
+    out["MJD"], out["EXPTIME"] = rows["MJD"], rows["EXPTIME"]
+    usable = np.asarray(rows["VALID"], bool)
 
     header = fits.getheader(inputs.path_tile)
     limits = _astrometric_floor(cat, stats, ra, dec, f"{path_ctab}.stats")
@@ -448,7 +433,8 @@ def build_catalog(
     out["SX_MATCH"] = np.asarray(rows["SX_MATCH"], "i2")
     here, there = (ra[has], dec[has]), (np.asarray(of[c]) for c in ("RA", "DEC"))
     sep = angular_separation(*(np.radians(v) for v in (*here, *there)))
-    out["SX_SEP"] = out["SX_MAGTOT"] = np.full(len(out), np.nan, "f4")
+    for c in ("SX_SEP", "SX_MAGTOT"):
+        out[c] = np.full(len(out), np.nan, "f4")
     out["SX_SEP"][has] = np.degrees(sep) * 3600
     out["SX_MAGTOT"][has] = of["MAG_TOTAL"]
     out["SUPPORT"] = np.asarray(rows["SUPPORT"], "f4")

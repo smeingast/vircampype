@@ -57,6 +57,9 @@ class SmallTile:
         for name in (".fits", ".weight.fits", ".satmap.fits"):
             fits.HDUList(hdus).writeto(self.path(f"T_01.stack{name}"))
         fits.writeto(paths[1], weight, header)
+        for kind, value in (("mjd.eff", 58000.5), ("exptime", 60), ("nimg", 2)):
+            data = np.full((SIZE, SIZE), value, "u2" if kind == "nimg" else "f8")
+            fits.writeto(self.path(f"T.{kind}.fits"), data, header)
         blank = np.zeros((SIZE, SIZE), "f4")
         fits.writeto(self.path_tile, blank, header)
         fits.HDUList([fits.PrimaryHDU(), self._model()]).writeto(
@@ -309,6 +312,50 @@ class TestTileFit(unittest.TestCase):
         self.assertEqual(star["STAMPSZ"], 399)
         self.assertFalse(star["VALID"])  # its center is masked
         self.assertAlmostEqual(star["FLUX"] / 1e7, 1, delta=0.05)
+
+    def test_coverage(self):
+        """A row without a finite epoch and exposure time > 0 is not VALID, and does not
+        replace the row of the other block that has both."""
+        tile = self.tile
+        x = [1023.3, 500.0, 504.0, 508.0, 512.0, 516.0]  # block 0
+        images = {"mjd.eff": 58000.5, "exptime": 60.0, "nimg": 2}
+        for kind, value in images.items():
+            images[kind] = np.full((SIZE, SIZE), value)
+        images["nimg"][:, 1023] = 0
+        images["mjd.eff"][:, 500], images["mjd.eff"][:, 504] = np.nan, 0
+        images["exptime"][:, 508], images["exptime"][:, 512] = 0, np.inf
+        path, header = tile.path("C.fits"), fits.getheader(tile.path_tile)
+        fits.writeto(path, np.zeros((SIZE, SIZE), "f4"), header)
+        for kind, data in images.items():
+            fits.writeto(tile.path(f"C.{kind}.fits"), data, header)
+
+        def rows(x, block):
+            cat = Table({"X_TILE": x, "Y_TILE": np.full(len(x), 100.0)})
+            cat["BLOCK"], cat["VALID"], cat["PSF_FALLBACK"] = block.number, True, 0.0
+            for c in ("DFLUX", "DX", "DY"):
+                cat[c] = 1.0
+            numbers = {"iterations": 5, "at_limit": 0}
+            return cat, *np.zeros((2, *image[block.on_tile].shape)), numbers
+
+        fit, image = tile.fit(), images["nimg"]
+        fit.tile = replace(fit.tile, path_tile=path)
+        blocks = fit.blocks[:2]
+        found = [rows(np.array(v), b) for v, b in zip((x, [1023.7]), blocks)]
+        result = enumerate(found)
+        with mock.patch.object(fit, "run", return_value=result):
+            cat = fit.fit(1.0, blocks, tile.path("C.images.fits"))
+        self.assertEqual(cat["X_TILE"].tolist(), [*x[1:], 1023.7])
+        self.assertEqual(cat["VALID"].tolist(), [False] * 4 + [True] * 2)
+        self.assertEqual(cat["EXPTIME"].dtype, np.dtype("f4"))
+        self.assertEqual(cat["EXPTIME"][-2:].tolist(), [60, 60])
+        self.assertEqual(cat["MJD"][-1], 58000.5)
+        header["CRPIX1"] += 1  # the three images must be on one grid
+        fits.writeto(tile.path("C.exptime.fits"), data, header, overwrite=True)
+        with (
+            mock.patch.object(fit, "run", return_value=enumerate(found)),
+            self.assertRaisesRegex(PipelineValueError, "C.exptime.fits: not on the"),
+        ):
+            fit.fit(1.0, blocks, tile.path("C.images.fits"))
 
     def test_failed_block_stops_the_run_and_is_named(self):
         with self.tile.fit(1) as fit:

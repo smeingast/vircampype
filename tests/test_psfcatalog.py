@@ -57,18 +57,6 @@ class Files:
         self.wcs = WCS(header)
         shape = (SIZE, SIZE)
         fits.writeto(f"{self.base}.fits", np.zeros(shape, "f4"), header)
-        small = fits.Header(_wcs_cards())
-        for k in ("CRPIX1", "CRPIX2"):
-            small[k] = (small[k] - 0.5) / 4 + 0.5
-        for k in ("CD1_1", "CD1_2", "CD2_1", "CD2_2"):
-            small[k] *= 4
-        epoch = 58000.0 + np.indices((100, 100))[1]  # by column
-        nimg = np.full((100, 100), 2, "u2")  # unsigned as in the pipeline
-        nimg[:, 90:] = 0
-        for kind, data in (("mjd.eff", epoch), ("exptime", nimg * 30.0)):
-            fits.writeto(f"{self.base}.{kind}.fits", data, small)
-        fits.writeto(f"{self.base}.nimg.fits", nimg, small)
-
         # SX: rows of the full catalog; the source list has all but the last
         self.sx_x = np.array([50.0, 150.0, 250.0, 350.0, 30.0])
         self.sx_y = np.array([50.0, 60.0, 70.0, 80.0, 350.0])
@@ -140,6 +128,7 @@ class Files:
         t["SPREAD_MODEL"] = np.array([0.01, -0.02, 0, 0, 0, 0.0101, 0.5], "f4")
         t["FWHM"] = [2.4, np.nan, 3.0, 2.4, 2.4, 2.4, 2.4]  # px
         t["ELLIPTICITY"] = [0.1, np.nan, 0.3, 0.1, 0.1, 0.1, 0.1]
+        t["MJD"], t["EXPTIME"] = 58000.0 + x // 4, np.full(7, 60, "f4")
         t["SX_ROW"] = [0, 1, -1, -1, -1, -1, -1]
         t["SX_MATCH"] = np.array([1, 2, 0, 0, 0, 0, 0], "i2")
         return t
@@ -235,7 +224,6 @@ class TestCatalog(unittest.TestCase):
         np.testing.assert_allclose(np.asarray(t["FWHM"]), size, rtol=1e-6)
         e = [0.1, np.nan, 0.3, np.nan, np.nan, 0.1, 0.1]
         np.testing.assert_allclose(np.asarray(t["ELLIPTICITY"]), e, rtol=1e-6)
-        # statistics images: 4 x 4 px per pixel, no exposures right of column 90
         np.testing.assert_allclose(t["MJD"][:3], [58012, 58037, 58030])
         self.assertEqual(t["EXPTIME"][0], 60)
 
@@ -264,6 +252,8 @@ class TestCatalog(unittest.TestCase):
         lost = replace(ref, bright_sky=lost, bright_mag=np.append(mag, 5.0))
         with self.assertRaisesRegex(PipelineValueError, "^T: 1 bright 2MASS stars"):
             halo_level("T", rows, header, lost, 25.0, files.law)
+        with self.assertRaisesRegex(PipelineValueError, "^T: zero point nan"):
+            halo_level("T", rows, header, ref, np.nan, files.law)
         del header["BACKSIG"]
         with self.assertRaisesRegex(PipelineValueError, "^T: BACKSIG missing"):
             halo_level("T", rows, header, ref, 25.0, files.law)
@@ -306,32 +296,6 @@ class TestCatalog(unittest.TestCase):
         self.assertEqual(flag.tolist(), ["H", "E", "H", "C"])
         flag = quality_flag(err[:4], ~usable[:4], halo, spread)
         self.assertEqual(flag.tolist(), ["X"] * 4)
-
-    def test_rows_without_an_epoch_or_exposure_time(self):
-        """A good flux without a finite epoch and a finite positive exposure time is not
-        usable."""
-        files, rows = self.files, self.files.fitted()
-        rows["X_TILE"][0] = 380.0  # no exposures there
-        rows["RA"], rows["DEC"] = files.wcs.all_pix2world(
-            rows["X_TILE"], rows["Y_TILE"], 0
-        )
-        for kind, row, value in (("mjd.eff", 1, np.nan), ("exptime", 2, 0)):
-            with fits.open(f"{files.base}.{kind}.fits", mode="update") as f:
-                i, j = (round(rows[c][row] / 4 - 0.375) for c in ("Y_TILE", "X_TILE"))
-                f[0].data[i, j] = value
-        t = files.build(rows)
-        self.assertEqual(t["QFLG"].tolist(), ["X"] * 5 + ["E", "H"])
-        self.assertTrue(np.isfinite(t["MAG"][:3]).all())
-        self.assertTrue(np.isnan(t["MJD"][:2]).all())
-        self.assertEqual(t["EXPTIME"][[0, 2]].tolist(), [0, 0])
-        with fits.open(f"{files.base}.exptime.fits", mode="update") as f:
-            f[0].data[i, j] = np.inf
-        self.assertEqual(files.build(rows)["QFLG"].tolist(), ["X"] * 5 + ["E", "H"])
-        # the three images must be on one grid
-        with fits.open(f"{files.base}.exptime.fits", mode="update") as f:
-            f[0].header["CRPIX1"] += 1
-        with self.assertRaisesRegex(PipelineValueError, "exptime.fits: not on the"):
-            files.build(rows)
 
     def test_magnitude_errors(self):
         snr = np.array([1000.0, 6.0, 0.0, -3.0, np.nan], "f4")

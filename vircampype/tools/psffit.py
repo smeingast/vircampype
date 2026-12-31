@@ -36,6 +36,7 @@ from scipy import ndimage
 from scipy.spatial import cKDTree
 
 from vircampype.external.crowdsource import crowdsource_base as cb
+from vircampype.fits.tables.sextractor import _sample_statistics_grid
 from vircampype.fits.tables.sources import MasterPhotometry2Mass
 from vircampype.pipeline.errors import PipelineError, PipelineValueError
 from vircampype.tools.detection import detection_arrays, model_cutout, read_background
@@ -46,6 +47,7 @@ from vircampype.tools.psfinputs import (
     positive_card,
     read_pixels,
     replacing,
+    same_grid,
 )
 from vircampype.tools.psfmix import (
     STAMP_MAX,
@@ -656,6 +658,21 @@ def _one_blas_thread() -> Iterator[None]:
                 os.environ[n] = value
 
 
+def _epochs(path_tile: str, ra, dec) -> tuple[np.ndarray, np.ndarray]:
+    """MJD and EXPTIME from the statistics images of the tile; NaN and 0 without any."""
+    base, images = path_tile.removesuffix(".fits"), []
+    for kind in ("mjd.eff", "exptime", "nimg"):
+        path = f"{base}.{kind}.fits"
+        with named_errors(path):
+            images.append(fits.getdata(path, header=True))
+        same_grid(images[0][1], images[-1][1], path)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", FITSFixedWarning)
+        x, y = WCS(images[0][1]).all_world2pix(ra, dec, 0)
+    mjd, exptime = _sample_statistics_grid(x, y, *(data for data, _ in images))[:2]
+    return mjd, exptime.astype("f4")
+
+
 class TileFit:
     """
     Fit of one tile. Use as context manager: the worker processes live inside it. An
@@ -825,7 +842,8 @@ class TileFit:
         -------
         Table
             All sources in the order of the blocks. A source that two blocks fitted on
-            their common edge has one row.
+            their common edge has one row. VALID needs also MJD and EXPTIME, i.e.
+            coverage by the statistics images of the tile.
         """
         by_number = {b.number: b for b in blocks}
         model, sky = (np.zeros(self.tile.shape, dtype="f4") for _ in range(2))
@@ -837,13 +855,18 @@ class TileFit:
         if sorted(cats) != sorted(by_number):
             raise PipelineError(f"{self.tile.name}: not every block came back once")
         cat = vstack([cats[n] for n in sorted(cats)], metadata_conflicts="silent")
-        double = _double_rows(cat, self.match_px)
-        cat = cat[~double]
         with named_errors(self.tile.path_tile), warnings.catch_warnings():
             warnings.simplefilter("ignore", FITSFixedWarning)
             wcs = WCS(fits.getheader(self.tile.path_tile, 0))
         cat["RA"], cat["DEC"] = wcs.all_pix2world(cat["X_TILE"], cat["Y_TILE"], 0)
         self._check(cat)
+        cat["MJD"], cat["EXPTIME"] = _epochs(self.tile.path_tile, cat["RA"], cat["DEC"])
+        covered = np.ones(len(cat), bool)
+        for c in ("MJD", "EXPTIME"):
+            covered &= np.isfinite(cat[c]) & (cat[c] > 0)
+        cat["VALID"] &= covered
+        double = _double_rows(cat, self.match_px)
+        cat = cat[~double]
         hdus = [fits.PrimaryHDU(model), fits.ImageHDU(sky, name="SKY")]
         with replacing(path_images) as tmp:
             fits.HDUList(hdus).writeto(tmp)
@@ -854,7 +877,7 @@ class TileFit:
         log.info(
             f"PSF fit of {self.tile.name}: {len(cat)} sources, {valid.sum()} valid, "
             f"{len(blocks)} of {len(self.blocks)} blocks, {double.sum()} double rows at "
-            f"their edges removed, at most {most} iterations, {total['at_limit']} "
+            f"their edges removed, {(~covered).sum()} rows without coverage, at most {most} iterations, {total['at_limit']} "
             f"blocks at the limit; {(away > 0).sum()} valid sources with the PSF of "
             f"another pixel, up to {away.max(initial=0):.1f} px away"
         )
