@@ -355,8 +355,8 @@ def stamp_sizes(
     """
     Replace ``get_sizes`` of crowdsource_base during one fit; yields a list that holds the
     sizes of the last call. crowdsource calls it before it allocates stamps and matrix, so
-    a window that needs too much memory for them stops here. The function is put back in any case, but the change acts on
-    the whole process: never use it in threads.
+    a window that needs too much memory for them stops here. The function is put back in
+    any case, but the change acts on the whole process: never use it in threads.
 
     Parameters
     ----------
@@ -877,7 +877,8 @@ class TileFit:
         log.info(
             f"PSF fit of {self.tile.name}: {len(cat)} sources, {valid.sum()} valid, "
             f"{len(blocks)} of {len(self.blocks)} blocks, {double.sum()} double rows at "
-            f"their edges removed, {(~covered).sum()} rows without coverage, at most {most} iterations, {total['at_limit']} "
+            f"their edges removed, {(~covered).sum()} rows without coverage, "
+            f"at most {most} iterations, {total['at_limit']} "
             f"blocks at the limit; {(away > 0).sum()} valid sources with the PSF of "
             f"another pixel, up to {away.max(initial=0):.1f} px away"
         )

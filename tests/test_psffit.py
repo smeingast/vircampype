@@ -414,6 +414,15 @@ class TestTileFit(unittest.TestCase):
         with fit:  # and it can be used again
             self.assertEqual(dict(fit.run(divmod, {1: (1, 1)}, "test")), {1: (1, 0)})
 
+    def test_error_of_a_dead_process(self):
+        fit = self.tile.fit(2)
+        with self.assertRaisesRegex(PipelineError, "a worker process died"), fit:
+            list(fit.run(divmod, {1: (1, 1)}, "test"))
+            workers = list(fit._pool._processes.values())
+            fit._pool.submit(os._exit, 1)
+            list(fit.run(time.sleep, {1: (300,), 2: (300,)}, "test"))
+        self.assertFalse(any(p.is_alive() for p in workers))
+
     def test_error_while_a_block_sends_its_result(self):
         """Without an end of the half result the pool would wait for the rest."""
         fit = self.tile.fit(2)

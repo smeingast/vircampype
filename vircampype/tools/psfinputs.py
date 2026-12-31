@@ -102,12 +102,10 @@ def named_errors(where: str) -> Iterator[None]:
 
 @contextlib.contextmanager
 def replacing(path: str) -> Iterator[str]:
-    """Temporary name next to ``path`` to write to. The file is moved to ``path`` if all
+    """Temporary name next to ``path`` to write to, not that of another run. The file is moved to ``path`` if all
     went well, else removed; an older ``path`` stays then."""
     folder, name = os.path.split(path)
-    tmp = os.path.join(
-        folder, f"tmp_{uuid.uuid4().hex}_{name}"
-    )  # not that of another run
+    tmp = os.path.join(folder, f"tmp_{uuid.uuid4().hex}_{name}")
     try:
         yield tmp
         os.replace(tmp, path)
