@@ -6,7 +6,7 @@ psf.py and galconv.py. They are kept as upstream wrote them, do not reformat the
 
 Changes, all in crowdsource_base.py and each marked with a ``vircampype`` comment:
 
-- Patch 1 (``fit_im``, lines 1303-1305): the S/N that decides which sources are removed
+- Patch 1 (``fit_im``, lines 1306-1308): the S/N that decides which sources are removed
   between iterations uses the flux error of the unit PSF. Upstream computed it from the
   PSF times flux, so the number of removed sources depended on the image units.
 - Patch 2 (``build_sparse_matrix``, lines 479-480): sources found in the current
@@ -30,7 +30,11 @@ Changes, all in crowdsource_base.py and each marked with a ``vircampype`` commen
 - Patch 7 (``sky_im``, line 885): an image without 20 good pixels in any bin of the sky is
   an error. Upstream printed a line and took the median of the image, masked pixels
   included.
-- Imports (lines 22 and 1597): psf and galconv are imported from this package.
+- Patch 8 (``sky_im``, lines 888-889): the sky of a bin belongs to the center of its
+  pixels. Upstream placed it half a pixel farther.
+- Patch 9 (``fit_im``, lines 1158-1160): model and sky model of a region without a source
+  are 0. Upstream kept those of the last pass that had one.
+- Imports (lines 22 and 1600): psf and galconv are imported from this package.
 
 After an update of upstream, check again what vircampype replaces inside it:
 ``get_sizes``, exchanged during a fit in ``psffit.stamp_sizes``.
@@ -41,10 +45,10 @@ vendored (basisspline, util_efs).
 """
 
 UPSTREAM = "e648ee9b7a5d80701788efdbe88a58de8af72910"
-CSCOMMIT = f"{UPSTREAM[:7]}+7 patches"  # header card of the products
+CSCOMMIT = f"{UPSTREAM[:7]}+9 patches"  # header card of the products
 SHA256 = {
     "LICENSE": "c0548f0412ee2ca4aeb5fa4e56a798b76c93d5be09118e3c35baac696d414885",
-    "crowdsource_base.py": "8849a2fb6a790c448d189364d9be74ed4bf83ea74cac7a58cd9d5e98374df406",
+    "crowdsource_base.py": "6b8ac4d6245f60f670035a30bee5f028ef5e5161ea70b890948dbd3097ebbab8",
     "galconv.py": "c5404af327780247a082dd763be4143e5d60096a4eaf4b1301acc70533d1f580",
     "psf.py": "dc1cedc6fafb480aaf2249318bef5d1cc5fac4eead7c764260bc099ca82a3b26",
 }

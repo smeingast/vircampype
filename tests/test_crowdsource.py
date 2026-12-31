@@ -232,6 +232,27 @@ class TestPatches(unittest.TestCase):
         self.assertEqual((d < 5).sum(), 1)
         self.assertLess(d.min(), 0.05)
 
+    def test_patch_8_sky_of_a_gradient(self):
+        """Bins of 20 px, of 25 px and of both 20 and 21 px."""
+        for shape, npix in (((100, 100), 20), ((100, 100), 25), ((103, 105), 20)):
+            x, y = np.mgrid[: shape[0], : shape[1]]
+            image = (5 + 0.25 * x - 0.5 * y).astype("f4")
+            sky = cb.sky_im(image, npix=npix)
+            inside = np.s_[npix:-npix, npix:-npix]
+            np.testing.assert_allclose(sky[inside], image[inside], atol=1e-4)
+
+    def test_patch_9_no_source_left(self):
+        """A listed star where there is a hole: it goes, and its model with it."""
+        image = np.random.default_rng(1).normal(size=(200, 200))
+        image[95:106, 95:106] -= 100
+        listed = [np.array([100.0]), np.array([100.0]), np.zeros(1)]
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = cb.fit_im(
+                image.astype("f4"), GaussPSF(), blist=listed, threshold=20
+            )
+        self.assertEqual(len(result["stars"]), 0)
+        np.testing.assert_array_equal(result["model"][0], result["sky"][0])
+
 
 if __name__ == "__main__":
     unittest.main()

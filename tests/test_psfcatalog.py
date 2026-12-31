@@ -412,7 +412,7 @@ class TestCatalog(unittest.TestCase):
             expected |= {
                 "PSFWINGR": 240,
                 "ASTRFSRC": "GAIA",
-                "CSCOMMIT": "e648ee9+7 patches",
+                "CSCOMMIT": "e648ee9+9 patches",
             }
             expected |= {k: PHOTOMETRY[k] for k in ("PSF_FWHM", "ELLIPTIC", "PHOTSYS")}
             self.assertEqual({k: h[k] for k in expected}, expected)

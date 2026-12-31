@@ -885,8 +885,8 @@ def sky_im(im, weight=None, npix=20, order=1):
             raise ValueError(f"no bin of {npix:.0f} px has 20 good pixels for the sky")  # vircampype patch 7: upstream went on with the median of the image
     x = np.arange(im.shape[0])
     y = np.arange(im.shape[1])
-    xc = (xg[:-1]+xg[1:])/2.
-    yc = (yg[:-1]+yg[1:])/2.
+    xc = (xg[:-1]+xg[1:]-1)/2.  # vircampype patch 8: the center of the pixels of a bin; upstream was half a pixel off
+    yc = (yg[:-1]+yg[1:]-1)/2.  # vircampype patch 8
     from scipy.ndimage import map_coordinates
     xp = np.interp(x, xc, np.arange(len(xc), dtype='f4'))
     yp = np.interp(y, yc, np.arange(len(yc), dtype='f4'))
@@ -1155,6 +1155,9 @@ def fit_im(images, psfs, weights=None, dq=None, band_weights=None,
             # Sources in this subregion (shared positions across all bands)
             mbda = in_bounds(xa, ya, [bdxaf-0.5, bdxal-0.5], [bdyaf-0.5, bdyal-0.5])
             if not np.any(mbda): 
+                for b in range(B):  # vircampype patch 9: no source left; upstream kept the model of the last pass
+                    models[b][np.s_[bdxf:bdxl, bdyf:bdyl]] = 0  # vircampype patch 9
+                    mskys[b][np.s_[bdxf:bdxl, bdyf:bdyl]] = 0  # vircampype patch 9
                 continue
             mbd = in_bounds(xa, ya, [bdxf-0.5, bdxl-0.5], [bdyf-0.5, bdyl-0.5])
         
