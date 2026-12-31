@@ -91,6 +91,7 @@ STAMP_FAINT, STAMP_BRIGHT, STAMP_SAT = 19, 59, STAMP_MAX  # px
 SAT_MOVE = 3.0  # px, a saturated star stays this close to the center of its pixels
 PEAK_BRIGHT = 100.0  # significance of the peak pixel above which a star is bright
 DEBLEND_RADIUS = 12.0  # px around the masks of saturated stars, peaks are not split
+SKY_RADIUS = 60  # px around them that are no blank sky; the larger of the two zones
 SUPPORT_MIN = 0.8  # share of the PSF on usable pixels of a VALID source
 SHAPES = ("FWHM", "ELLIPTICITY")  # px, 1 - b/a; see source_shapes
 SHAPE_WEIGHT = 1.5  # sigma of the weight of the moments / sigma of the tile PSF
@@ -179,11 +180,16 @@ class Window:
     sigma: np.ndarray
     weight: np.ndarray
     good: np.ndarray  # pixels that enter the fit
-    sat: np.ndarray  # pixels of saturated stars, see _saturated
+    to_sat: np.ndarray  # px to the masks of saturated stars, see _to_saturated
     catalog: np.ndarray  # x, y in the window (2, n)
     flux_max: np.ndarray
     satstars: np.ndarray  # numbers of the saturated stars with their center here
     start: np.ndarray  # x, y of these in the window (2, n)
+
+    @property
+    def sat(self) -> np.ndarray:
+        """Pixels of saturated stars."""
+        return self.to_sat == 0
 
     def isig(self, k_sigma: float = 1.0) -> np.ndarray:
         """1 / noise as crowdsource wants it, 0 on masked pixels."""
@@ -205,14 +211,21 @@ def _init_worker(tile: _Tile) -> None:
     _load(tile)
 
 
-def _saturated(b: Block, pixels: np.ndarray) -> np.ndarray:
-    """Mask of the saturated stars in a window: their pixels (row, column on the tile),
-    grown by one pixel, also from outside the window."""
-    rows, columns = pixels - np.array([[b.y0 - 1], [b.x0 - 1]])
-    here = (rows >= 0) & (rows < SIZE + 2) & (columns >= 0) & (columns < SIZE + 2)
-    sat = np.zeros((SIZE + 2, SIZE + 2), bool)
-    sat[rows[here], columns[here]] = True
-    return ndimage.binary_dilation(sat, np.ones((3, 3)))[1:-1, 1:-1]
+def _to_saturated(b: Block, pixels: np.ndarray) -> np.ndarray:
+    """Distance (px) of the pixels of a window to the masks of the saturated stars, 0 on
+    them. A mask is the pixels of a star (row, column on the tile), grown by one pixel.
+    Right up to SKY_RADIUS, also next to a star outside the window."""
+    edge = SKY_RADIUS + 1
+    size = SIZE + 2 * edge
+    rows, columns = pixels - np.array([[b.y0 - edge], [b.x0 - edge]])
+    here = (rows >= 0) & (rows < size) & (columns >= 0) & (columns < size)
+    if not here.any():
+        return np.full((SIZE, SIZE), np.inf, "f4")
+    free = np.ones((size, size), bool)
+    free[rows[here], columns[here]] = False
+    free = ndimage.binary_erosion(free, np.ones((3, 3)), border_value=1)
+    away = ndimage.distance_transform_edt(free)
+    return away[edge:-edge, edge:-edge].astype("f4")
 
 
 def read_window(b: Block) -> Window:
@@ -228,9 +241,9 @@ def read_window(b: Block) -> Window:
     sigma = detection_arrays(image, weight, m, q, tile.sigfac)[1].astype("f4")
     if not np.isfinite(sigma[np.isfinite(image) & (weight > 0)]).all():
         raise PipelineValueError(f"{where}: noise not finite")
-    sat = _saturated(b, tile.pixels)
+    to_sat = _to_saturated(b, tile.pixels)
     good = np.isfinite(image) & np.isfinite(sigma) & (sigma < SIGMA_BAD)
-    good &= (weight > 0) & ~sat
+    good &= (weight > 0) & (to_sat > 0)
     if (sigma[good] <= 0).any():
         raise PipelineValueError(f"{where}: noise <= 0 on good pixels")
 
@@ -248,7 +261,7 @@ def read_window(b: Block) -> Window:
         sigma=sigma,
         weight=weight,
         good=good,
-        sat=sat,
+        to_sat=to_sat,
         catalog=catalog,
         flux_max=tile.flux_max[ok],
         satstars=np.flatnonzero(on),
@@ -281,15 +294,13 @@ def window_psf(b: Block, win: Window) -> StackPSF:
 
 def _blank_sky(win: Window, fwhm: float) -> np.ndarray:
     """Pixels away from the sources of the full catalog (2.5 FWHM + 4 px per magnitude
-    above a 20 sigma peak, at most 60 px) and 60 px from saturated stars."""
+    above a 20 sigma peak, at most 60 px) and from saturated stars."""
     (x, y), shape = win.catalog, win.image.shape
     ix = np.clip(np.rint(x).astype(int), 0, shape[1] - 1)
     iy = np.clip(np.rint(y).astype(int), 0, shape[0] - 1)
     snr = np.maximum(win.flux_max / win.sigma[iy, ix], 1e-6)
     r = np.minimum(2.5 * fwhm + np.maximum(0, 10 * np.log10(snr / 20)), 60)
-    mask = ~win.good
-    if win.sat.any():
-        mask |= ndimage.distance_transform_edt(~win.sat) <= 60
+    mask = ~win.good | (win.to_sat <= SKY_RADIUS)
     for a, b, c in zip(x, y, r):
         k = int(np.ceil(c)) + 1
         ya, yb = max(0, int(b) - k), min(shape[0], int(b) + k + 1)
@@ -523,9 +534,7 @@ def fit_window(
     """(sources, model, sky, numbers for the log) of a whole window."""
     w = win.isig(k_sigma)
     dq = np.zeros(win.image.shape, dtype="u4")
-    if win.sat.any():
-        near = ndimage.distance_transform_edt(~win.sat) <= DEBLEND_RADIUS
-        dq[near] = cb.nodeblend_maskbit
+    dq[win.to_sat <= DEBLEND_RADIUS] = cb.nodeblend_maskbit
     dq |= np.uint32(cb.sharp_maskbit)
     blist = None
     if len(win.satstars):  # rows, columns
@@ -556,7 +565,7 @@ def fit_window(
     if not (np.isfinite(model).all() and np.isfinite(sky).all()):
         raise PipelineValueError(f"{win.where}: model or sky not finite")
     numbers = {
-        "iterations": len(res["iter_history"]) + 1,
+        "iterations": res["passes"],
         "at_limit": int(not res["iter_history"][-1]["converged"]),
     }
     return _catalog(b, win, stars, sizes, w, psf), model, sky, numbers
@@ -857,11 +866,13 @@ class TileFit:
             f"another pixel, up to {away.max(initial=0):.1f} px away"
         )
         where = ", ".join(
-            f"({x:.0f}, {y:.0f})" for x, y in self.tile.records[:, lost].T
+            f"({x:.0f}, {y:.0f})" for x, y in self.tile.records[:, lost[:20]].T
         )
+        where += ", ..." if len(lost) > 20 else ""
         log.info(
             f"{(star >= 0).sum()} saturated stars; {len(lost)} without a row, because their "
-            f"flux is not positive or their block has no good pixels: {where or 'none'}"
+            f"flux is not positive, the fit puts them on a brighter one or their block has "
+            f"no good pixels: {where or 'none'}"
         )
         return cat
 

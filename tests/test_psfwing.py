@@ -227,6 +227,17 @@ class TestSaturatedRecords(unittest.TestCase):
         self.assertEqual(self.records("+++", "+ +")[0], [])
         self.assertEqual(self.records("X  ", "   ", "  X")[0], [(0, 0), (2, 2)])
 
+    def test_same_stars_from_any_type_of_image(self):
+        """The pixel is above the level only in double precision."""
+        image = np.array([[90.0, 50.000001]])
+        for dtype in ("f4", "f8", ">f8"):
+            records, pixels = saturated_records(
+                np.array([[1, 0]]), image.astype(dtype), 100.0
+            )
+            with self.subTest(dtype=dtype):
+                self.assertEqual(records["NPIX"].tolist(), [1])
+                self.assertEqual(pixels.dtype, np.dtype("i4"))
+
     def test_center_without_the_arm(self):
         disk = np.hypot(*np.mgrid[-12:13, -12:13]) <= 12
         area = np.zeros((60, 120), bool)
@@ -330,6 +341,21 @@ class TestMeasureWings(unittest.TestCase):
         table.write(path, overwrite=True)
         psfwing._add_magnitudes(records, pixels, header, path, "Hmag")
         np.testing.assert_array_equal(records["MAG"], [8, np.nan])
+        # a star outside the tile cannot be the one of a region at its edge
+        satmap[:] = 0
+        satmap[300, 0] = satmap[0, 300] = satmap[-1, 400] = satmap[400, -1] = 1
+        records, pixels = saturated_records(satmap, satmap, 100.0)
+        ny, nx = SHAPE
+        x = np.array([-1.0, 0.0, 300.0, 400.0, nx])
+        y = np.array([300.0, 301.0, -1.0, ny, 400.0])
+        ra, dec = WCS(header).all_pix2world(x, y, 0)
+        table = Table({"RAJ2000": ra, "DEJ2000": dec, "Hmag": [3.0, 9, 3, 3, 3]})
+        table.write(path, overwrite=True)
+        psfwing._add_magnitudes(records, pixels, header, path, "Hmag")
+        found = dict(zip(records["x"], records["MAG"]))
+        self.assertEqual(found.pop(0), 9)
+        self.assertEqual(len(found), 3)
+        self.assertTrue(np.isnan(list(found.values())).all())
         none, no_pixels = saturated_records(satmap * 0, satmap, 100.0)
         psfwing._add_magnitudes(none, no_pixels, header, path, "Hmag")
         self.assertEqual((len(none), none.colnames), (0, ["x", "y", "NPIX", "MAG"]))
@@ -350,6 +376,27 @@ class TestMeasureWings(unittest.TestCase):
         everything = psfwing._read_field(self.inputs, self.path_2mass)
         found = psfwing._measure_profiles(everything)
         self.assertTrue((np.hypot(found["x"] - x, found["y"] - y) < 250).any())
+
+    def test_record_next_to_a_star(self):
+        """A record without a magnitude keeps every star near it out of the law, at any
+        distance from it; only its own record does not count for a saturated star."""
+        field = psfwing._read_field(self.inputs, self.path_2mass)
+
+        def stars(x=None, y=None):
+            sat = field.sat.copy()
+            if x is not None:
+                sat.add_row((x, y, 1, np.nan))
+            d = psfwing._measure_profiles(replace(field, sat=sat))
+            return {(k, *xy) for k, *xy in zip(d["sample"], d["x"], d["y"])}
+
+        everything = stars()
+        self.assertEqual({k for k, *_ in everything}, {0, 1, 2})
+        for sample, radius in ((0, 250), (1, 260), (2, 420)):
+            x, y = min(s for s in everything if s[0] == sample)[1:]
+            for d in (0, 2, 5, 6, radius - 1, radius + 1):
+                with self.subTest(sample=sample, d=d):
+                    found = (sample, x, y) in stars(x, y - d)
+                    self.assertEqual(found, d > radius)
 
     def test_pixels_of_the_profiles(self):
         field = psfwing._read_field(self.inputs, self.path_2mass)

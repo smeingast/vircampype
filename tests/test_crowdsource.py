@@ -217,27 +217,83 @@ class TestPatches(unittest.TestCase):
         np.testing.assert_allclose(small["flux"] / 0.005, one["flux"], rtol=1e-3)
 
     def test_patch_10_no_positive_flux_in_the_last_pass(self):
-        """The star goes, and the pass is done again: no negative light in the model."""
+        """The star goes, and the pass is done again. Nothing of it is left: model, sky and
+        the other stars do not depend on how negative it was."""
+        original, results = cb.fit_once, []
+
+        def fit_once(ims, x, y, psfs, **kwargs):
+            calls.append(len(x))
+            (flux, *rest), (model,), sky = original(ims, x, y, psfs, **kwargs)
+            if len(calls) == 5:
+                stamp = [[psfs[0][0][-1]]]  # the star of the list comes last
+                change = np.array([last - flux[-1]], "f4")
+                model = model + cb.build_model(
+                    x[-1:], y[-1:], change, *model.shape, psflist=stamp
+                )
+                flux[-1] = last
+            return (flux, *rest), [model], sky
+
+        for last in (-1e-3, -1e5):
+            calls = []
+            with mock.patch.object(cb, "fit_once", fit_once):
+                results.append(self.masked_star((95.0, 86.5))[0])
+            self.assertEqual(calls, [3] * 5 + [2])
+        for result in results:
+            self.assertEqual(result["stars"]["listed"].tolist(), [-1, -1])
+            light = result["model"][0] - result["sky"][0]
+            self.assertEqual(light[93, 88], 0)
+            self.assertGreater(light.max(), 10)
+        a, b = results
+        np.testing.assert_allclose(b["sky"][0], a["sky"][0], atol=0.01)
+        np.testing.assert_allclose(b["model"][0], a["model"][0], atol=0.01)
+        np.testing.assert_allclose(b["stars"]["flux"], a["stars"]["flux"], rtol=1e-3)
+        self.assertEqual([a["passes"], b["passes"]], [6, 6])
+
+    def close(self, listed, flux=(), **kwargs) -> np.ndarray:
+        """Stars of an image with one star at (50, 50), with the fluxes of the last ones of
+        the first pass replaced by ``flux``; they do not move in it."""
+        image = np.random.default_rng(1).normal(size=(200, 200))
+        image[41:60, 41:60] += 1e4 * GaussPSF()(50, 50, stampsz=19)
         original, calls = cb.fit_once, []
 
         def fit_once(ims, x, y, *args, **kwargs):
             calls.append(len(x))
-            (flux, *rest), model, sky = original(ims, x, y, *args, **kwargs)
-            if len(calls) == 5:
-                flux[-1] = -1e6  # the star of the list comes last
-            return (flux, *rest), model, sky
+            result = original(ims, x, y, *args, **kwargs)
+            if len(calls) == 1 and flux:
+                result[0][0][len(x) - len(flux) : len(x)] = flux
+                result[0][0][3 * len(x) - 2 * len(flux) :] = 0  # dx, dy
+            return result
 
-        with mock.patch.object(cb, "fit_once", fit_once):
-            result, center = self.masked_star((95.0, 86.5))
-        self.assertEqual(calls, [3] * 5 + [2])
-        self.assertEqual(result["stars"]["listed"].tolist(), [-1, -1])
-        light = result["model"][0] - result["sky"][0]
-        self.assertEqual(light[round(center[0]), round(center[1])], 0)
-        self.assertGreater(light.max(), 10)
+        blist = [np.array(c, float) for c in zip(*listed)]
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            mock.patch.object(cb, "fit_once", fit_once),
+        ):
+            stars = cb.fit_im(image.astype("f4"), GaussPSF(), blist=blist, **kwargs)
+        stars = stars["stars"]
+        return stars[np.hypot(stars["x"] - 50, stars["y"] - 50) < 2]
+
+    def test_patch_10_listed_star_at_a_peak(self):
+        """Only the listed star stays, also with little flux, but not with none. One pass
+        with a search for peaks: a peak that is lost there does not come back."""
+        for flux, listed in ((5.0, 0), (-1.0, -1)):
+            with self.subTest(flux=flux):
+                stars = self.close([(50.0, 50.3)], flux=(flux,), maxiter=1)
+                self.assertEqual(stars["listed"].tolist(), [listed])
+                self.assertGreater(stars["flux"][0], 8000)
+
+    def test_patch_10_two_listed_stars_at_one_place(self):
+        """The one with more flux stays, at the same flux the first."""
+        (star,) = self.close([(50.0, 50.6), (50.4, 49.8)])
+        self.assertGreaterEqual(star["listed"], 0)
+        self.assertAlmostEqual(star["flux"] / 1e4, 1, delta=0.02)
+        for flux, first in (((3, 2), 0), ((2, 3), 1), ((2, 2), 0), ((-1, 2), 1)):
+            with self.subTest(flux=flux):
+                stars = self.close([(50.0, 50.3)] * 2, flux, maxiter=1)
+                self.assertEqual(stars["listed"].tolist(), [first])
 
     def test_patch_10_listed_star_is_known_by_its_row(self):
-        """Not by its position: the peak 3 px from a listed star is another source. A
-        listed star wins against any source within 1 px, and its flux must be positive."""
+        """Not by its position: the peak 3 px from a listed star is another source."""
         image = np.random.default_rng(1).normal(size=(200, 200))
         image[50 - 9 : 50 + 10, 50 - 9 : 50 + 10] += 1e4 * GaussPSF()(
             50, 50, stampsz=19
@@ -254,13 +310,11 @@ class TestPatches(unittest.TestCase):
         with (
             contextlib.redirect_stdout(io.StringIO()),
             mock.patch.object(cb, "get_sizes", get_sizes),
-            mock.patch.object(cb, "cull_near", wraps=cb.cull_near) as cull,
         ):
             stars = cb.fit_im(image.astype("f4"), GaussPSF(), blist=listed)["stars"]
         x, on = sizes[0]
         self.assertEqual(x[-3:], np.float32(listed[0]).tolist())
         self.assertEqual(on, [False] * (len(x) - 3) + [True] * 3)
-        self.assertEqual(np.isinf(cull.call_args_list[0].args[2]).tolist(), on)
         self.assertIn(0, stars["listed"])
         self.assertNotIn(1, stars["listed"])  # a hole
         near = np.hypot(stars["x"] - 50, stars["y"] - 50) < 1

@@ -173,6 +173,7 @@ def saturated_records(
     """
     box = np.ones((3, 3), bool)
     marked = satmap > 0
+    image = np.asarray(image, "f4")  # the same stars whatever the caller has read
     bright = np.isfinite(image) & (image > SAT_LEVEL * saturate)
     groups, _ = ndimage.label(marked | bright, box)
     slices, filled = ndimage.find_objects(groups), np.zeros(marked.shape, bool)
@@ -184,7 +185,7 @@ def saturated_records(
     centers = np.empty((n, 2))
     for k, sl in enumerate(ndimage.find_objects(regions)):
         centers[k] = np.add(_center(regions[sl] == k + 1), [s.start for s in sl])
-    pixels = np.array(np.nonzero(regions))
+    pixels = np.array(np.nonzero(regions), "i4")
     pixels = np.vstack([pixels, regions[tuple(pixels)] - 1])
     records = Table({"x": centers[:, 1], "y": centers[:, 0]})
     records["NPIX"] = np.bincount(pixels[2], minlength=n)
@@ -198,8 +199,8 @@ def _add_magnitudes(
     path_2mass: str,
     column: str,
 ) -> None:
-    """MAG: ``column`` of the brightest 2MASS star on the pixels of a record or next to
-    them, else NaN."""
+    """MAG: ``column`` of the brightest 2MASS star of the tile on the pixels of a record
+    or next to them, else NaN."""
     with named_errors(path_2mass):
         ref = fits.getdata(path_2mass, 1)
         ra, dec, mag = (
@@ -212,12 +213,15 @@ def _add_magnitudes(
         x, y = WCS(header).all_world2pix(ra, dec, 0)
     ok = np.isfinite(x) & np.isfinite(y) & np.isfinite(mag)  # NaN far from the tile
     x, y, mag = np.rint(x[ok]), np.rint(y[ok]), mag[ok]
+    ok = (x >= 0) & (x < header["NAXIS1"]) & (y >= 0) & (y < header["NAXIS2"])
+    x, y, mag = x[ok], y[ok], mag[ok]
     best = np.full(len(records), np.inf)
     if len(best):
         # pixels at most 1 from that of the star in x and y
         near = cKDTree(np.c_[x, y]).query_ball_point(pixels[1::-1].T, 1, p=np.inf)
         for k, stars in zip(pixels[2], near):
-            best[k] = mag[stars].min(initial=best[k])
+            if stars:
+                best[k] = mag[stars].min(initial=best[k])
     records["MAG"] = np.where(np.isfinite(best), best, np.nan)
 
 
@@ -313,10 +317,15 @@ def _measure_profiles(t: _Field) -> dict[str, np.ndarray]:
     tree = cKDTree(np.c_[t.x, t.y])
     rows: list[tuple] = []
 
-    def isolated(xx: float, yy: float, faint: float, radius: float, own: float) -> bool:
-        """No saturated star brighter than ``faint``, or of unknown magnitude, near."""
-        d = np.hypot(sx - xx, sy - yy)
-        return not ((d < radius) & (d > own) & ~(mag >= faint)).any()
+    def isolated(
+        xx: float, yy: float, faint: float, radius: float, own: int | None = None
+    ) -> bool:
+        """No saturated star brighter than ``faint``, or of unknown magnitude, near;
+        ``own`` is the number of the star itself if it is saturated."""
+        near = (np.hypot(sx - xx, sy - yy) < radius) & ~(mag >= faint)
+        if own is not None:
+            near[own] = False
+        return not near.any()
 
     good = np.isin(t.flags, [0, 2]) & (fmax > 0.2 * t.saturate)
     good &= (fmax < 0.75 * t.saturate) & (t.ellipticity < 0.15)
@@ -329,7 +338,7 @@ def _measure_profiles(t: _Field) -> dict[str, np.ndarray]:
             for j in tree.query_ball_point((t.x[i], t.y[i]), 14)
             if j != i and fmax[j] > 0.02 * fmax[i]
         ]
-        if near or not isolated(t.x[i], t.y[i], 10.5, 250, 0):
+        if near or not isolated(t.x[i], t.y[i], 10.5, 250):
             continue
         p = _profile(t, tree, t.x[i], t.y[i], HALF_NEAR, 5, 0.02)
         if p is not None:
@@ -337,15 +346,16 @@ def _measure_profiles(t: _Field) -> dict[str, np.ndarray]:
             n += 1
         if n == N_UNSAT:
             break
-    for xx, yy, m, npix in zip(sx, sy, mag, np.asarray(t.sat["NPIX"], dtype=float)):
+    npixels = np.asarray(t.sat["NPIX"], dtype=float)
+    for k, (xx, yy, m, npix) in enumerate(zip(sx, sy, mag, npixels)):
         if not m < 11.5:
             continue
         own = 14 + np.sqrt(npix)
-        if isolated(xx, yy, m + 2, 260, 5):
+        if isolated(xx, yy, m + 2, 260, k):
             p = _profile(t, tree, xx, yy, HALF_NEAR, own, 0.02)
             if p is not None:
                 rows.append((1, xx, yy, m, npix, *p))
-        if m < 7.5 and isolated(xx, yy, m + 1.5, 420, 5):
+        if m < 7.5 and isolated(xx, yy, m + 1.5, 420, k):
             p = _profile(t, tree, xx, yy, HALF_FAR, own, 0.3)
             if p is not None:
                 rows.append((2, xx, yy, m, npix, *p))

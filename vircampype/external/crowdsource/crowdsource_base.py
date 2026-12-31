@@ -1229,6 +1229,9 @@ def fit_im(images, psfs, weights=None, dq=None, band_weights=None,
         if titer == lastiter:
             gone = (listed >= 0) & ~np.any(flux[:B*N].reshape(B, N) > 0, axis=0)  # vircampype patch 10
             if np.any(gone):  # vircampype patch 10: without these, the last pass again
+                for b in range(B):  # vircampype patch 10: nor their light in the model, the sky is measured on image - model
+                    psfgone = build_psf_list(xa[gone], ya[gone], psfs[b], sz_b[b][gone], psfderiv=False)  # vircampype patch 10
+                    models[b] -= build_model(xa[gone], ya[gone], flux[b*N:(b+1)*N][gone], *shape, psflist=psfgone)  # vircampype patch 10
                 xa, ya, passno, listed = (c[~gone] for c in (xa, ya, passno, listed))  # vircampype patch 10
                 guessflux = flux[:B*N].reshape(B, N)[:, ~gone].ravel()  # vircampype patch 10
                 lastiter += 1  # vircampype patch 10
@@ -1324,7 +1327,11 @@ def fit_im(images, psfs, weights=None, dq=None, band_weights=None,
         bright_joint = snr_joint > threshold*3/5.
         # the stamp of a listed star can be masked, its S/N means nothing
         brightenough = np.where(on, np.any(guessflux_b > 0, axis=0), bright_joint)  # vircampype patch 10: upstream kept every source with a flux above 1e5, which depends on the image units
-        isolatedenough = cull_near(xa, ya, np.where(on, np.inf, snr_joint))  # vircampype patch 10
+        star = on & brightenough  # vircampype patch 10
+        isolatedenough = cull_near(xa, ya, np.where(star, np.inf, snr_joint))  # vircampype patch 10
+        star = np.flatnonzero(star)  # vircampype patch 10: of two listed stars the one with more flux stays, then the first of the list
+        star = star[np.lexsort((-listed[star], np.max(guessflux_b[:, star], axis=0)))]  # vircampype patch 10
+        isolatedenough[star] &= cull_near(xa[star], ya[star], np.arange(len(star)))  # vircampype patch 10
         # print("removed close:", np.sum(~isolatedenough), "removed faint:", np.sum(~brightenough & isolatedenough))
             
         keep = brightenough & isolatedenough
@@ -1400,6 +1407,7 @@ def fit_im(images, psfs, weights=None, dq=None, band_weights=None,
     "sky":   [skys[b] + mskys[b] for b in range(B)],
     "psfs": psfs,
     "iter_history": iter_history,
+    "passes": titer + 1,  # vircampype patch 10: with the repeated ones
     }
     return result
     
@@ -1745,23 +1753,6 @@ def match_xy(x1, y1, x2, y2, neighbors=1):
     dist = dist
     m = m1 < len(x1)  # possible if fewer than neighbors elements in x1.
     return m1[m], m2[m], dist[m]
-
-
-def add_bright_stars(xa, ya, blist, im):
-    xout = []
-    yout = []
-    for x, y, mag in zip(*blist):
-        if ((x < -0.499) or (x > im.shape[0]-0.501) or
-            (y < -0.499) or (y > im.shape[1]-0.501)):
-            continue
-        if len(xa) > 0:
-            mindist2 = np.min((x-xa)**2 + (y-ya)**2)
-        else:
-            mindist2 = 9999
-        if mindist2 > 5**2:
-            xout.append(x)
-            yout.append(y)
-    return (np.array(xout, dtype='f4'), np.array(yout, dtype='f4'))
 
 
 # This is almost entirely deprecated for the psf.py module... go look there.

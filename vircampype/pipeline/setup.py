@@ -38,7 +38,7 @@ class Setup:
     n_jobs: int = -2  # Parallel jobs: 0=all cores, -1=all-1, -2=all-2, >0=exact
     n_jobs_basic: int = 2  # Parallel jobs for basic processing steps
     n_jobs_sex: int = 5  # Parallel jobs for SExtractor runs
-    n_jobs_psf: int = 5  # Parallel PSF fits, 1-2 GB each, 7 GB in crowded fields
+    n_jobs_psf: int = 5  # Parallel PSF fits, 1-2 GB each, up to 13 GB in crowded fields
     n_jobs_scamp: int | None = None  # Parallel jobs for SCAMP (None = n_jobs)
     n_jobs_swarp: int | None = None  # Parallel jobs for SWarp (None = n_jobs)
     max_scamp_running: int = 2  # SCAMP processes allowed at once on this machine

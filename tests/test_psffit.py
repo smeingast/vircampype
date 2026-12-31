@@ -13,6 +13,7 @@ from multiprocessing.connection import Connection
 from unittest import mock
 
 import numpy as np
+from astropy.coordinates import SkyCoord
 from astropy.io import fits
 from astropy.table import Table
 from scipy import ndimage
@@ -25,6 +26,7 @@ from vircampype.pipeline.errors import (
 )
 from vircampype.tools import psffit, psfmix
 from vircampype.tools.detection import build_background
+from vircampype.tools.miscellaneous import skycoord2visionsid
 from vircampype.tools.psffit import SIZE, TileFit, make_blocks, read_window, window_psf
 from vircampype.tools.psfinputs import PsfInputs, stack_hdus
 from vircampype.tools.psfmix import write_mix
@@ -494,7 +496,7 @@ class TestTileFit(unittest.TestCase):
         win = read_window(block)
         win.image = win.background.copy()
         win.good = win.weight > 0
-        win.sat = np.zeros(win.good.shape, bool)
+        win.to_sat = np.full(win.good.shape, np.inf)
         win.satstars, win.start = np.zeros(0, int), np.zeros((2, 0))
         return block, win
 
@@ -569,8 +571,91 @@ class TestTileFit(unittest.TestCase):
         full = ndimage.binary_dilation(full, np.ones((3, 3)))
         for b in blocks:
             window = np.s_[b.y0 : b.y0 + SIZE, b.x0 : b.x0 + SIZE]
-            np.testing.assert_array_equal(psffit._saturated(b, pixels), full[window])
-        self.assertFalse(psffit._saturated(blocks[0], np.zeros((2, 0), int)).any())
+            sat = psffit._to_saturated(b, pixels) == 0
+            np.testing.assert_array_equal(sat, full[window])
+        none = psffit._to_saturated(blocks[0], np.zeros((2, 0), int))
+        self.assertTrue((none == np.inf).all())
+
+    def test_zones_around_a_star_outside_the_window(self):
+        """Sky and deblend zone are distances to the grown mask, inside the window or not."""
+        fit = self.in_process()
+        x, y = np.meshgrid(np.arange(SIZE), np.arange(SIZE))
+
+        def zones(row, column):
+            psffit._TILE[0] = replace(fit.tile, pixels=np.array([[row], [column]]))
+            win = read_window(fit.blocks[0])
+            stop = mock.patch.object(cb, "fit_im", side_effect=InterruptedError)
+            with stop as solver, self.assertRaises(InterruptedError):
+                psffit.fit_window(fit.blocks[0], win, None, 1.0)
+            whole = solver.call_args.kwargs["dq"] & cb.nodeblend_maskbit > 0
+            return win.sat, whole, psffit._blank_sky(win, fit.tile.fwhm)
+
+        _, split, blank = zones(-9999, -9999)
+        self.assertFalse(split.any())
+        # one pixel at the last column, 1, 2, 30, 61 and 62 px outside
+        for column in np.array([0, 1, 2, 30, 61, 62]) + SIZE - 1:
+            away = np.hypot(
+                np.maximum(column - 1 - x, 0), np.maximum(np.abs(y - 500) - 1, 0)
+            )
+            sat, whole, sky = zones(500, column)
+            with self.subTest(column=column):
+                np.testing.assert_array_equal(sat, away == 0)
+                np.testing.assert_array_equal(whole, away <= 12)
+                np.testing.assert_array_equal(sky, blank & (away > 60))
+        self.assertGreater((blank & ~zones(500, SIZE + 1)[2]).sum(), 500)
+
+    def test_two_records_of_one_star(self):
+        """A ring with a gap and a pixel in it: two records, and the fit puts both on the
+        star. One row, so that every ID is unique; the log names the other."""
+        satmap = np.zeros((SIZE, SIZE))
+        satmap[597:604, 297:304] = 1
+        satmap[598:603, 298:303] = satmap[600, 303] = 0
+        satmap[600, 300] = 1
+        fit = self.records(satmap, "split")
+        self.assertEqual(fit.tile.records.shape, (2, 2))
+        block, win = fit.blocks[0], read_window(fit.blocks[0])
+        self.assertTrue(win.sat[596:605, 296:305].all())
+        win.image = win.background.copy()
+        light = np.zeros((SIZE + 400, SIZE + 400), "f4")
+        light[601:1000, 301:700] = 1e6 * window_psf(block, win)(600.2, 300.3, 399)
+        win.image += light[200:-200, 200:-200]
+        with mock.patch.object(psffit, "read_window", return_value=win):
+            result = psffit._fit_block(block, 1.0)
+        with (
+            mock.patch.object(fit, "run", return_value=iter([(0, result)])),
+            self.assertLogs("vircampype.tools.psffit", "INFO") as logs,
+        ):
+            cat = fit.fit(1.0, [block], self.tile.path("split.images.fits"))
+        ids = skycoord2visionsid(SkyCoord(cat["RA"], cat["DEC"], unit="deg"))
+        self.assertEqual(len(set(ids)), len(cat))
+        (row,) = cat[cat["SATSTAR"] >= 0]
+        self.assertAlmostEqual(row["X_TILE"], 300.3, delta=0.05)
+        self.assertAlmostEqual(row["Y_TILE"], 600.2, delta=0.05)
+        self.assertAlmostEqual(row["FLUX"] / 1e6, 1, delta=0.03)
+        self.assertIn("1 saturated stars; 1 without a row", logs.output[-1])
+        self.assertIn("(300, 600)", logs.output[-1])
+
+    def test_repeated_last_pass_is_counted(self):
+        block, win = self.window()
+        psf = window_psf(block, win)
+        self.star(win, psf)
+        win.satstars, win.start = np.arange(1), np.array([[700.0], [300.0]])
+        win.image[290:311, 690:711] += 20  # light, so that the record stays until then
+        original, calls = cb.fit_once, []
+
+        def fit_once(ims, x, y, *args, **kwargs):
+            calls.append(len(x))
+            result = original(ims, x, y, *args, **kwargs)
+            if len(calls) == 5:
+                k = np.argmin(np.hypot(x - 300, y - 700))
+                result[0][0][k] = -1
+            return result
+
+        with mock.patch.object(cb, "fit_once", fit_once):
+            cat, *_, numbers = psffit.fit_window(block, win, psf, 1.0)
+        self.assertEqual(calls[5:], [calls[4] - 1])
+        self.assertEqual(numbers["iterations"], 6)
+        self.assertNotIn(0, cat["SATSTAR"])
 
     def test_bright_pixels_alone_are_not_masked(self):
         """Good pixels may be above SATURATE of the tile."""
@@ -606,13 +691,15 @@ class TestTileFit(unittest.TestCase):
         blocks = fit.blocks[:2]
         self.assertEqual([b.cx0 for b in blocks], [0, 1024])
 
-        def rows(x, star):
-            """What fit_window returns, a source at ``x`` in block 0 and in block 1."""
+        def rows(x, star, near=()):
+            """The catalog when fit_window returns a source at ``x`` in block 0 and in
+            block 1, and in both a normal star at each of ``near``."""
             found = []
             for b, at in zip(blocks, x):
-                cat = full[:1].copy()
-                cat["X_TILE"], cat["Y_TILE"], cat["BLOCK"] = at, 100.0, b.number
-                cat["SATSTAR"], cat["VALID"] = star, star < 0
+                cat = full[np.zeros(1 + len(near), int)]
+                cat["X_TILE"], cat["Y_TILE"] = [at, *near], 100.0
+                cat["BLOCK"], cat["SATSTAR"] = b.number, [star] + [-1] * len(near)
+                cat["VALID"] = cat["SATSTAR"] < 0
                 found.append((cat, *np.zeros((2, SIZE, SIZE), "f4"), dict(numbers)))
             with mock.patch.object(psffit, "fit_window", side_effect=found):
                 result = [(b.number, psffit._fit_block(b, 1.0)) for b in blocks]
@@ -633,6 +720,14 @@ class TestTileFit(unittest.TestCase):
         ):
             with self.subTest(x=x):
                 self.assertEqual(rows(x, 0), [(0, x[0])])
+        # a normal star next to it, which is VALID and in the other block, stays too, and
+        # does not take the row of the record
+        self.assertEqual(
+            rows((1023.3, 1023.3), 0, [1023.6]), [(0, 1023.3), (1, 1023.6)]
+        )
+        self.assertEqual(
+            rows((1023.7, 1023.7), 0, [1023.4]), [(0, 1023.7), (0, 1023.4)]
+        )
         # a normal star that both blocks put into the other one is lost
         self.assertEqual(rows((1023.7, 1023.3), -1), [])
         self.assertEqual(rows((1023.3, 1023.7), -1), [(0, 1023.3)])  # one of two
@@ -657,6 +752,16 @@ class TestTileFit(unittest.TestCase):
             fit.fit(1.0, [block], self.tile.path("lost.images.fits"))
         self.assertIn("1 saturated stars; 1 without a row", logs.output[-1])
         self.assertIn("(501, 301)", logs.output[-1])
+        # of many the first 20
+        fit.tile = replace(fit.tile, records=np.tile(fit.tile.records, 15))
+        with (
+            mock.patch.object(fit, "run", return_value=iter([(0, result)])),
+            self.assertLogs("vircampype.tools.psffit", "INFO") as logs,
+        ):
+            fit.fit(1.0, [block], self.tile.path("lost.images.fits"))
+        self.assertIn("29 without a row", logs.output[-1])
+        self.assertEqual(logs.output[-1].count("("), 20)
+        self.assertTrue(logs.output[-1].endswith(", ..."))
 
     def test_more_memory_than_the_limit(self):
         """An error before anything is allocated, also if only one source is left after

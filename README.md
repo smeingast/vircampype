@@ -222,7 +222,7 @@ loaders warn and ignore them for compatibility with existing configurations.
 | `build_pawprints` | `false` | Build one single-exposure pawprint product per raw exposure (`products/pawprints/<name>_NN.pawprint.fits`, ESO SCIENCE.MEFIMAGE, with its weight map and source list) from the resampled pawprints. The pawprint catalogs, their photometric calibration (formerly `calibrate_pawprints`, now deprecated), statistics and classification run if and only if this is set. Enabling it on an existing run: reset the status from `pawprints` (`PipelineStatus.reset_from("pawprints")`), which also rebuilds the QC summary and re-runs the finalizer |
 | `build_tile` | `true` | Build the final co-added tile with its exposure map, catalogs, classification and source list |
 | `build_psf_photometry` | `false` | PSF photometry of the tile in addition to the SExtractor source list, which it does not change; needs `build_tile` (see [PSF photometry of the tile](#psf-photometry-of-the-tile)) |
-| `n_jobs_psf` | `5` | Parallel processes of the PSF photometry (at most `n_jobs`); choose fewer in crowded fields, where each takes up to 7 GB |
+| `n_jobs_psf` | `5` | Parallel processes of the PSF photometry (at most `n_jobs`); choose fewer in crowded fields, where each can take up to 13 GB |
 | `reference` | `2023A&A...673A..59M` | Publication written to the REFERENC keyword (ADS bibcode or `doi:...`); default: the vircampype pipeline paper (VISIONS II) |
 | `build_completeness` | `false` | Run completeness analysis on tile |
 | `bpm_noise_mask` | `true` | Add pixels with excess temporal noise (from pairs of linearity darks) to the master bad pixel mask |
@@ -434,10 +434,11 @@ of `SATURATE` of the tile, with at least one saturated pixel and with holes fill
 part is one star, together with its core that reads low. The region is masked, with a border of one pixel. The fit puts
 one source at the center of the region (arms along spikes do not count), lets it move by at most 3 px, and fits it to
 the light around the mask. Its row always has `QFLG` X. Neither 2MASS nor the SX list is used for this. The rule has
-limits: two saturated stars whose regions touch are one source, a ghost that touches the region of a very bright star
-moves its center, and other saturated pixels (persistence, bad columns, ghosts) get a source too if there is light
-around them. The model follows the measured wings of the PSF out to 149 px and goes smoothly to zero at 199 px. Spikes
-and ghosts are not in it. A tile whose wings do not fall outwards stops the run with an error.
+limits: two saturated stars whose regions touch are one source, of two that the fit puts on the same place only the one
+with more flux has a row, a ghost that touches the region of a very bright star moves its center, and other saturated
+pixels (persistence, bad columns, ghosts) get a source too if there is light around them. The model follows the measured
+wings of the PSF out to 149 px and goes smoothly to zero at 199 px. Spikes and ghosts are not in it. A tile whose wings
+do not fall outwards stops the run with an error.
 
 **Errors.** `MAGERR` is `sqrt((1.0857 / SNR)^2 + floor^2)` with `photometric_error_floor`; `--refresh-photometry` updates
 it together with `QFLG`. It is a repeat error: it describes the scatter between observations of the same field. Against

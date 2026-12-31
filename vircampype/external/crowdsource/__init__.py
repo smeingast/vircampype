@@ -6,7 +6,7 @@ psf.py and galconv.py. They are kept as upstream wrote them, do not reformat the
 
 Changes, all in crowdsource_base.py and each marked with a ``vircampype`` comment:
 
-- Patch 1 (``fit_im``, lines 1309-1311): the S/N that decides which sources are removed
+- Patch 1 (``fit_im``, lines 1312-1314): the S/N that decides which sources are removed
   between iterations uses the flux error of the unit PSF. Upstream computed it from the
   PSF times flux, so the number of removed sources depended on the image units.
 - Patch 2 (``build_sparse_matrix``, lines 479-480): sources found in the current
@@ -29,14 +29,17 @@ Changes, all in crowdsource_base.py and each marked with a ``vircampype`` commen
   pixels. Upstream placed it half a pixel farther.
 - Patch 9 (``fit_im``, lines 1149-1151): model and sky model of a region without a source
   are 0. Upstream kept those of the last pass that had one.
-- Patch 10 (``fit_im``, lines 972, 1028, 1077-1087, 1105, 1230-1235, 1301-1306,
-  1326-1327, 1349 and 1376; ``get_sizes``, lines 902 and 927-928): every star of ``blist`` is one source that
-  keeps its row in the list (``listed``, -1 for a peak; also a column of the result). It
-  has the largest stamp, stays within ``maxmove`` px of its position in the list, wins
-  against a source within 1 px, and is removed only if its flux is not positive; if this
-  happens in the last pass, that pass is done again. Upstream knew it by its position
-  (5 px), and kept every source with a flux above 1e5 in units of the image.
-- Imports (lines 22 and 1599): psf and galconv are imported from this package.
+- Patch 10 (``fit_im``, lines 972, 1028, 1077-1087, 1105, 1230-1238, 1304-1309, 1329-1334,
+  1356, 1383 and 1410; ``get_sizes``, lines 902 and 927-928): every star of ``blist`` is one
+  source that keeps its row in the list (``listed``, -1 for a peak; also a column of the
+  result). It has the largest stamp, stays within ``maxmove`` px of its position in the
+  list, and wins against a source within 1 px. It is removed if its flux is not positive,
+  or if a listed star with more flux is within 1 px. If a flux is not positive in the last
+  pass, the star is taken out of the model (right for one region, ``ntilex`` = ``ntiley`` =
+  1) and that pass is done again; ``passes`` in the result counts all of them. Upstream
+  knew a listed star by its position (5 px), and kept every source with a flux above 1e5 in
+  units of the image. Its function ``add_bright_stars`` is not used any more and removed.
+- Imports (lines 22 and 1607): psf and galconv are imported from this package.
 
 There is no patch 4 any more: it stopped the fit above ``maxstars``, but the memory limit
 of ``psffit.stamp_sizes`` comes first and counts the stamps too.
@@ -53,7 +56,7 @@ UPSTREAM = "e648ee9b7a5d80701788efdbe88a58de8af72910"
 CSCOMMIT = f"{UPSTREAM[:7]}+9 patches"  # header card of the products
 SHA256 = {
     "LICENSE": "c0548f0412ee2ca4aeb5fa4e56a798b76c93d5be09118e3c35baac696d414885",
-    "crowdsource_base.py": "8640426d4c082e61b86798824b0a87f24e0193dc45465d337bc6200ac24ea139",
+    "crowdsource_base.py": "366fecbb07c19351954287a98ad96c958f87fcabf023eeb0ae3713ae1520ab53",
     "galconv.py": "c5404af327780247a082dd763be4143e5d60096a4eaf4b1301acc70533d1f580",
     "psf.py": "dc1cedc6fafb480aaf2249318bef5d1cc5fac4eead7c764260bc099ca82a3b26",
 }
