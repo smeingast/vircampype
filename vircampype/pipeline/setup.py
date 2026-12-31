@@ -13,6 +13,7 @@ from vircampype.miscellaneous.projection import Projection
 from vircampype.miscellaneous.sourcemasks import SourceMasks
 from vircampype.pipeline.errors import PipelineValueError
 from vircampype.tools.gaiatools import GAIA_RELEASE
+from vircampype.tools.photometry import check_error_floor
 from vircampype.tools.systemtools import make_folder, read_yml
 
 log = logging.getLogger(__name__)
@@ -488,15 +489,7 @@ class Setup:
                 f"(got {self.max_scamp_running!r})"
             )
 
-        floor = self.photometric_error_floor
-        if (
-            isinstance(floor, bool)
-            or not isinstance(floor, (int, float))
-            or not 0 <= floor < float("inf")
-        ):
-            raise PipelineValueError(
-                f"photometric_error_floor must be a number >= 0 (got {floor!r})"
-            )
+        check_error_floor(self.photometric_error_floor)
 
         # PSF photometry fits the tile
         if self.build_psf_photometry and not self.build_tile:

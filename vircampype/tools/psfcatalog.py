@@ -22,6 +22,7 @@ from scipy.spatial import cKDTree
 from vircampype.external.crowdsource import CSCOMMIT
 from vircampype.pipeline.errors import PipelineValueError
 from vircampype.tools.miscellaneous import skycoord2visionsid
+from vircampype.tools.photometry import check_error_floor
 from vircampype.tools.psffit import SHAPES
 from vircampype.tools.psfinputs import (
     PsfInputs,
@@ -178,6 +179,7 @@ def magnitude_errors(snr: np.ndarray, floor: float) -> np.ndarray:
         Photometric error floor (mag).
     """
     snr = np.asarray(snr, dtype=float)
+    check_error_floor(floor)
     err = np.full(len(snr), np.nan)
     ok = np.isfinite(snr) & (snr > 0)
     err[ok] = np.hypot(MAG_SNR / snr[ok], floor)
@@ -325,15 +327,22 @@ def halo_level(
     # beyond its table (r >= last) the law is one power law, and the star with the smallest
     # r^2 flux^(2 / slope) is the brightest: no logarithms for these many pairs
     last, outer = law.r[-1], np.full(len(x), np.inf)
-    for a, b, f in zip(xs, ys, flux, strict=True):
+    with np.errstate(over="ignore", under="ignore"):
+        weight = flux ** (2 / law.slope)
+    for a, b, f, w in zip(xs, ys, flux, weight, strict=True):
         r2 = (x - a) ** 2 + (y - b) ** 2
-        near = np.flatnonzero(r2 < last**2)
+        # a flat slope can bring r^2 w out of the range of a float: the law for all rows
+        safe = 1e-200 < w < 1e200
+        near = np.flatnonzero(r2 < max(last, R_NEAR) ** 2) if safe else slice(None)
         r = np.maximum(np.sqrt(r2[near]), R_NEAR)
         level[near] = np.maximum(level[near], f * law(r))
-        r2[near] = np.inf
-        outer = np.minimum(outer, r2 * f ** (2 / law.slope), out=outer)
-    level = np.maximum(level, law.s[-1] * (np.sqrt(outer) / last) ** law.slope)
-    return level / noise
+        if safe:
+            r2[near] = np.inf
+            np.minimum(outer, r2 * w, out=outer)
+    level = np.maximum(level, law.s[-1] * (np.sqrt(outer) / last) ** law.slope) / noise
+    if bad := (~np.isfinite(level)).sum():
+        raise PipelineValueError(f"{name}: HALO of {bad} rows not finite")
+    return level
 
 
 def quality_flag(
@@ -561,7 +570,7 @@ def refresh_catalog(path: str, floor: float) -> None:
         named_errors(path),
         fits.open(path, memmap=False) as hdul,
     ):
-        hdul[0].header["PHOTIERR"] = float(floor)
+        sealed = any(k in h.header for h in hdul for k in ("CHECKSUM", "DATASUM"))
         data = hdul[1].data
         if other := set(data["QFLG"]) - set(FLAGS):
             raise PipelineValueError(f"QFLG {sorted(other)}, not one of {FLAGS}")
@@ -569,7 +578,7 @@ def refresh_catalog(path: str, floor: float) -> None:
         err = magnitude_errors(data["SNR"], floor)
         if bad := (usable & ~np.isfinite(err)).sum():
             raise PipelineValueError(f"{bad} usable rows without a positive SNR")
-        data["MAGERR"] = err
+        hdul[0].header["PHOTIERR"], data["MAGERR"] = float(floor), err
         data["QFLG"] = quality_flag(err, usable, data["HALO"], data["SPREAD_MODEL"])
-        hdul.writeto(tmp, checksum=any("CHECKSUM" in h.header for h in hdul))
+        hdul.writeto(tmp, checksum=sealed)
     log.info(f"Refreshed: {path}, floor {floor:g} mag")

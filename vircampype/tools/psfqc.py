@@ -132,7 +132,7 @@ def _note_if_empty(ax, n: int) -> None:
 
 def _has_flag(catalog: QTable, flags: str) -> np.ndarray:
     """Rows whose QFLG is one of ``flags``; a table read from a file has bytes."""
-    return np.isin(np.asarray(catalog["QFLG"]).astype("U1"), list(flags))
+    return np.isin(np.asarray(catalog["QFLG"]).astype(str), list(flags))
 
 
 def _usable(catalog: QTable) -> np.ndarray:
