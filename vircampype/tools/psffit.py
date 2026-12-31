@@ -648,7 +648,8 @@ def _one_blas_thread() -> Iterator[None]:
 
 class TileFit:
     """
-    Fit of one tile. Use as context manager: the worker processes live inside it.
+    Fit of one tile. Use as context manager: the worker processes live inside it. An
+    error that leaves it stops them at once.
 
     Parameters
     ----------
@@ -729,9 +730,20 @@ class TileFit:
             self._stack = stack.pop_all()
         return self
 
-    def __exit__(self, *args) -> None:
-        self._stack.__exit__(*args)
+    def __exit__(self, kind, *args) -> None:
+        if kind is not None:
+            self._kill_workers()
+        self._stack.__exit__(kind, *args)
         self._pool = None
+
+    def _kill_workers(self) -> None:
+        """Stop the processes at once: the blocks they still fit take minutes. They write
+        no files. The executor itself can do this only since Python 3.14."""
+        for p in list(self._pool._processes.values()):
+            p.kill()
+        # the last writer: a result that was cut off ends here, else the pool waits for
+        # the rest of it forever
+        self._pool._result_queue._writer.close()
 
     def run(
         self, func: Callable, jobs: dict[int, tuple], what: str

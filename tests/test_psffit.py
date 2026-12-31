@@ -336,6 +336,33 @@ class TestTileFit(unittest.TestCase):
         with fit:  # new processes
             self.assertEqual(dict(fit.run(divmod, {1: (1, 1)}, "test")), {1: (1, 0)})
 
+    def test_error_does_not_wait_for_the_other_blocks(self):
+        fit = self.tile.fit(2)
+        with self.assertLogs("vircampype.tools.psffit", "ERROR"):
+            with self.assertRaisesRegex(PipelineError, "block 0002 failed"), fit:
+                workers = fit._pool._processes
+                list(fit.run(divmod, {1: (1, 1)}, "test"))  # they are running
+                start = time.monotonic()
+                jobs = {k: (-1 if k == 2 else 300,) for k in range(1, 9)}
+                list(fit.run(time.sleep, jobs, "test"))
+        self.assertLess(time.monotonic() - start, 20)
+        self.assertEqual(len(workers), 2)
+        self.assertFalse(any(p.is_alive() for p in workers.values()))
+        with fit:  # and it can be used again
+            self.assertEqual(dict(fit.run(divmod, {1: (1, 1)}, "test")), {1: (1, 0)})
+
+    def test_error_while_a_block_sends_its_result(self):
+        """Without an end of the half result the pool would wait for the rest."""
+        fit = self.tile.fit(2)
+        with self.assertRaises(ZeroDivisionError), fit:
+            list(fit.run(divmod, {1: (1, 1)}, "test"))
+            workers = fit._pool._processes
+            for _ in range(12):
+                fit._pool.submit(bytes, 300_000_000)
+            time.sleep(0.5)
+            raise ZeroDivisionError
+        self.assertFalse(any(p.is_alive() for p in workers.values()))
+
     def test_output_of_crowdsource_goes_with_an_error(self):
         @psffit.keep_output()
         def fail():
