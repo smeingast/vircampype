@@ -372,6 +372,12 @@ Clean sources are those with `QFLG` A, B or C. The other plots use all rows with
 With `build_stacks: true` the PSF is made anew from the stacks of the run, without it the `psfmix` file of an earlier
 run is used; it must belong to the tile. `archive` keeps both files uncompressed.
 
+**PSF models.** PSFEx makes one model per detector and stack from unsaturated stars; at least 50 are needed. Then the
+100 brightest of them are compared with the model, and the median difference inside 7 px is added to it. This is done in
+the same way for every detector and every seeing. It removes the rings that PSFEx leaves in sharp images and the light of
+neighbors in crowded fields. A detector for which this does not work stops the run, with its number and the name of the
+file.
+
 **Rows.** The catalog has one row for every source that the PSF fit found. A source that only SX found has no row; it is
 in the SX list. The two lists are not mixed: the columns `SX_ID`, `SX_MATCH` and `SX_SEP` only say which SX source belongs
 to a row.

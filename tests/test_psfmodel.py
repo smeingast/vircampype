@@ -10,6 +10,7 @@ from unittest import mock
 
 import numpy as np
 from astropy.io import fits
+from scipy.ndimage import map_coordinates
 
 from tests.test_cube import make_test_setup
 from vircampype.pipeline.errors import PipelineFileNotFoundError, PipelineValueError
@@ -521,8 +522,6 @@ class TestSetupSwitch(unittest.TestCase):
 
 class TestEmpiricalResidualCorrection(unittest.TestCase):
     def _synthetic_psf_and_stars(self, n_stars=400, sigma=0.78, seed=7):
-        from scipy.ndimage import map_coordinates
-
         rng = np.random.default_rng(seed)
         hdr = fits.Header(
             {
@@ -572,46 +571,76 @@ class TestEmpiricalResidualCorrection(unittest.TestCase):
             ).astype("f4")
         return hdr, coeffs, true_psf, cat
 
-    def test_recovers_ringing_and_preserves_four_subgrid_flux(self):
-        hdr, coeffs, true_psf, cat = self._synthetic_psf_and_stars(n_stars=400)
-        self.assertLess(coeffs[0, 24, 20], 0.0)
-        out, ok = pm.correct_psf_residuals(hdr, coeffs, cat)
-        self.assertTrue(ok)
-        # Negative dip at dx=-2 px is eliminated and moves close to true_psf
-        self.assertGreater(out[0, 24, 20], 0.0)
-        self.assertLess(
-            abs(out[0, 24, 20] - true_psf[24, 20]),
-            0.3 * abs(coeffs[0, 24, 20] - true_psf[24, 20]),
+    def _stamp_flux(self, planes, truth, dx, dy) -> float:
+        """Fitted flux of a star of flux 1 at a sub-pixel position, with the four phases of
+        the model scaled to one sum as in psfmix."""
+        model = planes[0].copy()
+        sums = np.array([[model[i::2, j::2].sum() for j in (0, 1)] for i in (0, 1)])
+        for i, j in np.ndindex(2, 2):
+            model[i::2, j::2] *= sums.mean() / sums[i, j]
+        g = np.arange(-6.0, 7)
+        at = np.broadcast_arrays(
+            24 + (g[:, None] - dy) / 0.5, 24 + (g[None, :] - dx) / 0.5
         )
-        # Higher-order polynomial planes are untouched
-        np.testing.assert_array_equal(out[1:], coeffs[1:])
-        # Exact zero-sum conservation on every (even/odd, even/odd) parity subgrid
-        delta = out[0] - coeffs[0]
-        for iy in (0, 1):
-            for ix in (0, 1):
-                self.assertAlmostEqual(float(delta[iy::2, ix::2].sum()), 0.0, places=10)
+        star, m = (map_coordinates(q, at, order=3) for q in (truth, model))
+        return float((star * m).sum() / (m * m).sum())
 
-    def test_sparse_and_uneven_phase_skipped_cleanly(self):
-        hdr, coeffs, _, cat = self._synthetic_psf_and_stars(n_stars=150)
-        out, ok = pm.correct_psf_residuals(hdr, coeffs, cat)
-        self.assertFalse(ok)
-        np.testing.assert_array_equal(out, coeffs)
+    def test_recovers_the_psf(self):
+        for sigma in (0.78, 1.27):  # FWHM 1.8 and 3.0 px: one method for all
+            hdr, coeffs, true_psf, cat = self._synthetic_psf_and_stars(sigma=sigma)
+            out = pm.correct_psf_residuals(hdr, coeffs, cat)
+            inside = np.hypot(*(np.mgrid[:49, :49] - 24)) * 0.5 < pm.CORR_RADIUS
+            before, after = (np.abs(q[0] - true_psf)[inside] for q in (coeffs, out))
+            with self.subTest(sigma=sigma):
+                self.assertLess(after.max(), 0.4 * before.max())
+                np.testing.assert_array_equal(out[1:], coeffs[1:])
+                np.testing.assert_array_equal(out[0][~inside], coeffs[0][~inside])
 
-        # Even with 300 stars, if all stars have integer pixel centers (empty odd bins),
-        # the all-or-nothing bin guard skips cleanly
-        hdr, coeffs, _, cat_int = self._synthetic_psf_and_stars(n_stars=300)
-        cat_int["XWIN_IMAGE"] = np.round(cat_int["XWIN_IMAGE"])
-        cat_int["YWIN_IMAGE"] = np.round(cat_int["YWIN_IMAGE"])
-        out2, ok2 = pm.correct_psf_residuals(hdr, coeffs, cat_int)
-        self.assertFalse(ok2)
-        np.testing.assert_array_equal(out2, coeffs)
+    def test_flux_does_not_depend_on_the_subpixel_position(self):
+        """An error of one phase of the model grid gets about half as large. The rest is in
+        the fluxes that the residuals are divided by."""
+        hdr, coeffs, true_psf, cat = self._synthetic_psf_and_stars(sigma=0.9)
+        coeffs[0] = true_psf
+        coeffs[0][23:26, 23:26] *= [[1, 0.97, 1], [0.97, 1, 0.97], [1, 0.97, 1]]
+        out = pm.correct_psf_residuals(hdr, coeffs, cat)
 
-    def test_well_sampled_psf_untouched(self):
-        # 3.0 px FWHM (sigma = 1.27 px) is well above CORR_FWHM_MAX and must be skipped
-        hdr, coeffs, _, cat = self._synthetic_psf_and_stars(n_stars=400, sigma=1.27)
-        out, ok = pm.correct_psf_residuals(hdr, coeffs, cat)
-        self.assertFalse(ok)
-        np.testing.assert_array_equal(out, coeffs)
+        def spread(planes):
+            at = ((0, 0), (0.25, 0.25), (0.5, 0.0), (0.5, 0.5))
+            return np.ptp([self._stamp_flux(planes, true_psf, *q) for q in at])
+
+        self.assertGreater(spread(coeffs), 0.005)
+        self.assertLess(spread(out), 0.6 * spread(coeffs))
+
+    def test_neighbor_light(self):
+        """A flat pedestal that neighbors leave in the model goes away. The faint stars
+        have such light in their cutouts too, the brightest do not notice it."""
+        hdr, coeffs, true_psf, cat = self._synthetic_psf_and_stars(n_stars=800)
+        flux = np.where(np.arange(800) < 150, 1e5, 2e3)
+        cat["SNR_WIN"] = flux / 100 + np.arange(800) / 1000
+        cat["VIGNET"] *= (flux / cat["VIGNET"].sum(axis=(1, 2)))[:, None, None]
+        cat["VIGNET"] += 1.0
+        coeffs[0] = true_psf + 7e-5  # 0.8 % of the flux inside 6 px
+        out = pm.correct_psf_residuals(hdr, coeffs, cat)
+        r = np.hypot(*(np.mgrid[:49, :49] - 24)) * 0.5
+        left = (out[0] - true_psf)[(r > 3) & (r < pm.CORR_RADIUS)]
+        self.assertLess(abs(np.median(left)), 0.3 * 7e-5)
+
+    def test_model_that_cannot_be_corrected(self):
+        hdr, coeffs, _, cat = self._synthetic_psf_and_stars()
+        every = cat.copy()
+        every["XWIN_IMAGE"] = np.round(every["XWIN_IMAGE"])  # one half-pixel phase
+        negative = cat.copy()
+        negative["VIGNET"][np.argmax(cat["SNR_WIN"])] *= -1
+        for stars, planes, message in (
+            (every, coeffs, "100 stars leave .* bins empty"),
+            (negative, coeffs, "PSF star at .*: flux -"),
+            (cat, coeffs[:, 1:-1, 1:-1], "49 x 49 steps .* not .47, 47"),
+        ):
+            with (
+                self.subTest(message),
+                self.assertRaisesRegex(PipelineValueError, message),
+            ):
+                pm.correct_psf_residuals(hdr, planes, stars)
 
     def test_correct_stack_models_updates_fits_in_place(self):
         hdr, coeffs, true_psf, cat = self._synthetic_psf_and_stars(n_stars=400)
@@ -632,8 +661,7 @@ class TestEmpiricalResidualCorrection(unittest.TestCase):
                 cat_path
             )
 
-            applied = pm._correct_stack_models({"model": psf_path, "stars": cat_path})
-            self.assertEqual(applied, [True])
+            pm._correct_stack_models({"model": psf_path, "stars": cat_path})
             with fits.open(psf_path) as hdul:
                 self.assertTrue(hdul[1].header["PSFCORR"])
                 updated = np.asarray(hdul[1].data["PSF_MASK"][0], dtype=float)
