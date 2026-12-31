@@ -203,6 +203,7 @@ def peakfind(ims, models, isigs, dq, psfs, *,
             band_weights = [1.0 / nband] * nband
 
     # Build PSF stamps
+    psfs = [getattr(psf, 'detection', psf) for psf in psfs]  # vircampype patch 3: a PSF can bring its own one for peaks
     psfstamps = [psf(int(im.shape[0] / 2.), int(im.shape[1] / 2.), deriv=False, stampsz=psfsz) for psf, im in zip(psfs, ims)]
     
     sigim, modelsigim = significance_image(ims, models, isigs, psfstamps, band_weights=band_weights, sz=psfsz)
@@ -217,9 +218,12 @@ def peakfind(ims, models, isigs, dq, psfs, *,
     isig_tot = den / np.sqrt(den_var)
     
     # Weighted PSFstamp st each band’s PSF contributes proportional to that band's contribution to the combined image
-    wavg = np.array([np.median(w * isig**2) for w, isig in zip(band_weights, isigs)], dtype=float)
-    wavg /= wavg.sum()
-    psf_tot = np.sum([wi * p for wi, p in zip(wavg, psfstamps)], axis=0)
+    if len(ims) == 1:  # vircampype patch 3: nothing to average; masked pixels keep the weight 0
+        isig_tot, psf_tot = isigs[0], psfstamps[0]  # vircampype patch 3
+    else:  # vircampype patch 3
+        wavg = np.array([np.median(w * isig**2) for w, isig in zip(band_weights, isigs)], dtype=float)
+        wavg /= wavg.sum()
+        psf_tot = np.sum([wi * p for wi, p in zip(wavg, psfstamps)], axis=0)
 
 
     # Find local maxima above threshold
@@ -967,6 +971,10 @@ def refit_psf_from_stamps(psf, x, y, xcen, ycen, stamps, name=None,
     return psf, xnew, ynew
 
 
+class MaxStarsError(RuntimeError):  # vircampype patch 4
+    """More sources than ``maxstars`` before pruning."""
+
+
 def fit_im(images, psfs, weights=None, dq=None, band_weights=None,
                 psfderiv=True, nskyx=0, nskyy=0, refit_psf=False,
                 verbose=False, miniter=4, maxiter=10, blist=None,
@@ -1063,9 +1071,7 @@ def fit_im(images, psfs, weights=None, dq=None, band_weights=None,
                                             psfsharpsat=psfsharpsat)
 
             iter_history.append({
-                "titer": int(titer),
-                "sigim": sigim.astype('f4').copy(),
-                "modelsigim": modelsigim.astype('f4').copy(),
+                "titer": int(titer),  # vircampype patch 5: without the images sigim and modelsigim
                 "xn": xn.copy(),
                 "yn": yn.copy(),
             })
@@ -1092,9 +1098,10 @@ def fit_im(images, psfs, weights=None, dq=None, band_weights=None,
 
         # Stopping criterion
         if titer != lastiter:
+            if len(xa) > maxstars:  # vircampype patch 4: before the matrix is allocated; upstream went on without detection
+                raise MaxStarsError(f"{len(xa)} sources before pruning in pass {titer+1}, more than {maxstars}")  # vircampype patch 4
             if (titer == maxiter-1) or (
-                (titer >= miniter-1 and len(xn) < fewstars)) or (
-                len(xa) > maxstars):
+                (titer >= miniter-1 and len(xn) < fewstars)):  # vircampype patch 4
                 lastiter = titer + 1
 
         # Prepare PSFs, fluxes, and skys

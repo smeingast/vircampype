@@ -1,10 +1,11 @@
-"""Vendored crowdsource (external/crowdsource): files, imports and the two patches."""
+"""Vendored crowdsource (external/crowdsource): files, imports and the patches."""
 
 import contextlib
 import hashlib
 import io
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -85,6 +86,45 @@ class TestPatches(unittest.TestCase):
         np.testing.assert_allclose(norm, 1, rtol=1e-5)
         # columns: 2 fluxes, then dx and dy per source; new source unscaled
         np.testing.assert_allclose(colnorm[2:4], 100 * colnorm[4:6], rtol=1e-5)
+
+    def peaks(self, weight: np.ndarray, psf=None, keepsat: bool = False) -> set:
+        """Peaks with the sharpness test of a scene, zeros of the weight are masked."""
+        x, y, *_ = cb.peakfind(
+            [scene().astype("f4")],
+            [np.zeros(weight.shape, "f4")],
+            [weight],
+            np.full(weight.shape, cb.sharp_maskbit, "u4"),
+            [psf or GaussPSF()],
+            keepsat=keepsat,
+        )
+        return set(zip(x.tolist(), y.tolist()))
+
+    def test_patch_3_one_band_with_most_pixels_masked(self):
+        weight = np.ones((200, 200), "f4")
+        full = self.peaks(weight)
+        self.assertGreater(len(full), 60)
+        weight[:, 80:] = 0
+        for keepsat in (True, False):
+            # away from the edge of the mask; none in it after the first pass
+            part = self.peaks(weight, keepsat=keepsat)
+            self.assertEqual(
+                {p for p in part if p[1] < 76}, {p for p in full if p[1] < 76}
+            )
+            if not keepsat:
+                self.assertLess(max(p[1] for p in part), 80)
+
+    def test_patch_3_psf_for_the_peaks(self):
+        ones = np.ones((200, 200), "f4")
+        psf = SimpleNamespace(detection=GaussPSF())
+        self.assertEqual(self.peaks(ones, psf), self.peaks(ones))
+
+    def test_patches_4_and_5_limit_and_history(self):
+        image = scene().astype("f4")
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = cb.fit_im(image, GaussPSF())
+            with self.assertRaisesRegex(cb.MaxStarsError, "in pass 1, more than 9"):
+                cb.fit_im(image, GaussPSF(), maxstars=9)
+        self.assertEqual(set(result["iter_history"][0]), {"titer", "xn", "yn"})
 
 
 if __name__ == "__main__":

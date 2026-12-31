@@ -7,7 +7,7 @@ inwards. Only sources, model and sky of the core are kept.
 Two passes over the blocks: the noise width of every block, whose median over the tile is
 the factor K_SIGMA between the noise of the detection images (``tools/detection.py``) and
 the one that makes the significance image of crowdsource have width 1 on blank sky; then
-the fits. All passes, also the forced fits (``psfrows``), run in one pool of processes.
+the fits. Both run in one pool of processes, the forced fits (``psfrows``) in a new one.
 
 Pixel coordinates are 0-based, x = NAXIS1 = second numpy axis. crowdsource calls the first
 numpy axis x; this is turned around only where it is called and where its table is read.
@@ -69,7 +69,10 @@ MARGIN = 150  # px
 SIZE = CORE + 2 * MARGIN  # window (px)
 
 THRESHOLD = 5.0  # detection, sigma
-MAX_STARS = 40000  # per window
+# Sources of a window before pruning, for at most 12 GB per process. Measured in windows
+# with 1,000 to 45,200 sources: peak memory = 1.0 GB + 0.13 MB per source, up to 0.5 GB
+# more; with a detection threshold of 1.2 sigma 71,400 sources took 7.8 GB
+MAX_STARS = 80000
 MAX_ITER = 10  # passes of crowdsource, one more for the final numbers
 SHARP_FACTOR = 0.35  # psfvalsharpcutfac of fit_im, applied to all pixels
 STAMP_FAINT, STAMP_BRIGHT, STAMP_SAT = 19, 59, 299  # px
@@ -91,7 +94,7 @@ MAD_FACTOR = 1.0 / 0.6744897501960817  # MAD of a normal distribution to its sig
 class Block:
     """Window (x0, y0) and core [cx0, cx1) x [cy0, cy1) in tile pixels."""
 
-    number: int  # 100 * row + column
+    number: int  # 100 * row + column, see make_blocks
     x0: int
     y0: int
     cx0: int
@@ -122,13 +125,14 @@ def make_blocks(shape: tuple[int, int]) -> list[Block]:
     ny, nx = shape
     if min(ny, nx) < SIZE:
         raise PipelineValueError(f"Tile of {shape} px is smaller than one window")
-    out = []
+    out, columns = [], range(0, nx, CORE)
+    step = max(100, len(columns))  # keeps the numbers unique on wide tiles
     for r, cy in enumerate(range(0, ny, CORE)):
-        for c, cx in enumerate(range(0, nx, CORE)):
+        for c, cx in enumerate(columns):
             x0 = min(max(0, cx - MARGIN), nx - SIZE)
             y0 = min(max(0, cy - MARGIN), ny - SIZE)
             ends = min(cx + CORE, nx), min(cy + CORE, ny)
-            out.append(Block(100 * r + c, x0, y0, cx, ends[0], cy, ends[1]))
+            out.append(Block(step * r + c, x0, y0, cx, ends[0], cy, ends[1]))
     return out
 
 
@@ -327,22 +331,14 @@ def noise_width(b: Block) -> tuple[bool, float | None]:
 # ------------------------------------------------------------------------- fit
 
 
-@dataclass
-class _HookLog:
-    """What the replaced crowdsource functions record during one fit."""
-
-    masked_peaks: int = 0  # dropped after the first pass
-    not_sharp: int = 0
-    sizes: np.ndarray | None = None
-
-
 @contextlib.contextmanager
-def crowdsource_hooks(
+def stamp_sizes(
     peak: np.ndarray, large: np.ndarray, blist: list | None
-) -> Iterator[_HookLog]:
+) -> Iterator[list[np.ndarray]]:
     """
-    Replace three functions of crowdsource_base during one fit. They are put back in any
-    case, but the change acts on the whole process: never use it in threads.
+    Replace ``get_sizes`` of crowdsource_base during one fit; yields a list that holds the
+    sizes of the last call. The function is put back in any case, but the change acts on
+    the whole process: never use it in threads.
 
     Parameters
     ----------
@@ -353,9 +349,8 @@ def crowdsource_hooks(
     blist : list, optional
         Positions of the saturated stars as for ``fit_im``.
     """
-    log_hooks = _HookLog()
-    names = ("get_sizes", "peakfind", "psfvalsharpcut")
-    orig = {n: getattr(cb, n) for n in names}
+    last: list[np.ndarray] = []
+    orig = cb.get_sizes
 
     def get_sizes(x, y, imbs, weight=None, blist=blist, **_):
         i, j = np.round(x).astype("i4"), np.round(y).astype("i4")
@@ -368,35 +363,14 @@ def crowdsource_hooks(
                 k = np.argmin(d2)
                 if d2[k] < BLIST_RADIUS**2:
                     sz[k] = STAMP_SAT
-        log_hooks.sizes = sz
+        last[:] = [sz]
         return sz
-
-    def peakfind(ims, models, isigs, dq, psfs, **kw):
-        # upstream raises zero weights to 1e-15, so its own "no peaks on masked pixels
-        # after the first pass" never acts. It also takes one PSF per image
-        psfs = [p.detection for p in psfs]
-        x, y, sigim, modim = orig["peakfind"](ims, models, isigs, dq, psfs, **kw)
-        if not kw["keepsat"]:
-            keep = isigs[0][x, y] > 0
-            log_hooks.masked_peaks += int((~keep).sum())
-            x, y = x[keep], y[keep]
-        return x, y, sigim, modim
-
-    def psfvalsharpcut(x, y, sigim, isig, psf, **kw):
-        # same clipping: its test for saturated peaks needs 0 on masked pixels
-        isig = np.where(isig < 1e-10, 0, isig)
-        ok = orig["psfvalsharpcut"](x, y, sigim, isig, psf, **kw)
-        log_hooks.not_sharp += int((~ok).sum())
-        return ok
 
     try:
         cb.get_sizes = get_sizes
-        cb.peakfind = peakfind
-        cb.psfvalsharpcut = psfvalsharpcut
-        yield log_hooks
+        yield last
     finally:
-        for n, f in orig.items():
-            setattr(cb, n, f)
+        cb.get_sizes = orig
 
 
 def _fit_errors(
@@ -566,26 +540,26 @@ def fit_window(
     large = ndimage.binary_dilation(win.satgrown, box)
     large |= ndimage.binary_dilation(high, box)
     peak = (win.image - win.background) * w
-    with crowdsource_hooks(peak, large, blist) as hooks:
-        res = cb.fit_im(
-            win.image.copy(),
-            psf,
-            weights=w.copy(),
-            dq=dq,
-            psfderiv=True,
-            nskyx=0,
-            nskyy=0,
-            refit_psf=False,
-            blist=blist,
-            maxstars=MAX_STARS,
-            maxiter=MAX_ITER,
-            threshold=THRESHOLD,
-            psfvalsharpcutfac=SHARP_FACTOR,
-        )
-    stars = res["stars"]
-    if len(stars) >= MAX_STARS:  # crowdsource stops looking for more
-        raise PipelineError(f"{win.where}: {MAX_STARS} sources or more")
-    sizes = np.zeros(0, "i4") if hooks.sizes is None else hooks.sizes  # no peak at all
+    with stamp_sizes(peak, large, blist) as last:
+        try:
+            res = cb.fit_im(
+                win.image.copy(),
+                psf,
+                weights=w.copy(),
+                dq=dq,
+                psfderiv=True,
+                nskyx=0,
+                nskyy=0,
+                refit_psf=False,
+                blist=blist,
+                maxstars=MAX_STARS,
+                maxiter=MAX_ITER,
+                threshold=THRESHOLD,
+                psfvalsharpcutfac=SHARP_FACTOR,
+            )
+        except cb.MaxStarsError as e:
+            raise PipelineError(f"{win.where}: {e} (MAX_STARS of psffit)") from e
+    stars, sizes = res["stars"], last[0]
     if len(sizes) != len(stars):
         raise PipelineError(f"{win.where}: stamp sizes do not belong to the sources")
     sky = np.asarray(res["sky"][0], dtype="f4")
@@ -595,8 +569,6 @@ def fit_window(
     numbers = {
         "iterations": len(res["iter_history"]) + 1,
         "at_limit": int(len(res["iter_history"]) >= MAX_ITER),
-        "not_sharp": hooks.not_sharp,
-        "masked_peaks": hooks.masked_peaks,
     }
     return _catalog(b, win, stars, sizes, w, psf), model, sky, numbers
 
@@ -667,7 +639,8 @@ def _one_blas_thread() -> Iterator[None]:
 
 class TileFit:
     """
-    Fit of one tile. Use as context manager: the worker processes live inside it.
+    Fit of one tile. Use as context manager, also more than once: the worker processes live
+    inside it.
 
     Parameters
     ----------
@@ -678,7 +651,7 @@ class TileFit:
     mix : PsfMix
         Everything of the stacks (``read_mix``); the kept file is checked here.
     n_workers : int
-        Number of processes. Each takes 2-5 GB, most in globular clusters.
+        Number of processes. Each takes 1 GB + 0.13 MB per source of a window.
     """
 
     def __init__(
@@ -739,46 +712,47 @@ class TileFit:
     def run(
         self, func: Callable, jobs: dict[int, tuple], what: str
     ) -> Iterator[tuple[int, Any]]:
-        """Yields (block number, func(*job)) in the order the jobs finish. All jobs run to
-        the end, then an error names those that failed."""
-        failed, start = {}, time.monotonic()
+        """Yields (block number, func(*job)) in the order the jobs finish. The first job that
+        fails stops the run, the error names its block."""
+        start, futures = time.monotonic(), {}
         try:
-            futures = {self._pool.submit(func, *job): n for n, job in jobs.items()}
+            for n, job in jobs.items():
+                futures[self._pool.submit(func, *job)] = n
             for f in as_completed(futures):
                 n = futures.pop(f)
                 try:
                     result = f.result()
                 except BrokenProcessPool:
                     raise
-                except Exception as e:  # noqa: BLE001  collected and raised below
-                    failed[n] = f"{type(e).__name__}: {e}"
+                except Exception as e:
                     text = "".join(traceback.format_exception(e))
                     log.error(f"{what}, block {n:04d}:\n{text}")
                     output = getattr(e, "crowdsource_output", "")
                     log.debug(f"{what}, block {n:04d}, crowdsource:\n{output}")
-                    continue
+                    raise PipelineError(
+                        f"{self.tile.name}, {what}: block {n:04d} failed: "
+                        f"{type(e).__name__}: {e}"
+                    ) from e
                 yield n, result
         except BrokenProcessPool as e:
             raise PipelineError(
                 f"{self.tile.name}, {what}: a worker process died (memory?)"
             ) from e
-        if failed:
-            names = ", ".join(f"{n:04d}" for n in sorted(failed))
-            raise PipelineError(
-                f"{self.tile.name}, {what}: {len(failed)} blocks failed: {names}; first: "
-                f"{failed[min(failed)]}"
-            )
+        finally:
+            for f in futures:
+                f.cancel()
         log.info(f"{what}: {len(jobs)} blocks in {time.monotonic() - start:.0f} s")
 
     def noise(self) -> tuple[float, list[Block]]:
         """(K_SIGMA, blocks with good pixels in the core)."""
         jobs = {b.number: (b,) for b in self.blocks}
         res = dict(self.run(noise_width, jobs, "PSF noise width"))
+        blocks = [b for b in self.blocks if res[b.number][0]]
         widths = [k for _, k in res.values() if k is not None]
-        if len(widths) < len(self.blocks) / 2:
+        if not widths or len(widths) < len(blocks) / 2:
             raise PipelineValueError(
                 f"{self.tile.name}: noise width measured in only {len(widths)} of "
-                f"{len(self.blocks)} blocks"
+                f"{len(blocks)} blocks with data"
             )
         k_sigma = float(np.median(widths))
         low, high = np.percentile(widths, [5, 95])
@@ -786,7 +760,7 @@ class TileFit:
             f"PSF noise scale {k_sigma:.4f}, 5-95 %: {low:.3f} to {high:.3f} in "
             f"{len(widths)} blocks"
         )
-        return k_sigma, [b for b in self.blocks if res[b.number][0]]
+        return k_sigma, blocks
 
     def fit(self, k_sigma: float, blocks: list[Block], path_images: str) -> Table:
         """
@@ -835,10 +809,8 @@ class TileFit:
             f"PSF fit of {self.tile.name}: {len(cat)} sources, {valid.sum()} valid, "
             f"{len(blocks)} of {len(self.blocks)} blocks, {double.sum()} double rows at "
             f"their edges removed, at most {most} iterations, {total['at_limit']} "
-            f"blocks at the limit, "
-            f"{total['not_sharp']} peaks not sharp, {total['masked_peaks']} on masked "
-            f"pixels; {(away > 0).sum()} valid sources with the PSF of another pixel, up "
-            f"to {away.max(initial=0):.1f} px away"
+            f"blocks at the limit; {(away > 0).sum()} valid sources with the PSF of "
+            f"another pixel, up to {away.max(initial=0):.1f} px away"
         )
         return cat
 

@@ -3,6 +3,7 @@
 import os
 import pickle
 import tempfile
+import time
 import unittest
 from dataclasses import replace
 from unittest import mock
@@ -149,6 +150,12 @@ class TestBlocks(unittest.TestCase):
         inside = [b.in_core(x, np.zeros(3)).tolist() for b in make_blocks(shape)[:2]]
         self.assertEqual(inside, [[True, False, False], [False, True, True]])
 
+    def test_numbers_of_the_blocks(self):
+        numbers = [b.number for b in make_blocks((2100, 3000))]
+        self.assertEqual(numbers, [0, 1, 2, 100, 101, 102, 200, 201, 202])
+        numbers = [b.number for b in make_blocks((2100, 120 * 1024))]
+        self.assertEqual(numbers, list(range(3 * 120)))  # unique on a wide tile
+
     def test_tile_smaller_than_a_window(self):
         with self.assertRaisesRegex(PipelineValueError, "smaller than one window"):
             make_blocks((SIZE - 1, 3000))
@@ -285,19 +292,21 @@ class TestTileFit(unittest.TestCase):
         self.assertFalse(star["VALID"])  # its center is masked
         self.assertAlmostEqual(star["FLUX"] / 1e7, 1, delta=0.05)
 
-    def test_failed_blocks_are_named(self):
+    def test_failed_block_stops_the_run_and_is_named(self):
         with self.tile.fit(1) as fit:
-            done = []
+            jobs = {k: (7, k) for k in (1, 2, 5)}
+            done = dict(fit.run(divmod, jobs, "test"))
+            self.assertEqual(done, {1: (7, 0), 2: (3, 1), 5: (1, 2)})
+            jobs = {7: (-1,)} | {k: (0.5,) for k in range(20, 60)}
+            start = time.monotonic()
             with self.assertLogs("vircampype.tools.psffit", "ERROR") as logs:
                 with self.assertRaisesRegex(
-                    PipelineError, "T, test: 1 blocks .*: 0000;"
+                    PipelineError, "T, test: block 0007 failed: ValueError"
                 ):
-                    for n, result in fit.run(
-                        divmod, {k: (1, k) for k in (1, 0, 5)}, "test"
-                    ):
-                        done.append((n, result))
-            self.assertEqual(sorted(done), [(1, (1, 0)), (5, (0, 1))])
-            self.assertIn("ZeroDivisionError", logs.output[0])
+                    list(fit.run(time.sleep, jobs, "test"))
+            self.assertIn("ValueError", logs.output[0])
+            list(fit.run(divmod, {1: (1, 1)}, "test"))  # after what still ran
+            self.assertLess(time.monotonic() - start, 10)  # not the 20 s of all jobs
             with self.assertRaisesRegex(
                 PipelineError, "T, test: a worker process died"
             ):
@@ -307,6 +316,8 @@ class TestTileFit(unittest.TestCase):
                 PipelineError, "T, test: a worker process died"
             ):
                 list(fit.run(divmod, {1: (1, 1)}, "test"))
+        with fit:  # new processes
+            self.assertEqual(dict(fit.run(divmod, {1: (1, 1)}, "test")), {1: (1, 0)})
 
     def test_output_of_crowdsource_goes_with_an_error(self):
         @psffit.keep_output()
@@ -342,13 +353,42 @@ class TestTileFit(unittest.TestCase):
             # and without any noise there is no width
             self.assertEqual(psffit.noise_width(block), (True, None))
 
-    def test_window_at_the_limit_of_crowdsource(self):
-        block = self.in_process().blocks[0]
+    def star(self, win: psffit.Window, psf: psfmix.StackPSF) -> float:
+        """Adds a star at x = 300.3, y = 600.2 to a window; returns its flux."""
+        flux = 90 * NOISE * 3
+        win.image[571:630, 271:330] += flux * psf(600.2, 300.3, stampsz=59)
+        return flux
+
+    def test_more_sources_than_the_limit(self):
+        """Also if only one of them is left after pruning."""
+        block, win = self.window()
+        psf = window_psf(block, win)
+        self.star(win, psf)
+        # two saturated stars of the list where there is nothing: pruned in the first pass
+        win.satstars = np.array([[700.0, 900.0], [300.0, 800.0]])
+        with mock.patch.object(psffit, "MAX_STARS", 3):
+            self.assertEqual(len(psffit.fit_window(block, win, psf, 1.0)[0]), 1)
         with (
-            mock.patch.object(psffit, "MAX_STARS", 20),
-            self.assertRaisesRegex(PipelineError, "block 0000: 20 sources or more"),
+            mock.patch.object(psffit, "MAX_STARS", 2),
+            self.assertRaisesRegex(
+                PipelineError, "T.fits, block 0000: 3 sources before .* more than 2"
+            ),
         ):
-            psffit._fit_block(block, 1.0)
+            psffit.fit_window(block, win, psf, 1.0)
+
+    def test_window_with_little_coverage(self):
+        for share in (0.6, 0.4):
+            with self.subTest(share=share):
+                block, win = self.window()
+                win.good[:, round(share * SIZE) :] = False
+                psf = window_psf(block, win)
+                flux = self.star(win, psf)
+                cat = psffit.fit_window(block, win, psf, 1.0)[0]
+                self.assertEqual(len(cat), 1)
+                self.assertTrue(cat["VALID"][0])
+                self.assertAlmostEqual(cat["X_TILE"][0], 300.3, delta=0.01)
+                self.assertAlmostEqual(cat["Y_TILE"][0], 600.2, delta=0.01)
+                self.assertAlmostEqual(cat["FLUX"][0] / flux, 1, delta=0.01)
 
     def test_wings_measured_to_a_smaller_radius(self):
         """Also in a kept file that is used again: a warning, below 30 px an error."""
@@ -415,9 +455,27 @@ class TestTileFit(unittest.TestCase):
             res.append((fit.blocks[3].number, (True, 1.0)))
             with mock.patch.object(fit, "run", return_value=iter(res)):
                 with self.assertRaisesRegex(
-                    PipelineValueError, "in only 1 of 4 blocks"
+                    PipelineValueError, "in only 1 of 4 blocks with data"
                 ):
                     fit.noise()
+
+    def test_blocks_without_data_do_not_count_for_the_noise(self):
+        tile = self.tile
+        for name, first, expected in (("one", 1000, [0]), ("none", 0, [])):
+            satmap = np.zeros((SIZE, SIZE), "u1")
+            satmap[first:], satmap[:, first:] = 1, 1  # all cores but the first
+            path = tile.path(f"{name}.satmap.fits")
+            fits.writeto(path, satmap, fits.getheader(tile.path_tile))
+            inputs = replace(tile.inputs, path_satmap=path)
+            mix = psfmix.read_mix(tile.path_mix, tile.path_tile)
+            with TileFit(inputs, tile.path_background, mix, 1) as fit:
+                if expected:
+                    k_sigma, blocks = fit.noise()
+                    self.assertAlmostEqual(k_sigma, 1, delta=0.1)
+                    self.assertEqual([b.number for b in blocks], expected)
+                else:
+                    with self.assertRaisesRegex(PipelineValueError, "only 0 of 0 bl"):
+                        fit.noise()
 
 
 class TestShapes(unittest.TestCase):
@@ -483,27 +541,26 @@ class TestShapes(unittest.TestCase):
         self.assertTrue(((e[q] >= 0) & (e[q] < 1) & (size[q] > 0)).all())
 
 
-class TestHooks(unittest.TestCase):
-    def test_functions_are_restored_after_an_error(self):
-        names = ("get_sizes", "peakfind", "psfvalsharpcut")
-        before = [getattr(cb, n) for n in names]
+class TestStampSizes(unittest.TestCase):
+    def test_function_is_restored_after_an_error(self):
+        before = cb.get_sizes
         peak, large = np.zeros((40, 40)), np.zeros((40, 40), bool)
         with self.assertRaises(ZeroDivisionError):
-            with psffit.crowdsource_hooks(peak, large, None):
-                self.assertFalse(any(getattr(cb, n) in before for n in names))
+            with psffit.stamp_sizes(peak, large, None):
+                self.assertIsNot(cb.get_sizes, before)
                 raise ZeroDivisionError
-        self.assertEqual([getattr(cb, n) for n in names], before)
+        self.assertIs(cb.get_sizes, before)
 
     def test_stamp_sizes(self):
         peak, large = np.zeros((60, 60)), np.zeros((60, 60), bool)
         peak[10, 20], large[30, 30] = 101, True
         x, y = np.array([10.2, 20.0, 30.0, 50.0]), np.array([19.8, 10.0, 30.0, 50.0])
         blist = [np.array([53.0, 24.9]), np.array([54.0, 10.0]), np.zeros(2)]
-        with psffit.crowdsource_hooks(peak, large, blist) as hooks:
+        with psffit.stamp_sizes(peak, large, blist) as last:
             sizes = cb.get_sizes(x, y, None)
         # 5 px from the listed star is too far, 4.9 px is not
         self.assertEqual(sizes.tolist(), [59, 299, 299, 19])
-        self.assertIs(hooks.sizes, sizes)
+        self.assertIs(last[0], sizes)
 
 
 if __name__ == "__main__":
