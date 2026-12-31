@@ -35,9 +35,11 @@ __all__ = [
     "saturation_map_path",
 ]
 
-# Pixels at or above this fraction of SATURATE count as saturated: peaks of
-# marginally saturated stars lose a few percent in the resampling (Lanczos)
-SATURATION_FRACTION = 0.95
+# Pixels at or above this fraction of SATURATE count as saturated. SATURATE is the
+# highest value a pixel can reach, and a saturated pixel reads lower: the value is the
+# second read minus the first, so once the second read is at the full well, more flux
+# only raises the first read and the value falls
+SATURATION_FRACTION = 0.75
 
 _WCS_KEYS = ["CTYPE1", "CTYPE2", "CUNIT1", "CUNIT2", "CRVAL1", "CRVAL2"]
 _WCS_KEYS += ["CRPIX1", "CRPIX2", "CD1_1", "CD1_2", "CD2_1", "CD2_2"]
