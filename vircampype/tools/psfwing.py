@@ -186,7 +186,7 @@ def saturated_records(
     for k, sl in enumerate(ndimage.find_objects(regions)):
         centers[k] = np.add(_center(regions[sl] == k + 1), [s.start for s in sl])
     pixels = np.array(np.nonzero(regions), "i4")
-    pixels = np.vstack([pixels, regions[tuple(pixels)] - 1])
+    pixels = np.vstack([pixels, regions[tuple(pixels)] - 1]).astype("i4")
     records = Table({"x": centers[:, 1], "y": centers[:, 0]})
     records["NPIX"] = np.bincount(pixels[2], minlength=n)
     return records, pixels
