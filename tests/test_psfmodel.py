@@ -10,11 +10,14 @@ from unittest import mock
 
 import numpy as np
 from astropy.io import fits
+from numpy.lib import recfunctions
 from scipy.ndimage import map_coordinates
 
 from tests.test_cube import make_test_setup
 from vircampype.pipeline.errors import PipelineFileNotFoundError, PipelineValueError
+from vircampype.tools import psfmix
 from vircampype.tools import psfmodel as pm
+from vircampype.tools import psfwing
 
 COLUMNS = (
     "XWIN_IMAGE",
@@ -248,6 +251,24 @@ class TestModelEvaluation(unittest.TestCase):
         with self.assertRaises(PipelineValueError):
             pm.psf_model_at(h.header, planes[:5], 1.0, 1.0)
 
+    def test_bad_position_or_card(self):
+        """The clip must not make a model of them."""
+        planes = np.stack([gaussian()] * 6)
+        for card, value, x in (
+            ("POLSCAL1", 0.0, 30.0),
+            ("POLSCAL2", -80.0, 30.0),
+            ("POLZERO1", 50.0, np.nan),
+            ("POLZERO1", 50.0, np.inf),
+        ):
+            h = model_hdu(planes).header
+            h[card] = value
+            for xx in (x, np.array([1.0, x])):
+                with (
+                    self.subTest(card=card, x=xx),
+                    self.assertRaises(PipelineValueError),
+                ):
+                    pm.psf_model_at(h, planes, xx, xx)
+
     def test_no_extrapolation(self):
         """The PSF stars are at x = 0-100, y = 0-80."""
         rng = np.random.default_rng(3)
@@ -401,37 +422,13 @@ class TestSelectStack(unittest.TestCase):
             del hdul[1].header["SATURATE"]
         self.fails(r"T_01.*\[1\]: SATURATE")
 
-    def test_damaged_model_is_named(self):
-        planes = np.stack([gaussian().astype("f4")] * 6)
-        path, infos = self.files["model"], [{"hdu": 1}]
-        hdul = fits.HDUList([fits.PrimaryHDU(), model_hdu(planes)])
-        with self.assertRaisesRegex(PipelineFileNotFoundError, f"^{path}: "):
-            pm._check_models(self.files, infos)
-        hdul.writeto(path)
-        pm._check_models(self.files, infos)
-        self.assertEqual(infos[0]["accepted"], 100)
-        with self.assertRaisesRegex(PipelineValueError, f"^{path}: 1 models for 2"):
-            pm._check_models(self.files, infos * 2)
-        del hdul[1].header["CHI2"]
-        hdul.writeto(path, overwrite=True)
-        with self.assertRaisesRegex(PipelineValueError, rf"^{path}\[1\]: .*CHI2"):
-            pm._check_models(self.files, infos)
-        with open(path, "r+b") as f:
-            f.truncate(1000)
-        with self.assertRaisesRegex(PipelineValueError, f"{path}: "):
-            pm._check_models(self.files, infos)
-
     def test_programming_errors_keep_their_type(self):
         """Only what is wrong with a file is a pipeline error that names it."""
-        planes = np.stack([gaussian().astype("f4")] * 6)
-        hdul = fits.HDUList([fits.PrimaryHDU(), model_hdu(planes)])
-        hdul.writeto(self.files["model"])
-        with self.assertRaises(KeyError):
-            pm._check_models(self.files, [{}])
+        hdu = model_hdu(np.stack([gaussian().astype("f4")] * 6))
         for name, run in (
             ("select_psf_stars", lambda: pm._select_stack(self.files, None)),
-            ("psf_fwhm", lambda: pm._check_models(self.files, [{"hdu": 1}])),
-            ("psf_ellipticity", lambda: pm._check_models(self.files, [{"hdu": 1}])),
+            ("psf_fwhm", lambda: pm._check_model(hdu, "T", {"hdu": 1})),
+            ("psf_ellipticity", lambda: pm._check_model(hdu, "T", {"hdu": 1})),
         ):
             with (
                 self.subTest(name),
@@ -442,13 +439,12 @@ class TestSelectStack(unittest.TestCase):
 
 
 class TestFailedPrograms(unittest.TestCase):
-    """A program that fails after it wrote readable files stops the step. The folder has a
-    space in its name."""
+    """A program that fails after it wrote readable files stops the step."""
 
     setUp = TestSelectStack.setUp
 
     def run_step(self, end_sex: str, end_psfex: str) -> None:
-        with tempfile.TemporaryDirectory(prefix="one tile ") as d:
+        with tempfile.TemporaryDirectory() as d:
             for key in ("image", "weight", "satmap"):
                 os.symlink(
                     self.files[key], os.path.join(d, os.path.basename(self.files[key]))
@@ -479,12 +475,19 @@ class TestFailedPrograms(unittest.TestCase):
             self.assertEqual(e.exception.returncode, code)
             self.assertIn(name, e.exception.cmd)
 
+    def test_path_with_a_space(self):
+        """SExtractor and PSFEx split it, also if the shell does not."""
+        with tempfile.TemporaryDirectory(prefix="one tile ") as d:
+            setup = make_test_setup(d, build_psf_photometry=True)
+            with self.assertRaisesRegex(PipelineValueError, "one tile .*no spaces"):
+                pm.build_stack_psf_models([os.path.join(d, "T_01.stack.fits")], setup)
+
 
 class TestQcPlots(unittest.TestCase):
     def test_only_with_qc_plots(self):
         """The programs are replaced, SExtractor by one that leaves empty files."""
         plots = ("plot_stack_models", "plot_stack_variation", "plot_stack_summary")
-        others = ("_check_models", "_correct_stack_models", "_select_stack")
+        others = ("_correct_stack_models", "_select_stack")
         new = dict.fromkeys(plots + others, mock.DEFAULT)
         for on in (True, False):
             with self.subTest(qc_plots=on), tempfile.TemporaryDirectory() as d:
@@ -571,19 +574,43 @@ class TestEmpiricalResidualCorrection(unittest.TestCase):
             ).astype("f4")
         return hdr, coeffs, true_psf, cat
 
-    def _stamp_flux(self, planes, truth, dx, dy) -> float:
-        """Fitted flux of a star of flux 1 at a sub-pixel position, with the four phases of
-        the model scaled to one sum as in psfmix."""
-        model = planes[0].copy()
-        sums = np.array([[model[i::2, j::2].sum() for j in (0, 1)] for i in (0, 1)])
-        for i, j in np.ndindex(2, 2):
-            model[i::2, j::2] *= sums.mean() / sums[i, j]
-        g = np.arange(-6.0, 7)
-        at = np.broadcast_arrays(
-            24 + (g[:, None] - dy) / 0.5, 24 + (g[None, :] - dx) / 0.5
+    def _flux_errors(self, planes, truth, hdr) -> np.ndarray:
+        """Error of the fitted flux of a star, model and star both through the renderer of
+        the tile, for the four half-pixel phases at three places of the detector."""
+        r = np.geomspace(4, 300, 20)
+        renderer = psfmix._Renderer(psfwing.Wing(r, 2e-4 * (r / 6) ** -3), "T")
+        x, y, dx, dy = (
+            q.ravel().astype(float)
+            for q in np.meshgrid([260, 500, 740], [500], [0, 0.49], [0, 0.49])
         )
-        star, m = (map_coordinates(q, at, order=3) for q in (truth, model))
-        return float((star * m).sum() / (m * m).sum())
+        star, model = (
+            renderer.stamps(
+                renderer.cores(pm.psf_model_at(hdr, p, x, y)), dy, dx, 19, False
+            )[0]
+            for p in (truth, planes)
+        )
+        return (star * model).sum((1, 2)) / (model * model).sum((1, 2)) - 1
+
+    def _observe(self, truth, hdr, cat, flux, noise=5.0, neighbors=0) -> None:
+        """New cutouts of the stars in ``cat``: spatial model ``truth``, noise, and per
+        star ``neighbors`` others at random places with fluxes that do not depend on its
+        own."""
+        rng = np.random.default_rng(11)
+        g = np.arange(-12.0, 13)
+        x, y = cat["XWIN_IMAGE"], cat["YWIN_IMAGE"]
+        for i, p in enumerate(pm.psf_model_at(hdr, truth, x, y)):
+            image = rng.normal(0, noise, (25, 25))
+            places = [(0.0, 0.0, flux[i])]
+            for r, a in rng.uniform((1.5, 0), (12, 2 * np.pi), (neighbors, 2)):
+                places.append((r * np.cos(a), r * np.sin(a), 60 / rng.uniform(0.03, 1)))
+            for ex, ey, f in places:
+                dx, dy = (q[i] - np.round(q[i]) + e for q, e in ((x, ex), (y, ey)))
+                at = np.broadcast_arrays(
+                    24 + (g[:, None] - dy) * 2, 24 + (g[None, :] - dx) * 2
+                )
+                image += f * map_coordinates(p, at, order=3)
+            cat["VIGNET"][i] = image
+        cat["SNR_WIN"] = flux / 40
 
     def test_recovers_the_psf(self):
         for sigma in (0.78, 1.27):  # FWHM 1.8 and 3.0 px: one method for all
@@ -596,34 +623,53 @@ class TestEmpiricalResidualCorrection(unittest.TestCase):
                 np.testing.assert_array_equal(out[1:], coeffs[1:])
                 np.testing.assert_array_equal(out[0][~inside], coeffs[0][~inside])
 
-    def test_flux_does_not_depend_on_the_subpixel_position(self):
-        """An error of one phase of the model grid gets about half as large. The rest is in
-        the fluxes that the residuals are divided by."""
-        hdr, coeffs, true_psf, cat = self._synthetic_psf_and_stars(sigma=0.9)
-        coeffs[0] = true_psf
-        coeffs[0][23:26, 23:26] *= [[1, 0.97, 1], [0.97, 1, 0.97], [1, 0.97, 1]]
-        out = pm.correct_psf_residuals(hdr, coeffs, cat)
+    def test_flux_of_a_spatial_model(self):
+        """Noisy stars, a PSF that changes over the detector, few stars in one phase and
+        planes as PSFEx stores them: fluxes good to 2 mmag everywhere."""
+        hdr, _, _, cat = self._synthetic_psf_and_stars(n_stars=300, sigma=0.9)
+        y, x = (np.mgrid[:49, :49] - 24) * 0.5
 
-        def spread(planes):
-            at = ((0, 0), (0.25, 0.25), (0.5, 0.0), (0.5, 0.5))
-            return np.ptp([self._stamp_flux(planes, true_psf, *q) for q in at])
+        def gauss(s):
+            return np.exp(-(x**2 + y**2) / 2 / s**2) / (2 * np.pi * s**2)
 
-        self.assertGreater(spread(coeffs), 0.005)
-        self.assertLess(spread(out), 0.6 * spread(coeffs))
+        truth = np.zeros((6, 49, 49))
+        truth[0], truth[1] = gauss(0.9), gauss(0.95) - gauss(0.85)
+        radius = np.hypot(x, y)
+        ringing = 0.02 * np.cos(np.pi * radius) * np.exp(-(radius**2) / 8)
+        model = truth.copy()
+        model[0] += ringing * truth.max()
+        few = np.arange(300) % 8 > 0  # these are not in one of the phases
+        for c in ("XWIN_IMAGE", "YWIN_IMAGE"):
+            sub = np.random.default_rng(len(c) + ord(c[0])).uniform(-0.2, 0.2, 300)
+            other = np.random.default_rng(ord(c[0])).random(300) < 0.5
+            cat[c] = np.round(cat[c]) + np.where(few & other, 0.5, 0.0) + sub
+        self._observe(truth, hdr, cat, np.geomspace(4e3, 4e4, 300))
+        out = pm.correct_psf_residuals(hdr, model.astype("f4"), cat)
+        before, after = (self._flux_errors(q, truth, hdr) for q in (model, out))
+        self.assertGreater(np.abs(before).max(), 0.004)
+        self.assertLess(np.abs(after).max(), 0.002)
 
-    def test_neighbor_light(self):
-        """A flat pedestal that neighbors leave in the model goes away. The faint stars
-        have such light in their cutouts too, the brightest do not notice it."""
-        hdr, coeffs, true_psf, cat = self._synthetic_psf_and_stars(n_stars=800)
-        flux = np.where(np.arange(800) < 150, 1e5, 2e3)
-        cat["SNR_WIN"] = flux / 100 + np.arange(800) / 1000
-        cat["VIGNET"] *= (flux / cat["VIGNET"].sum(axis=(1, 2)))[:, None, None]
-        cat["VIGNET"] += 1.0
-        coeffs[0] = true_psf + 7e-5  # 0.8 % of the flux inside 6 px
-        out = pm.correct_psf_residuals(hdr, coeffs, cat)
+    def test_neighbors(self):
+        """Neighbors are light in the wings of the mean star. The faint stars show it, the
+        brightest hardly."""
+        hdr, coeffs, true_psf, cat = self._synthetic_psf_and_stars(n_stars=300)
+        truth = np.zeros((6, 49, 49))
+        truth[0] = true_psf
+        flux = np.where(np.arange(300) < 110, 4e4, 3e3)
+        self._observe(truth, hdr, cat, flux, neighbors=5)
         r = np.hypot(*(np.mgrid[:49, :49] - 24)) * 0.5
-        left = (out[0] - true_psf)[(r > 3) & (r < pm.CORR_RADIUS)]
-        self.assertLess(abs(np.median(left)), 0.3 * 7e-5)
+        # as PSFEx: the light of the neighbors of the mean star, in units of its flux
+        ring = np.hypot(*np.mgrid[-12:13, -12:13])
+        ring = (ring > 4) & (ring < 9)
+        level = np.mean(cat["VIGNET"][:, ring].mean(1) / flux)
+        model = truth.copy()
+        model[0] += level * np.clip(r / 3, 0, 1)
+        out = pm.correct_psf_residuals(hdr, model, cat)
+        wing = (r > 3) & (r < pm.CORR_RADIUS)
+        light = [100 * (q[0] - true_psf)[wing].sum() / 4 for q in (model, out)]
+        self.assertGreater(light[0], 1.0)  # percent of the star
+        self.assertLess(abs(light[1]), 0.3 * light[0])
+        self.assertLess(np.abs(self._flux_errors(out, truth, hdr)).max(), 0.004)
 
     def test_model_that_cannot_be_corrected(self):
         hdr, coeffs, _, cat = self._synthetic_psf_and_stars()
@@ -632,7 +678,7 @@ class TestEmpiricalResidualCorrection(unittest.TestCase):
         negative = cat.copy()
         negative["VIGNET"][np.argmax(cat["SNR_WIN"])] *= -1
         for stars, planes, message in (
-            (every, coeffs, "100 stars leave .* bins empty"),
+            (every, coeffs, r"100 stars, \[.*, 0.*\] in the half-pixel phases"),
             (negative, coeffs, "PSF star at .*: flux -"),
             (cat, coeffs[:, 1:-1, 1:-1], "49 x 49 steps .* not .47, 47"),
         ):
@@ -642,100 +688,79 @@ class TestEmpiricalResidualCorrection(unittest.TestCase):
             ):
                 pm.correct_psf_residuals(hdr, planes, stars)
 
-    def test_correct_stack_models_updates_fits_in_place(self):
-        hdr, coeffs, true_psf, cat = self._synthetic_psf_and_stars(n_stars=400)
+    def _write(self, folder: str, planes: list[np.ndarray], hdr, cat) -> dict[str, str]:
+        """Model file with one detector per entry of ``planes``, all with the same stars."""
+        files = {k: os.path.join(folder, f"T_01.stack.{k}") for k in ("psf", "cat")}
+        models, stars = [fits.PrimaryHDU()], [fits.PrimaryHDU()]
+        for p in planes:
+            models.append(model_hdu(p.astype("f4")))
+            models[-1].header.update(hdr)
+            stars += [fits.BinTableHDU(), fits.BinTableHDU(cat)]
+        fits.HDUList(models).writeto(files["psf"], overwrite=True)
+        fits.HDUList(stars).writeto(files["cat"], overwrite=True)
+        return {"model": files["psf"], "stars": files["cat"]}
+
+    def test_correct_stack_models(self):
+        hdr, coeffs, true_psf, cat = self._synthetic_psf_and_stars()
         with tempfile.TemporaryDirectory() as d:
-            psf_path = os.path.join(d, "T_01.stack.psf")
-            cat_path = os.path.join(d, "T_01.stack.cat")
-            mask_col = fits.Column(
-                name="PSF_MASK",
-                format=f"{coeffs.size}E",
-                dim=f"({coeffs.shape[2]},{coeffs.shape[1]},{coeffs.shape[0]})",
-                array=coeffs[None, ...].astype("f4"),
+            files = self._write(d, [coeffs, coeffs], hdr, cat)
+            infos = [{"hdu": 1}, {"hdu": 2}]
+            pm._correct_stack_models(files, infos)
+            self.assertEqual(
+                sorted(os.listdir(d)), ["T_01.stack.cat", "T_01.stack.psf"]
             )
-            psf_hdu = fits.BinTableHDU.from_columns([mask_col], header=hdr)
-            fits.HDUList([fits.PrimaryHDU(), psf_hdu]).writeto(psf_path)
+            with fits.open(files["model"]) as f:
+                for hdu, info in zip(f[1:], infos, strict=True):
+                    self.assertTrue(hdu.header["PSFCORR"])
+                    self.assertEqual(info["accepted"], 100)
+                    new = np.asarray(hdu.data["PSF_MASK"][0], dtype=float)
+                    np.testing.assert_allclose(
+                        new, pm.correct_psf_residuals(hdr, coeffs, cat), atol=1e-7
+                    )
+                    self.assertAlmostEqual(info["fwhm"], pm.psf_fwhm(new[0], 0.5))
 
-            cat_hdu = fits.BinTableHDU(cat)
-            fits.HDUList([fits.PrimaryHDU(), fits.BinTableHDU(), cat_hdu]).writeto(
-                cat_path
-            )
-
-            pm._correct_stack_models({"model": psf_path, "stars": cat_path})
-            with fits.open(psf_path) as hdul:
-                self.assertTrue(hdul[1].header["PSFCORR"])
-                updated = np.asarray(hdul[1].data["PSF_MASK"][0], dtype=float)
-                self.assertGreater(updated[0, 24, 20], 0.0)
-                self.assertLess(
-                    abs(updated[0, 24, 20] - true_psf[24, 20]),
-                    0.3 * abs(coeffs[0, 24, 20] - true_psf[24, 20]),
+    def test_file_that_cannot_be_corrected(self):
+        """The error names the file, and the model file stays as it was. The checks are
+        those of the corrected models too."""
+        hdr, coeffs, _, cat = self._synthetic_psf_and_stars()
+        nan, saddle = coeffs.copy(), coeffs.copy()
+        nan[0, 24, 24] = np.nan
+        saddle[4] = (
+            -5 * coeffs[0]
+        )  # term xy: positive in the center, not in two corners
+        no_cutouts = recfunctions.drop_fields(cat, "VIGNET")
+        for name, second, cards, stars, message in (
+            ("NaN", nan, {}, cat, r"T_01.stack.psf\[2\]: .*not finite"),
+            ("corner", saddle, {}, cat, r"T_01.stack.psf\[2\]: .*not positive"),
+            ("few", coeffs, {"ACCEPTED": 49}, cat, r"T_01.stack.psf\[1\]: .* 49 stars"),
+            ("cutouts", coeffs, {}, no_cutouts, "^/.*T_01.stack.cat: .*VIGNET"),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as d:
+                files = self._write(
+                    d, [coeffs, second], fits.Header({**hdr, **cards}), stars
                 )
-                np.testing.assert_allclose(updated[1:], coeffs[1:], atol=1e-7)
+                with open(files["model"], "rb") as f:
+                    before = f.read()
+                with self.assertRaisesRegex(PipelineValueError, message):
+                    pm._correct_stack_models(files, [{"hdu": 1}, {"hdu": 2}])
+                with open(files["model"], "rb") as f:
+                    self.assertEqual(f.read(), before)
+                self.assertEqual(len(os.listdir(d)), 2)
 
-    def test_correct_stack_models_fails_cleanly_without_partial_write(self):
-        hdr, coeffs, _, cat = self._synthetic_psf_and_stars(n_stars=400)
+    def test_missing_or_damaged_files(self):
+        hdr, coeffs, _, cat = self._synthetic_psf_and_stars()
         with tempfile.TemporaryDirectory() as d:
-            psf_path = os.path.join(d, "T_01.stack.psf")
-            cat_path = os.path.join(d, "T_01.stack.cat")
-            mask_col = fits.Column(
-                name="PSF_MASK",
-                format=f"{coeffs.size}E",
-                dim=f"({coeffs.shape[2]},{coeffs.shape[1]},{coeffs.shape[0]})",
-                array=coeffs[None, ...].astype("f4"),
-            )
-            # Two PSF extensions vs one LDAC catalog pair -> layout mismatch
-            hdu1 = fits.BinTableHDU.from_columns([mask_col], header=hdr)
-            hdu2 = fits.BinTableHDU.from_columns([mask_col], header=hdr)
-            fits.HDUList([fits.PrimaryHDU(), hdu1, hdu2]).writeto(psf_path)
-
-            with self.assertRaises(PipelineFileNotFoundError):
-                pm._correct_stack_models({"model": psf_path, "stars": cat_path})
-
-            cat_hdu = fits.BinTableHDU(cat)
-            fits.HDUList([fits.PrimaryHDU(), fits.BinTableHDU(), cat_hdu]).writeto(
-                cat_path
-            )
-            with self.assertRaises(PipelineValueError):
-                pm._correct_stack_models({"model": psf_path, "stars": cat_path})
-            # Neither extension was partially modified
-            with fits.open(psf_path) as hdul:
-                self.assertNotIn("PSFCORR", hdul[1].header)
-                np.testing.assert_allclose(
-                    hdul[1].data["PSF_MASK"][0], coeffs.astype("f4")
-                )
-
-            # Matching layout, but detector 2 has NaN coefficients -> raises before write
-            bad = coeffs.copy()
-            bad[0, 24, 24] = np.nan
-            bad_col = fits.Column(
-                name="PSF_MASK",
-                format=f"{bad.size}E",
-                dim=f"({bad.shape[2]},{bad.shape[1]},{bad.shape[0]})",
-                array=bad[None, ...].astype("f4"),
-            )
-            fits.HDUList(
-                [
-                    fits.PrimaryHDU(),
-                    fits.BinTableHDU.from_columns([mask_col], header=hdr),
-                    fits.BinTableHDU.from_columns([bad_col], header=hdr),
-                ]
-            ).writeto(psf_path, overwrite=True)
-            fits.HDUList(
-                [
-                    fits.PrimaryHDU(),
-                    fits.BinTableHDU(),
-                    fits.BinTableHDU(cat),
-                    fits.BinTableHDU(),
-                    fits.BinTableHDU(cat),
-                ]
-            ).writeto(cat_path, overwrite=True)
-            with self.assertRaises(PipelineValueError):
-                pm._correct_stack_models({"model": psf_path, "stars": cat_path})
-            with fits.open(psf_path) as hdul:
-                self.assertNotIn("PSFCORR", hdul[1].header)
-                np.testing.assert_allclose(
-                    hdul[1].data["PSF_MASK"][0], coeffs.astype("f4")
-                )
+            files = self._write(d, [coeffs], hdr, cat)
+            for key in ("model", "stars"):
+                other = os.path.join(d, "none")
+                with self.assertRaisesRegex(PipelineFileNotFoundError, f"^{other}: "):
+                    pm._correct_stack_models({**files, key: other}, [{"hdu": 1}])
+            with self.assertRaisesRegex(PipelineValueError, "1 models for 2 detectors"):
+                pm._correct_stack_models(files, [{"hdu": 1}, {"hdu": 2}])
+            with open(files["model"], "r+b") as f:
+                f.truncate(1000)
+            with self.assertRaisesRegex(PipelineValueError, f"^{files['model']}: "):
+                pm._correct_stack_models(files, [{"hdu": 1}])
 
 
 if __name__ == "__main__":
