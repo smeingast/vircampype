@@ -1,8 +1,8 @@
 """Fit of a whole tile with crowdsource (PSF photometry, 4.0).
 
-The tile is fitted in windows of 1324 x 1324 px. The core of a window is one cell of a
-1024 px grid, the margin around it 150 px; at the edge of the tile the window is moved
-inwards. Only sources, model and sky of the core are kept.
+The tile is fitted in windows of 1424 x 1424 px. The core of a window is one cell of a
+1024 px grid, the margin around it 200 px, half the largest stamp of the PSF; at the edge
+of the tile the window is moved inwards. Only sources, model and sky of the core are kept.
 
 Two passes over the blocks: the noise width of every block, whose median over the tile is
 the factor K_SIGMA between the noise of the detection images (``tools/detection.py``) and
@@ -73,7 +73,7 @@ __all__ = [
 ]
 
 CORE = 1024  # px
-MARGIN = 150  # px; of a star farther out the last 49 px of the model are missing
+MARGIN = STAMP_MAX // 2 + 1  # px; every star whose model reaches the core is fitted
 SIZE = CORE + 2 * MARGIN  # window (px)
 
 THRESHOLD = 5.0  # detection, sigma

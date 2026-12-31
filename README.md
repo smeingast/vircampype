@@ -350,7 +350,7 @@ In the vicinity of bright stars, the classification (`CLS`) and the photometry o
 With `build_psf_photometry: true` the tile gets a second source list, made by fitting the PSF to all sources at the
 same time ([crowdsource](https://github.com/schlafly/crowdsource), a fixed version with a few small changes is part of
 the package). The products of SExtractor (SX) stay as they are. The fit runs in `n_jobs_psf` processes. Each
-takes 1-2 GB, and up to 7 GB in crowded fields (45,000 sources in a window of 1324 x 1324 px). A window with more than
+takes 1-2 GB, and up to 8 GB in crowded fields (52,000 sources in a window of 1424 x 1424 px). A window with more than
 80,000 sources could need 12 GB and stops the run with an error that names it.
 
 | File | Content |

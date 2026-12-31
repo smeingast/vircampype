@@ -157,6 +157,16 @@ class TestBlocks(unittest.TestCase):
         inside = [b.in_core(x, np.zeros(3)).tolist() for b in make_blocks(shape)[:2]]
         self.assertEqual(inside, [[True, False, False], [False, True, True]])
 
+    def test_margin_holds_every_star_that_reaches_the_core(self):
+        shape, half = (3 * SIZE, 3 * SIZE), psfmix.STAMP_MAX // 2
+        for b in make_blocks(shape):
+            for start, low, high, size in (
+                (b.x0, b.cx0, b.cx1, shape[1]),
+                (b.y0, b.cy0, b.cy1, shape[0]),
+            ):
+                self.assertLessEqual(start, max(0, low - half))
+                self.assertGreaterEqual(start + SIZE, min(size, high + half))
+
     def test_numbers_of_the_blocks(self):
         numbers = [b.number for b in make_blocks((2100, 3000))]
         self.assertEqual(numbers, [0, 1, 2, 100, 101, 102, 200, 201, 202])
