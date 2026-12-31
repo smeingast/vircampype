@@ -77,9 +77,10 @@ MARGIN = STAMP_MAX // 2 + 1  # px; every star whose model reaches the core is fi
 SIZE = CORE + 2 * MARGIN  # window (px)
 
 THRESHOLD = 5.0  # detection, sigma
-# Sources of a window before pruning, for at most 12 GB per process. Measured in windows
+# Sources of a window before pruning, for at most 13 GB per process. Measured in windows
 # with 1,000 to 45,200 sources: peak memory = 1.0 GB + 0.13 MB per source, up to 0.5 GB
-# more; with a detection threshold of 1.2 sigma 71,400 sources took 7.8 GB
+# more; with a detection threshold of 1.2 sigma 71,400 sources took 7.8 GB. 146 stamps
+# of 399 px (saturated stars) took 1.2 GB more than stamps of 299 px
 MAX_STARS = 80000
 MAX_ITER = 10  # passes of crowdsource, one more for the final numbers
 SHARP_FACTOR = 0.35  # psfvalsharpcutfac of fit_im, applied to all pixels
@@ -660,7 +661,8 @@ class TileFit:
     mix : PsfMix
         Everything of the stacks (``read_mix``); the kept file is checked here.
     n_workers : int
-        Number of processes. Each takes 1 GB + 0.13 MB per source of a window.
+        Number of processes. Each takes 1 GB + 0.13 MB per source of a window, and
+        about 8 MB more per saturated star.
     """
 
     def __init__(
