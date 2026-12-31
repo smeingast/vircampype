@@ -159,7 +159,7 @@ class TestPsfCatalog(StepCase):
         kwargs = calls.build_catalog.call_args[1]
         self.assertEqual(kwargs["rows"], "cat")  # the rows of the fit and no others
         self.assertIs(kwargs["reference"], reference)
-        self.assertIs(kwargs["wings"], calls.read_mix.return_value.wings)
+        self.assertIs(kwargs["law"], calls.read_mix.return_value.tile_law)
         self.assertEqual(kwargs["statistics"], calls.read_statistics.return_value)
         self.assertEqual(kwargs["zp"], 24.9)
         self.assertEqual(kwargs["floor"], setup.photometric_error_floor)

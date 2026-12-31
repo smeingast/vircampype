@@ -13,6 +13,7 @@ again after they are gone:
 
     PRIMARY           TILE, BAND, NHDU, SHA_IMG, SHA_WHT (pixels of the tile and its weight)
     SCALE, I_<o>      flux scales and wing laws, see ``psfwing.measure_wings``
+    TILE_LAW          wing law of the tile
     PSF_<oo>_<dd>     PSFEx model of detector d of stack o
     WEIGHT_<oo>_<dd>  its weight on the pixels of the stack, with the WCS of the stack
 
@@ -74,6 +75,7 @@ class PsfMix:
     stacks: tuple[StackHdu, ...]  # path and HDU are those of the weight in this file
     models: tuple[tuple[fits.Header, np.ndarray], ...]  # header and PSFEx planes
     wings: dict[int, Wing]  # by offset
+    tile_law: Wing
     scale: dict[tuple[int, int], float]  # by offset and detector
     wing_radius: float  # px, the law of the tile is measured to here
 
@@ -274,7 +276,7 @@ def read_mix(path: str, path_tile: str) -> PsfMix:
                 model = f[hdu.name.replace("WEIGHT_", "PSF_")]
             stacks.append(stack)
             models.append(_read_model(model, model.name))
-        wings, scale = load_wings(f, "wing laws")
+        wings, scale, tile_law = load_wings(f, "wing laws")
         radius = positive_card(f["SCALE"].header, "PSFWINGR", "SCALE")
     keys = [(s.offset, s.detector) for s in stacks]
     if not keys or len(set(keys)) != len(keys):
@@ -285,7 +287,7 @@ def read_mix(path: str, path_tile: str) -> PsfMix:
         raise PipelineValueError(
             f"{path}: wing law measured only out to {radius:g} px, not {R_TOTAL:g}"
         )
-    return PsfMix(path, tuple(stacks), tuple(models), wings, scale, radius)
+    return PsfMix(path, tuple(stacks), tuple(models), wings, tile_law, scale, radius)
 
 
 _OPEN: dict[tuple, fits.HDUList] = {}  # the kept file in use, see _open_weights

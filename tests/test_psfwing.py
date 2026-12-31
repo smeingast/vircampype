@@ -96,18 +96,23 @@ class TestLoadWings(unittest.TestCase):
         t = Table(rows=list(rows), names=("OFFSET", "DETECTOR", "G"))
         law = Table({"R": np.arange(4.0, 10), "S": np.arange(4.0, 10) ** -3})
         laws = [fits.BinTableHDU(law, name=f"I_{o}") for o in offsets]
+        of_tile = Table({"R": np.arange(4.0, 10), "S": np.arange(4.0, 10) ** -2})
+        laws.append(fits.BinTableHDU(of_tile, name="TILE_LAW"))
         return [fits.BinTableHDU(t, name="SCALE"), *laws]
 
     def test_tables(self):
-        wings, scale = load_wings(self.tables(), "T")
+        wings, scale, tile_law = load_wings(self.tables(), "T")
         self.assertEqual(sorted(wings), [1, 2])
+        self.assertAlmostEqual(float(wings[1](5.0)), 5**-3)
+        self.assertAlmostEqual(float(tile_law(5.0)), 5**-2)
         self.assertEqual(scale, {(1, 1): 1.0, (1, 2): 1.01, (2, 1): 0.99})
 
     def test_tables_that_are_not_complete(self):
         bad = self.tables()
         bad[1].columns.change_name("S", "T")
         for tables, message in (
-            (self.tables()[1:], "^T: needs one SCALE"),
+            (self.tables()[1:], "^T: needs one table SCALE, has 0"),
+            (self.tables()[:-1], "^T: needs one table TILE_LAW, has 0"),
             (self.tables(offsets=(1, 2, 2)), r"^T\[I_2\]: second"),
             (self.tables(offsets=(1, 2, "01")), r"^T\[I_01\]: second"),
             (self.tables(offsets=(1,)), r"^T: wing laws of stacks \[1\]"),
@@ -251,8 +256,8 @@ class TestMeasureWings(unittest.TestCase):
 
     def test_scales_and_laws_of_a_stack(self):
         hdus = measure_wings(self.inputs, self.path_2mass)
-        self.assertEqual([h.name for h in hdus], ["SCALE", "I_1"])
-        wings, scale = load_wings(hdus, "T")
+        self.assertEqual([h.name for h in hdus], ["SCALE", "TILE_LAW", "I_1"])
+        wings, scale, tile_law = load_wings(hdus, "T")
         self.assertEqual(sorted(scale), [(1, 1), (1, 2)])
         # flux in 6-30 px: about 0.3 in the tile, between the detectors in the stack
         w = [law.flux(6, 30) for law in self.stack_laws]
@@ -270,6 +275,9 @@ class TestMeasureWings(unittest.TestCase):
         self.assertGreater(t["NSTARS"].min(), 15)
         g = (1 + w_tile) / (1 + t["W_STACK"] + t["DEV"])
         np.testing.assert_allclose([scale[1, 1], scale[1, 2]], g, rtol=1e-12)
+        # the measured law of the tile, not that of the stack
+        r = RADII[(RADII > 4) & (RADII < 50)]
+        np.testing.assert_allclose(tile_law(r), self.tile_law(r), rtol=0.012)
         # the outer halo is that of the tile
         g_stack = (1 + w_tile) / (1 + t["W_STACK"][0])
         r = np.array([35.0, 50.0, 70.0])

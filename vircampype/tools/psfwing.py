@@ -464,9 +464,10 @@ def measure_wings(inputs: PsfInputs, path_2mass: str) -> list[fits.BinTableHDU]:
     Returns
     -------
     list[astropy.io.fits.BinTableHDU]
-        SCALE, one row per detector with its scale G, and ``I_<offset>``, the law (R, S)
-        of every stack; see ``load_wings``. The card PSFWINGR of SCALE is the radius (px)
-        out to which the law of the tile is measured; it is extrapolated beyond.
+        SCALE, one row per detector with its scale G, TILE_LAW, the law (R, S) of the
+        tile, and ``I_<offset>``, that of every stack; see ``load_wings``. The card
+        PSFWINGR of SCALE is the radius (px) out to which the law of the tile is
+        measured; it is extrapolated beyond.
     """
     if not inputs.stacks:
         raise PipelineValueError(f"{inputs.path_tile}: no stacks")
@@ -524,20 +525,28 @@ def measure_wings(inputs: PsfInputs, path_2mass: str) -> list[fits.BinTableHDU]:
     scales = fits.BinTableHDU(Table(rows=rows, names=names), name="SCALE")
     scales.header["W_TILE"], scales.header["R_TOTAL"] = w_tile, R_TOTAL
     scales.header["PSFWINGR"] = radius
-    return [scales, *laws]
+    of_tile = Table({"R": tile_law.r, "S": tile_law.s})
+    return [scales, fits.BinTableHDU(of_tile, name="TILE_LAW"), *laws]
 
 
 def load_wings(
     hdul: fits.HDUList | list[fits.BinTableHDU], where: str
-) -> tuple[dict[int, Wing], dict[tuple[int, int], float]]:
-    """({offset: law}, {(offset, detector): scale}) from the tables of
+) -> tuple[dict[int, Wing], dict[tuple[int, int], float], Wing]:
+    """({offset: law}, {(offset, detector): scale}, law of the tile) from the tables of
     ``measure_wings``; ``where`` is the file named in errors."""
-    tables = [h for h in hdul if h.name == "SCALE" or h.name[:2] == "I_"]
-    if [h.name for h in tables].count("SCALE") != 1:
-        raise PipelineValueError(f"{where}: needs one SCALE and one I_<o> per stack")
+    tables = [h for h in hdul if h.name in ("SCALE", "TILE_LAW") or h.name[:2] == "I_"]
+    for name in ("SCALE", "TILE_LAW"):
+        if (n := [h.name for h in tables].count(name)) != 1:
+            raise PipelineValueError(
+                f"{where}: needs one table {name}, has {n}; make the file again with the "
+                f"stacks"
+            )
     wings, scale = {}, {}
     for h in tables:
         with named_errors(f"{where}[{h.name}]"):
+            if h.name == "TILE_LAW":
+                tile_law = Wing(np.array(h.data["R"]), np.array(h.data["S"]))
+                continue
             if h.name != "SCALE":
                 offset = int(h.name.removeprefix("I_"))
                 if offset in wings:
@@ -552,4 +561,4 @@ def load_wings(
         raise PipelineValueError(
             f"{where}: wing laws of stacks {sorted(wings)}, scales of other stacks"
         )
-    return wings, scale
+    return wings, scale, tile_law

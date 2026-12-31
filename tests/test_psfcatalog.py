@@ -95,7 +95,7 @@ class Files:
             np.array([12.0]),
         )
         r = np.geomspace(4, 200, 20)
-        self.wings = {k: Wing(r, a * r**-3) for k, a in ((1, 0.1), (2, 0.4))}
+        self.law = Wing(r, 0.2 * r**-3)
         self.inputs = PsfInputs(
             band="H",
             path_tile=f"{self.base}.fits",
@@ -152,7 +152,7 @@ class Files:
             inputs=self.inputs,
             statistics=read_statistics(f"{self.base}.full.fits.ctab"),
             reference=self.reference,
-            wings=self.wings,
+            law=self.law,
             zp=25.0,
             floor=floor,
             survey="SURVEY",
@@ -251,22 +251,22 @@ class TestCatalog(unittest.TestCase):
         rows = Table(dict(zip(("X_TILE", "Y_TILE"), rng.uniform(0, 400, (2, 500)))))
         rows["X_TILE"][:40], rows["Y_TILE"][:40] = x + 1, y  # on the stars
         header = fits.getheader(files.inputs.path_tile)
-        halo = halo_level("T", rows, header, ref, 25.0, files.wings)
+        halo = halo_level("T", rows, header, ref, 25.0, files.law)
         r = np.hypot(rows["X_TILE"] - x[:, None], rows["Y_TILE"] - y[:, None])
-        # geometric mean of 0.1 and 0.4 r^-3, BACKSIG 5
+        # S = 0.2 r^-3, BACKSIG 5
         every = 10 ** (-0.4 * (mag[:, None] - 25)) * 0.2 * np.maximum(r, 3.5) ** -3 / 5
         np.testing.assert_allclose(halo, every.max(axis=0), rtol=1e-6)
         self.assertGreater(len(set(every.argmax(axis=0))), 10)
         none = replace(ref, bright_sky=ref.bright_sky[:0], bright_mag=mag[:0])
-        halo = halo_level("T", rows, header, none, 25.0, files.wings)
+        halo = halo_level("T", rows, header, none, 25.0, files.law)
         self.assertFalse(halo.any())
         lost = SkyCoord(np.append(ra, np.nan), np.append(dec, np.nan), unit="deg")
         lost = replace(ref, bright_sky=lost, bright_mag=np.append(mag, 5.0))
         with self.assertRaisesRegex(PipelineValueError, "^T: 1 bright 2MASS stars"):
-            halo_level("T", rows, header, lost, 25.0, files.wings)
+            halo_level("T", rows, header, lost, 25.0, files.law)
         del header["BACKSIG"]
         with self.assertRaisesRegex(PipelineValueError, "^T: BACKSIG missing"):
-            halo_level("T", rows, header, ref, 25.0, files.wings)
+            halo_level("T", rows, header, ref, 25.0, files.law)
 
     def test_halo_of_a_law_that_rises(self):
         """The farther and fainter star can have the brighter halo."""
@@ -280,7 +280,7 @@ class TestCatalog(unittest.TestCase):
         )
         rows = Table({"X_TILE": [110.0], "Y_TILE": [200.0]})
         header = fits.getheader(files.inputs.path_tile)
-        halo = halo_level("T", rows, header, ref, 25.0, {1: wing})
+        halo = halo_level("T", rows, header, ref, 25.0, wing)
         np.testing.assert_allclose(halo, [10 ** (0.4 * 14.5) * 1e-3 / 5], rtol=1e-6)
 
     def test_no_sextractor_source(self):

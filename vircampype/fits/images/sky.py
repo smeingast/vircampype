@@ -4369,7 +4369,7 @@ class Tile(SkyImages):
                 inputs=inputs,
                 statistics=statistics,
                 reference=reference,
-                wings=mix.wings,
+                law=mix.tile_law,
                 zp=zp[0],
                 floor=floor,
                 survey=setup.survey_name,

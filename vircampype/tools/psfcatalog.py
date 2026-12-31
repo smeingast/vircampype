@@ -289,7 +289,7 @@ def halo_level(
     header: fits.Header,
     reference: Reference,
     zp: float,
-    wings: dict[int, Wing],
+    law: Wing,
 ) -> np.ndarray:
     """
     HALO: the largest surface brightness of a bright star at every position, in units of
@@ -307,10 +307,8 @@ def halo_level(
         Its bright stars: all of 2MASS brighter than the limit of the calibration.
     zp : float
         Zero point of the PSF fluxes.
-    wings : dict[int, Wing]
-        Wing laws of the stacks (``PsfMix.wings``). S is their geometric mean, constant
-        inside R_NEAR. It stands for the law of the tile, which the kept file does not
-        hold inside R_TOTAL.
+    law : Wing
+        S, the wing law of the tile (``PsfMix.tile_law``), taken constant inside R_NEAR.
     """
     x, y = (np.asarray(rows[c], float) for c in ("X_TILE", "Y_TILE"))
     sky, noise = reference.bright_sky, positive_card(header, "BACKSIG", name)
@@ -324,8 +322,7 @@ def halo_level(
     flux, level = 10 ** (-0.4 * (reference.bright_mag - zp)), np.zeros(len(x))
     for a, b, f in zip(xs, ys, flux):
         r = np.maximum(np.hypot(x - a, y - b), R_NEAR)
-        law = np.exp(np.mean([np.log(w(r)) for w in wings.values()], axis=0))
-        level = np.maximum(level, f * law / noise)
+        level = np.maximum(level, f * law(r) / noise)
     return level
 
 
@@ -361,7 +358,7 @@ def build_catalog(
     inputs: PsfInputs,
     statistics: tuple[fits.FITS_rec, fits.FITS_rec, str],
     reference: Reference,
-    wings: dict[int, Wing],
+    law: Wing,
     zp: float,
     floor: float,
     survey: str,
@@ -379,7 +376,7 @@ def build_catalog(
         Of the tile. Reads the statistics images.
     statistics : tuple[fits.FITS_rec, fits.FITS_rec, str]
         ``read_statistics`` of the calibrated full catalog.
-    reference, wings
+    reference, law
         See ``halo_level``.
     zp : float
         Zero point of the PSF fluxes.
@@ -462,7 +459,7 @@ def build_catalog(
         out[c] = v.astype("f4")
     out["SURVEY"] = np.full(len(out), survey, dtype="U10")
 
-    halo = halo_level(name, rows, header, reference, zp, wings)
+    halo = halo_level(name, rows, header, reference, zp, law)
     out["HALO"] = halo.astype("f4")
     out["QFLG"] = quality_flag(err, usable, out["HALO"], out["SPREAD_MODEL"])
     letters = {k: int((out["QFLG"] == k).sum()) for k in "ABCDEHX"}

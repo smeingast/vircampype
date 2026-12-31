@@ -356,7 +356,7 @@ takes 1-2 GB, and up to 7 GB in crowded fields (45,000 sources in a window of 13
 | File | Content |
 |---|---|
 | `products/tile/<name>.psf.sources.fits` | the catalog, in the layout of an ESO source list |
-| `products/tile/<name>.psfmix.fits` | the PSF of the tile: PSF models, weights and positions of the stacks and the measured PSF wings. Keep it: the catalog can then be made again without the stacks |
+| `products/tile/<name>.psfmix.fits` | the PSF of the tile: PSF models, weights and positions of the stacks and the measured PSF wings of the stacks and the tile. Keep it: the catalog can then be made again without the stacks |
 | `qc/photometry/<name>.psf.phot.1D.pdf` | difference to 2MASS, as for SX |
 | `qc/photometry/<name>.psf.compare.pdf` | difference to the SX magnitudes, and the tile without sky and fitted sources |
 | `qc/photometry/<name>.psf.residuals.pdf` | median image and radial profile of up to 2000 isolated stars in the magnitude range of the calibration, before and after the fit is subtracted. The band spans the 16th to 84th percentile |
@@ -405,8 +405,9 @@ to a row.
 - A row in a halo that is also extended shows H. A row does not need an SX source to be A, B or C.
 
 `HALO` is the largest value of `10^(-0.4 (m - PSFZP)) S(r) / BACKSIG` over all 2MASS stars brighter than the card
-`REFMAGLO`. m is the 2MASS magnitude, r the distance to the star, S the measured wings of the PSF (constant inside
-3.5 px), and `BACKSIG` the noise of a sky pixel in the header of the tile. Such a star itself is H too, if it is not X.
+`REFMAGLO`. m is the 2MASS magnitude, r the distance to the star, S the measured wings of the PSF of the tile (constant
+inside 3.5 px), and `BACKSIG` the noise of a sky pixel in the header of the tile. Such a star itself is H too, if it is
+not X.
 
 **Cards.** The catalog has the cards of its own photometry: zero point (`PSFZP`, `PSFZPERR`, `PSFNZP`), the 2MASS magnitudes
 used for it (`REFMAGLO`, `REFMAGHI`), and the error model with its version (`PSFERRV`), the scales of the flux and position

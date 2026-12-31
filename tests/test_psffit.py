@@ -63,7 +63,7 @@ class SmallTile:
         scale = Table(rows=[(1, 1, 1.0)], names=("OFFSET", "DETECTOR", "G"))
         r = np.geomspace(4, 300, 20)
         wing = Table({"R": r, "S": 2e-4 * (r / 6) ** -3})
-        tables = [(scale, "SCALE"), (wing, "I_1")]
+        tables = [(scale, "SCALE"), (wing, "TILE_LAW"), (wing, "I_1")]
         self.inputs = PsfInputs(
             band="H",
             path_tile=self.path_tile,

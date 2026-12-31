@@ -72,12 +72,15 @@ def _wings() -> list[fits.BinTableHDU]:
     r = np.geomspace(4, 300, 20)
     rows = [(*k, g) for k, g in SCALE.items()]
     scale = Table(rows=rows, names=("OFFSET", "DETECTOR", "G"))
-    laws = {o: Table({"R": r, "S": 2e-4 * o * (r / 6) ** -3}) for o in (1, 2)}
+    factors = {"TILE_LAW": 1.5, "I_1": 1, "I_2": 2}
+    laws = {
+        k: Table({"R": r, "S": 2e-4 * f * (r / 6) ** -3}) for k, f in factors.items()
+    }
     first = fits.BinTableHDU(scale, name="SCALE")
     first.header["PSFWINGR"] = 240.0
     return [
         first,
-        *(fits.BinTableHDU(t, name=f"I_{o}") for o, t in laws.items()),
+        *(fits.BinTableHDU(t, name=k) for k, t in laws.items()),
     ]
 
 
@@ -145,6 +148,7 @@ class TestKeptFile(Files):
         self.assertEqual((mix.scale, mix.wing_radius), (SCALE, 240))
         r = np.array([5.0, 50.0, 500.0])
         np.testing.assert_allclose(mix.wings[2](r), 4e-4 * (r / 6) ** -3)
+        np.testing.assert_allclose(mix.tile_law(r), 3e-4 * (r / 6) ** -3)
         self.assertEqual(len(mix.stacks), 3)
         for s, old, (header, planes) in zip(mix.stacks, self.inputs.stacks, mix.models):
             key = (s.offset, s.detector)
@@ -183,7 +187,8 @@ class TestKeptFile(Files):
 
         for change, message in (
             (lambda f: f.pop(f.index_of("I_2")), "psfmix.fits: .* laws of stacks"),
-            (lambda f: f.pop(f.index_of("SCALE")), "psfmix.fits: .*needs one SCALE"),
+            (lambda f: f.pop(f.index_of("SCALE")), "psfmix.fits: .*one table SCALE"),
+            (lambda f: f.pop(f.index_of("TILE_LAW")), "fits: .*one table TILE_LAW"),
             (lambda f: f["SCALE"].header.remove("PSFWINGR"), "fits: SCALE: PSFWINGR"),
             (
                 lambda f: f.append(fits.BinTableHDU(f["I_1"].data, name="I_01")),
@@ -257,11 +262,11 @@ class TestKeptFile(Files):
         damaged(whole[:k] + bytes([whole[k] ^ 1]) + whole[k + 1 :], "damaged")
         with fits.open(io.BytesIO(whole), disable_image_compression=True) as f:
             last = f[-1].fileinfo()["hdrLoc"]
-        damaged(whole[:last], "9 of 10 HDUs")
+        damaged(whole[:last], "10 of 11 HDUs")
         bare = whole.replace(b"CHECKSUM=", b"CHECKSUX=").replace(
             b"DATASUM ", b"DATASUX "
         )
-        damaged(bare, "no CHECKSUM or DATASUM in 10 HDUs")
+        damaged(bare, "no CHECKSUM or DATASUM in 11 HDUs")
 
     def test_damaged_weight_is_named(self):
         """The weights are read window by window, long after the file was checked."""
