@@ -312,8 +312,8 @@ def psf_model_at(
     planes ``coeffs``) at the 1-based image position (x, y): sum over the polynomial
     terms 1, x, x^2, ..., y, xy, ..., with x = (x - POLZERO1) / POLSCAL1 and the same
     for y (PSFEx poly.c). PSFEx takes center and size of the box of the PSF stars for
-    them; outside of it the model is that of the nearest point of the box. Only the
-    XWIN_IMAGE/YWIN_IMAGE context of stack_psf.yml.
+    them; the few places outside of it are extrapolated. Only the XWIN_IMAGE/YWIN_IMAGE
+    context of stack_psf.yml.
     Arrays of n positions give n stamps; one call for all of them is much faster, as
     reading the cards takes longer than the sum."""
     if (
@@ -328,7 +328,6 @@ def psf_model_at(
     yp = (y - header["POLZERO2"]) / positive_card(header, "POLSCAL2", "PSFEx model")
     if not (np.isfinite(xp).all() and np.isfinite(yp).all()):
         raise PipelineValueError("PSFEx model: position or POLZERO not finite")
-    xp, yp = np.clip(xp, -0.5, 0.5), np.clip(yp, -0.5, 0.5)
     terms = [xp**a * yp**b for b in range(degree + 1) for a in range(degree + 1 - b)]
     if len(terms) != len(coeffs):
         raise PipelineValueError(

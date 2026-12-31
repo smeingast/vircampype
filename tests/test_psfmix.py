@@ -56,15 +56,14 @@ def _model(sigma: float) -> fits.BinTableHDU:
         return np.exp(-r2 / 2 / s**2) / s**2
 
     slope = gauss(1.02 * sigma) - gauss(sigma)
-    # gauss(sigma) at x = 50 px, PSF stars at 0-200 px
-    planes = np.array([gauss(sigma) + slope / 2, 2 * slope, 0 * slope])
+    planes = np.array([gauss(sigma), slope, 0 * slope])
     column = fits.Column(
         name="PSF_MASK", format="7203E", dim="(49,49,3)", array=planes[None]
     )
     hdu = fits.BinTableHDU.from_columns([column], name="PSF_DATA")
     cards = {"POLNAXIS": 2, "POLNGRP": 1, "POLDEG1": 1, "PSF_SAMP": 0.5}
     for k, name in ((1, "XWIN_IMAGE"), (2, "YWIN_IMAGE")):
-        cards |= {f"POLNAME{k}": name, f"POLZERO{k}": 100.0, f"POLSCAL{k}": 200.0}
+        cards |= {f"POLNAME{k}": name, f"POLZERO{k}": 50.0, f"POLSCAL{k}": 100.0}
     hdu.header.update(cards)
     return hdu
 
