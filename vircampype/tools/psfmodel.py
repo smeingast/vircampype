@@ -15,6 +15,7 @@ part of this step.
 import glob
 import logging
 import os
+from shlex import quote
 
 import numpy as np
 from astropy.io import fits
@@ -803,19 +804,23 @@ def build_stack_psf_models(paths_stacks: list[str], setup) -> dict[str, list[dic
         path_yml=sxs.path_yml(preset="psf_stars"),
         skip=["catalog_name", "weight_image", "checkimage_name", "flag_image"]
         + ["flag_type", "starnnw_name"],
-        filter_name=sxs.default_filter,
-        parameters_name=sxs.path_param(preset="psf_stars"),
+        filter_name=quote(sxs.default_filter),
+        parameters_name=quote(sxs.path_param(preset="psf_stars")),
         gain_key=setup.keywords.gain,
         satur_key=setup.keywords.saturate,
     )
     cmds = [
-        f"{sxs.bin} -c {sxs.default_config} {s['image']} "
-        f"-STARNNW_NAME {sxs.default_nnw} -CATALOG_NAME {s['sex']} "
-        f"-WEIGHT_IMAGE {s['weight']} -CHECKIMAGE_NAME {s['background']} {sex_config}"
+        f"{quote(sxs.bin)} -c {quote(sxs.default_config)} {quote(s['image'])} "
+        f"-STARNNW_NAME {quote(sxs.default_nnw)} -CATALOG_NAME {quote(s['sex'])} "
+        f"-WEIGHT_IMAGE {quote(s['weight'])} -CHECKIMAGE_NAME {quote(s['background'])} "
+        f"{sex_config}"
         for s in stacks
     ]
     run_commands_shell_parallel(
-        cmds=cmds, n_jobs=setup.n_jobs_sex, label="PSF star detection"
+        cmds=cmds,
+        n_jobs=setup.n_jobs_sex,
+        label="PSF star detection",
+        raise_on_error=True,
     )
 
     # PSF stars per detector, then the SExtractor outputs are no longer needed
@@ -841,11 +846,13 @@ def build_stack_psf_models(paths_stacks: list[str], setup) -> dict[str, list[dic
         path_yml=psx.path_yml(preset="stack_psf"), skip=["psf_dir", "homokernel_dir"]
     )
     cmds = [
-        f"{psx.bin} -c {psx.default_config} {files['stars']} {psfex_config} "
-        f"-PSF_DIR {folder}"
+        f"{quote(psx.bin)} -c {quote(psx.default_config)} {quote(files['stars'])} "
+        f"{psfex_config} -PSF_DIR {quote(folder)}"
         for files in stacks
     ]
-    run_commands_shell_parallel(cmds=cmds, n_jobs=setup.n_jobs, label="PSF models")
+    run_commands_shell_parallel(
+        cmds=cmds, n_jobs=setup.n_jobs, label="PSF models", raise_on_error=True
+    )
     for files in stacks:
         _check_models(files, stats[files["image"]])
         _correct_stack_models(files)

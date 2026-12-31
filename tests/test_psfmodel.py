@@ -5,6 +5,7 @@ plots and the setup switch. The SExtractor and PSFEx runs are checked on real st
 import os
 import tempfile
 import unittest
+from subprocess import CalledProcessError
 from unittest import mock
 
 import numpy as np
@@ -42,6 +43,19 @@ def catalog(n_stars=200, seed=1, shape=(500, 500)):
     cat["ISOAREA_IMAGE"] = 30
     cat["FLUX_MAX"] = 100.0
     return cat
+
+
+def program(folder: str, name: str, script: str) -> str:
+    """A bash script in place of SExtractor or PSFEx. ``script`` finds the value of the
+    option -X in the variable X, and the first argument after the configuration file in
+    ``input``."""
+    path = os.path.join(folder, name)
+    head = 'input=$3; while [ $# -gt 1 ]; do case "$1" in -*) k=${1#-}; '
+    head += 'printf -v "$k" "%s" "$2";; esac; shift; done\n'
+    with open(path, "w") as f:
+        f.write(f"#!/bin/bash\n{head}{script}\n")
+    os.chmod(path, 0o755)
+    return path
 
 
 class TestUnusablePixels(unittest.TestCase):
@@ -398,28 +412,66 @@ class TestSelectStack(unittest.TestCase):
                 run()
 
 
+class TestFailedPrograms(unittest.TestCase):
+    """A program that fails after it wrote readable files stops the step. The folder has a
+    space in its name."""
+
+    setUp = TestSelectStack.setUp
+
+    def run_step(self, end_sex: str, end_psfex: str) -> None:
+        with tempfile.TemporaryDirectory(prefix="one tile ") as d:
+            for key in ("image", "weight", "satmap"):
+                os.symlink(
+                    self.files[key], os.path.join(d, os.path.basename(self.files[key]))
+                )
+            planes = np.stack([gaussian().astype("f4")] * 6)
+            model = os.path.join(d, "model.psf")
+            fits.HDUList([fits.PrimaryHDU(), model_hdu(planes)]).writeto(model)
+            sex = f'[ -s "$input" ] && cp {self.files["sex"]} "$CATALOG_NAME"\n'
+            sex += f'cp {self.files["background"]} "$CHECKIMAGE_NAME"\n{end_sex}'
+            psfex = '[ -s "$input" ] || exit 9\n'
+            psfex += f'cp "{model}" "$PSF_DIR/T_01.stack.psf"\n{end_psfex}'
+            setup = make_test_setup(
+                d,
+                build_psf_photometry=True,
+                qc_plots=False,
+                bin_sex=program(d, "sex", sex),
+                bin_psfex=program(d, "psfex", psfex),
+            )
+            pm.build_stack_psf_models([os.path.join(d, "T_01.stack.fits")], setup)
+
+    def test_step_stops(self):
+        for ends, name, code in (
+            (("exit 3", ""), "/sex", 3),
+            (("", "exit 4"), "/psfex", 4),
+        ):
+            with self.subTest(name), self.assertRaises(CalledProcessError) as e:
+                self.run_step(*ends)
+            self.assertEqual(e.exception.returncode, code)
+            self.assertIn(name, e.exception.cmd)
+
+
 class TestQcPlots(unittest.TestCase):
     def test_only_with_qc_plots(self):
         """The programs are replaced, SExtractor by one that leaves empty files."""
-
-        def run(cmds, label, **_):
-            for cmd in cmds if label == "PSF star detection" else ():
-                for option in ("-CATALOG_NAME", "-CHECKIMAGE_NAME"):
-                    open(cmd.split(f"{option} ")[1].split()[0], "w").close()
-
         plots = ("plot_stack_models", "plot_stack_variation", "plot_stack_summary")
         others = ("_check_models", "_correct_stack_models", "_select_stack")
-        others += ("SextractorSetup", "PSFExSetup", "yml2config")
         new = dict.fromkeys(plots + others, mock.DEFAULT)
         for on in (True, False):
             with self.subTest(qc_plots=on), tempfile.TemporaryDirectory() as d:
-                setup = make_test_setup(d, build_psf_photometry=True, qc_plots=on)
+                setup = make_test_setup(
+                    d,
+                    build_psf_photometry=True,
+                    qc_plots=on,
+                    bin_sex=program(
+                        d, "sex", 'touch "$CATALOG_NAME" "$CHECKIMAGE_NAME"'
+                    ),
+                    bin_psfex=program(d, "psfex", "exit 0"),
+                )
                 stack = os.path.join(d, "T_01.stack.fits")
                 for suffix in (".fits", ".weight.fits", ".satmap.fits"):
                     open(stack.replace(".fits", suffix), "w").close()
-                with mock.patch.multiple(
-                    pm, run_commands_shell_parallel=run, **new
-                ) as mocks:
+                with mock.patch.multiple(pm, **new) as mocks:
                     mocks["_select_stack"].return_value = [{"hdu": 1}]
                     pm.build_stack_psf_models([stack], setup)
                 self.assertEqual([mocks[n].called for n in plots], [on] * 3)
