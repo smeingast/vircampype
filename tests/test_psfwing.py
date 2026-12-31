@@ -83,6 +83,8 @@ class TestWing(unittest.TestCase):
             (r[:4], one[:4], "5 or more"),
             (r, one[:5], "pairs"),
             (r[[0, 2, 1, 3, 4, 5]], one, "increase"),
+            (r, one, "outer slope 0, must be negative"),
+            (r, np.r_[r[:3] ** -3, 0.03, 0.04, 0.05], "outer slope .*negative"),
         ):
             with (
                 self.subTest(message),
@@ -99,6 +101,12 @@ class TestLoadWings(unittest.TestCase):
         of_tile = Table({"R": np.arange(4.0, 10), "S": np.arange(4.0, 10) ** -2})
         laws.append(fits.BinTableHDU(of_tile, name="TILE_LAW"))
         return [fits.BinTableHDU(t, name="SCALE"), *laws]
+
+    def rising(self, k: int) -> list[fits.BinTableHDU]:
+        """The law of table k grows outwards."""
+        tables = self.tables()
+        tables[k].data["S"] = 1 / tables[k].data["S"]
+        return tables
 
     def test_tables(self):
         wings, scale, tile_law = load_wings(self.tables(), "T")
@@ -121,6 +129,8 @@ class TestLoadWings(unittest.TestCase):
             (self.tables(rows=[(1, 1, 0.0)]), r"^T\[SCALE\]: .*bad G"),
             (self.tables(rows=[(1, 1, np.nan)]), r"^T\[SCALE\]: .*bad G"),
             (bad, r"^T\[I_1\]: .*S"),
+            (self.rising(1), r"^T\[I_1\]: wing law: outer slope 3"),
+            (self.rising(-1), r"^T\[TILE_LAW\]: wing law: outer slope 2"),
         ):
             with (
                 self.subTest(message),
@@ -347,6 +357,25 @@ class TestMeasureWings(unittest.TestCase):
             self.assertRaisesRegex(PipelineValueError, message),
         ):
             measure_wings(self.inputs, path)
+
+    def test_law_that_grows_outwards_names_the_file(self):
+        s = 1e-3 * RADII**-3.0
+        s = np.where(RADII > 27, 1e-3 * (27**-3.0) * (RADII / 27), s)
+        law = s, *psfwing._stack_law(self.profiles())[1:]
+        for calls, name in (([law], "T.fits"), ([mock.DEFAULT, law], "T_01.stack")):
+            with (
+                self.subTest(name),
+                mock.patch.object(
+                    psfwing, "_stack_law", wraps=psfwing._stack_law, side_effect=calls
+                ),
+                self.assertRaisesRegex(PipelineValueError, f"{name}.*: outer slope"),
+            ):
+                measure_wings(self.inputs, self.path_2mass)
+
+    def profiles(self) -> dict[str, np.ndarray]:
+        return psfwing._measure_profiles(
+            psfwing._read_field(self.inputs, self.path_2mass)
+        )
 
     def test_missing_inputs_are_named(self):
         def without(hdul):

@@ -117,6 +117,10 @@ class Wing:
         lr, ls = np.log(self.r), np.log(self.s)
         self._low = (ls[1] - ls[0]) / (lr[1] - lr[0])
         self._high = (ls[-1] - ls[-3]) / (lr[-1] - lr[-3])
+        if not (np.isfinite(self._high) and self._high < 0):
+            raise PipelineValueError(
+                f"wing law: outer slope {self._high:.3g}, must be negative"
+            )
 
     def __call__(self, r: np.ndarray) -> np.ndarray:
         r = np.asarray(r, dtype=float)
@@ -497,7 +501,8 @@ def measure_wings(inputs: PsfInputs, path_2mass: str) -> list[fits.BinTableHDU]:
                 f"{own[0].path}: wing law measured only out to {_reached(s):g} px, not "
                 f"{R_TOTAL + 5:g}"
             )
-        w_stack = Wing(RADII[ok], s[ok]).flux(RNORM, R_TOTAL)
+        with named_errors(own[0].path):
+            w_stack = Wing(RADII[ok], s[ok]).flux(RNORM, R_TOTAL)
         g = (1 + w_tile) / (1 + w_stack)
         near = (RADII > R_NEAR) & (RADII < R_TOTAL)
         far = tile_law.r > R_TOTAL
