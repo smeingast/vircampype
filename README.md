@@ -444,7 +444,8 @@ faint in `MAG`, by up to 0.7 mag. Use `SX_MAGTOT` for them.
 **Range.** A star at the seeing of the tile saturates at the magnitude in the card `ABMAGSAT` of the tile (AB; minus 1.39
 for H in Vega), in H at about 12.5. Some brighter stars do not saturate; they have a flux, but `QFLG` H if they are
 brighter than `REFMAGLO` (about 12 mag). The zero point uses stars fainter than that; brighter magnitudes are
-extrapolated, their scatter was tested up to H = 11.5.
+extrapolated, their scatter was tested up to H = 11.5. It needs at least 100 stars without a neighbor, spread over at
+least 10 blocks of 1000 x 1000 px; with fewer the run stops and names the tile.
 
 ## Logging
 

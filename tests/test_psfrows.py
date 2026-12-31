@@ -5,7 +5,6 @@ import tempfile
 import unittest
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest import mock
 
 import numpy as np
 from astropy.coordinates import SkyCoord
@@ -13,8 +12,9 @@ from astropy.io import fits
 from astropy.table import Table, vstack
 from astropy.wcs import WCS
 
-from vircampype.pipeline.errors import PipelineError, PipelineValueError
+from vircampype.pipeline.errors import PipelineValueError
 from vircampype.tools import psfrows
+from vircampype.tools.photometry import get_zeropoint
 from vircampype.tools.psfrows import (
     Reference,
     assign_sources,
@@ -39,7 +39,7 @@ class TestZeroPoint(unittest.TestCase):
     def setUp(self):
         rng = np.random.default_rng(1)
         n = 400
-        grid = np.meshgrid(np.arange(20) * 140 + 100.0, np.arange(20) * 140 + 100.0)
+        grid = np.meshgrid(np.arange(20) * 200 + 100.0, np.arange(20) * 200 + 100.0)
         x, y = (g.ravel() + rng.uniform(-9, 9, n) for g in grid)
         self.mag = rng.uniform(12, 15, n)
         ra, dec = WCS(_header()).all_pix2world(x, y, 0)
@@ -58,17 +58,55 @@ class TestZeroPoint(unittest.TestCase):
     def test_zero_point(self):
         zp, err, n = self.fit()
         self.assertAlmostEqual(zp, self.ZP, delta=4 * 0.02 / np.sqrt(n))
-        # drawn from 9 blocks only, so the error itself is uncertain
+        # drawn from 16 blocks only, so the error itself is uncertain
         self.assertAlmostEqual(err * np.sqrt(n) / 0.02, 1, delta=0.6)
         inside = (self.ref.mag >= 12) & (self.ref.mag <= 14.5)
         self.assertLessEqual(n, inside.sum())
         self.assertGreater(n, 0.95 * inside.sum())
-        nan = (np.nan, 0, 0)
-        with (
-            mock.patch.object(psfrows, "get_zeropoint", return_value=nan),
-            self.assertRaisesRegex(PipelineError, "^T: get_zeropoint gives nan"),
-        ):
-            self.fit()
+
+    def test_same_estimator_as_the_pipeline(self):
+        self.cat["FLUX"][::25] *= 1.5  # clipped
+        sky = SkyCoord(self.cat["RA"], self.cat["DEC"], unit="deg")
+        flux, dflux = (np.asarray(self.cat[c]) for c in ("FLUX", "DFLUX"))
+        error = psfrows.FLUX_SCALE * 2.5 / np.log(10) * dflux / flux
+        expected, _ = get_zeropoint(
+            skycoord1=sky,
+            mag1=-2.5 * np.log10(flux),
+            magerr1=np.hypot(error, psfrows.ZP_WEIGHT_FLOOR),
+            skycoord2=self.ref.sky,
+            mag2=self.ref.mag,
+            magerr2=self.ref.err,
+            mag_limits_ref=self.ref.limits,
+        )
+        self.assertEqual(self.fit()[0], expected)
+
+    def test_reference_without_an_error(self):
+        """These stars have no part in the clipping: they would widen its limits, and the
+        outliers of the others would stay."""
+        mag, err = self.ref.mag.copy(), self.ref.err.copy()
+        k = np.arange(len(mag))
+        mag[k % 10 == 0] += 0.2  # outliers with an error
+        clean = self.fit(ref=replace(self.ref, mag=mag))
+        self.assertAlmostEqual(clean[0], self.ZP, delta=0.005)
+        bad = k % 4 == 1
+        mag[bad] += np.where(k[bad] % 8 == 1, 0.5, -0.5)
+        for value in (np.nan, 0.0, -9.0, np.inf):
+            err[bad] = value
+            with self.subTest(error=value):
+                got = self.fit(ref=replace(self.ref, mag=mag, err=err))
+                self.assertAlmostEqual(got[0], self.ZP, delta=0.005)
+                self.assertLess(got[2], 0.8 * clean[2])
+        with self.assertRaisesRegex(PipelineValueError, "^T: .* matched, 0 with an"):
+            self.fit(ref=replace(self.ref, err=np.zeros(len(mag))))
+
+    def test_too_few_blocks(self):
+        """Stars in one corner give an error of the zero point that is too small."""
+        cat = self.cat.copy()
+        cat["VALID"] = (cat["X_TILE"] < 3000) & (cat["Y_TILE"] < 3000)
+        with self.assertRaisesRegex(PipelineValueError, "^T: .* in 9 blocks"):
+            self.fit(cat)
+        cat["VALID"] |= cat["Y_TILE"] < 1000  # one block more
+        self.assertGreater(self.fit(cat)[1], 0)
 
     def test_share_and_calibrators(self):
         self.cat["FLUX"][5] *= 3  # clipped

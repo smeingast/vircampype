@@ -16,13 +16,12 @@ from dataclasses import dataclass
 import numpy as np
 from astropy.coordinates import SkyCoord
 from astropy.io import fits
-from astropy.stats import sigma_clip
 from astropy.table import Table
 from astropy.wcs import WCS, FITSFixedWarning
 from scipy.spatial import cKDTree
 
-from vircampype.pipeline.errors import PipelineError, PipelineValueError
-from vircampype.tools.photometry import get_zeropoint
+from vircampype.pipeline.errors import PipelineValueError
+from vircampype.tools.photometry import clipped_weighted_mean
 from vircampype.tools.psfinputs import BANDS, named_errors, pixel_scale
 
 log = logging.getLogger(__name__)
@@ -43,8 +42,9 @@ ISO_RADIUS = 3.0  # arcsec
 ISO_SHARE = 0.01  # flux of all other rows in ISO_RADIUS / flux of the star
 ZP_SUPPORT = 0.9999  # no masked pixel in the central 19 x 19 px
 MIN_CALIBRATORS = 100
-MATCH_ARCSEC, CLIP_SIGMA, CLIP_ITER = 1.0, 2.5, 5  # fixed inside get_zeropoint
+MATCH_ARCSEC = 1.0  # as in get_zeropoint
 BOOT_BLOCK, BOOT_DRAWS, BOOT_SEED = 1000, 200, 3  # px, number, seed
+MIN_BLOCKS = 10  # with calibrators; the error of the zero point is then good to 25 %
 
 WCS_PX = 0.01  # largest offset between the SX list and the full catalog
 MAG_NONE = 90  # SExtractor writes 99 for a magnitude it could not measure
@@ -143,29 +143,21 @@ def _neighbor_share(
     return out
 
 
-def _clipped_mean(diff: np.ndarray, w: np.ndarray) -> tuple[float, np.ndarray]:
-    """Weighted mean as in get_zeropoint and the mask of the stars that enter it. NaN if
-    no star with a weight is left."""
-    kept = ~sigma_clip(diff, sigma=CLIP_SIGMA, maxiters=CLIP_ITER).mask & (w > 0)
-    if not kept.any():
-        return np.nan, kept
-    return float(np.average(diff[kept], weights=w[kept])), kept
-
-
-def _block_error(
-    x: np.ndarray, y: np.ndarray, diff: np.ndarray, w: np.ndarray
-) -> float:
-    """Bootstrap error of the zero point: whole BOOT_BLOCK px blocks are drawn. NaN if a
-    draw has no star with a weight left."""
-    rng = np.random.default_rng(BOOT_SEED)
+def _blocks(x: np.ndarray, y: np.ndarray) -> list[np.ndarray]:
+    """Indices of the stars in every BOOT_BLOCK px block of the tile that has any."""
     block = (x // BOOT_BLOCK).astype(int) * 1000 + (y // BOOT_BLOCK).astype(int)
-    groups = [np.flatnonzero(block == u) for u in np.unique(block)]
+    return [np.flatnonzero(block == u) for u in np.unique(block)]
+
+
+def _block_error(blocks: list[np.ndarray], diff: np.ndarray, w: np.ndarray) -> float:
+    """Bootstrap error of the zero point: whole blocks are drawn."""
+    rng = np.random.default_rng(BOOT_SEED)
     draws = []
     for _ in range(BOOT_DRAWS):
         k = np.concatenate(
-            [groups[j] for j in rng.integers(len(groups), size=len(groups))]
+            [blocks[j] for j in rng.integers(len(blocks), size=len(blocks))]
         )
-        draws.append(_clipped_mean(diff[k], w[k])[0])
+        draws.append(clipped_weighted_mean(diff[k], w[k])[0])
     return float(np.std(draws))
 
 
@@ -211,43 +203,24 @@ def zero_point(
 
     k, i = match_window(use, ra, dec, ref)
     n = [int(use.sum()), int(window.sum()), len(k), 0]
+    ok = np.isfinite(ref.err[i]) & (ref.err[i] > 0)  # the others must not clip either
+    k, i = k[ok], i[ok]
+    diff, w = ref.mag[i] - mag[k], 1 / (ref.err[i] ** 2 + err[k] ** 2)
+    blocks = _blocks(x[k], y[k])
     if len(k):
-        diff = ref.mag[i] - mag[k]
-        with np.errstate(divide="ignore"):
-            w = 1 / (ref.err[i] ** 2 + err[k] ** 2)
-        w[~np.isfinite(w)] = 0
-        if (w > 0).any():
-            mean, kept = _clipped_mean(diff, w)
-            n[3] = int(kept.sum())
+        zp, kept = clipped_weighted_mean(diff, w)
+        n[3] = int(kept.sum())
     numbers = (
         f"{n[0]} isolated valid stars, {n[1]} 2MASS stars at {ref.limits[0]}-"
-        f"{ref.limits[1]} mag, {n[2]} matched, {n[3]} after clipping"
+        f"{ref.limits[1]} mag, {n[2]} matched, {n[3]} with an error and after clipping, "
+        f"in {len(blocks)} blocks of {BOOT_BLOCK} px"
     )
-    if n[3] < MIN_CALIBRATORS:
+    if n[3] < MIN_CALIBRATORS or len(blocks) < MIN_BLOCKS:
         raise PipelineValueError(
-            f"{name}: zero point needs {MIN_CALIBRATORS} stars: {numbers}"
+            f"{name}: zero point needs {MIN_CALIBRATORS} stars in {MIN_BLOCKS} blocks: "
+            f"{numbers}"
         )
-    zp = float(
-        get_zeropoint(
-            skycoord1=SkyCoord(ra[use], dec[use], unit="deg"),
-            mag1=mag[use],
-            magerr1=err[use],
-            skycoord2=ref.sky,
-            mag2=ref.mag,
-            magerr2=ref.err,
-            mag_limits_ref=ref.limits,
-            method="weighted",
-        )[0]
-    )
-    if not abs(zp - mean) <= 1e-6:  # also stops NaN
-        raise PipelineError(
-            f"{name}: get_zeropoint gives {zp}, the same stars here {mean}"
-        )
-    error = _block_error(x[k], y[k], diff, w)
-    if not np.isfinite(error):
-        raise PipelineValueError(
-            f"{name}: no error of the zero point, a draw is without stars: {numbers}"
-        )
+    zp, error = float(zp), _block_error(blocks, diff, w)
     log.info(f"PSF zero point of {name}: {zp:.4f} +- {error:.4f} mag, {numbers}")
     calibrator = np.zeros(len(cat), bool)
     calibrator[k[kept]] = True
