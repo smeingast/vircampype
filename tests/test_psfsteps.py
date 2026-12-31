@@ -138,6 +138,12 @@ class TestPsfCatalog(StepCase):
     def test_catalog(self):
         calls, setup = self.calls, self.setup
         self.fit.tile.name = setup.name
+
+        def zero_point(*args):  # the processes of the fit have ended
+            self.fit.__exit__.assert_called_once()
+            return (24.9, 0.001, 345), "share", "calibrators"
+
+        calls.zero_point.side_effect = zero_point
         Tile.build_psf_catalog(self.tile)
         path_ctab = self.path.replace(".fits", ".full.fits.ctab")
         inputs = calls.psf_inputs.return_value
@@ -213,6 +219,13 @@ class TestPsfCatalog(StepCase):
             Tile.build_psf_catalog(self.tile)
         self.assertFalse(os.path.exists(self.setup.path_coadd_psf_images))
         self.calls.write_catalog.assert_not_called()
+
+    def test_images_that_cannot_be_removed(self):
+        with (
+            patch("os.remove", side_effect=PermissionError("images")),
+            self.assertRaisesRegex(PermissionError, "images"),
+        ):
+            Tile.build_psf_catalog(self.tile)
 
 
 if __name__ == "__main__":

@@ -322,10 +322,18 @@ def halo_level(
             f"the tile"
         )
     flux, level = 10 ** (-0.4 * (reference.bright_mag - zp)), np.zeros(len(x))
+    # beyond its table (r >= last) the law is one power law, and the star with the smallest
+    # r^2 flux^(2 / slope) is the brightest: no logarithms for these many pairs
+    last, outer = law.r[-1], np.full(len(x), np.inf)
     for a, b, f in zip(xs, ys, flux, strict=True):
-        r = np.maximum(np.hypot(x - a, y - b), R_NEAR)
-        level = np.maximum(level, f * law(r) / noise)
-    return level
+        r2 = (x - a) ** 2 + (y - b) ** 2
+        near = np.flatnonzero(r2 < last**2)
+        r = np.maximum(np.sqrt(r2[near]), R_NEAR)
+        level[near] = np.maximum(level[near], f * law(r))
+        r2[near] = np.inf
+        outer = np.minimum(outer, r2 * f ** (2 / law.slope), out=outer)
+    level = np.maximum(level, law.s[-1] * (np.sqrt(outer) / last) ** law.slope)
+    return level / noise
 
 
 def quality_flag(

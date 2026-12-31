@@ -154,7 +154,7 @@ class Files:
             inputs=self.inputs,
             floor=floor,
             limits=self.reference.limits,
-            zero_point=(24.9, 0.0012, 345),
+            zero_point=(25.0, 0.0012, 345),
             k_sigma=1.14,
             mix_id="a" * 64,
             wing_radius=240.0,
@@ -245,6 +245,17 @@ class TestCatalog(unittest.TestCase):
         every = 10 ** (-0.4 * (mag[:, None] - 25)) * 0.2 * np.maximum(r, 3.5) ** -3 / 5
         np.testing.assert_allclose(halo, every.max(axis=0), rtol=1e-6)
         self.assertGreater(len(set(every.argmax(axis=0))), 10)
+        # a law that is no power law and ends at 60 px; most rows are farther away
+        short = Wing(
+            np.array([4.0, 8, 15, 30, 60]), np.array([1, 0.2, 0.1, 1e-3, 1e-4])
+        )
+        self.assertGreater((r.min(axis=0) > 60).sum(), 50)
+        halo = halo_level("T", rows, header, ref, 25.0, short)
+        s = short(np.minimum(np.maximum(r, 3.5), 60))
+        slope = np.log(1e-3) / np.log(60 / 15)  # of the last three values
+        s *= (np.maximum(r, 60) / 60) ** slope
+        every = 10 ** (-0.4 * (mag[:, None] - 25)) * s / 5
+        np.testing.assert_allclose(halo, every.max(axis=0), rtol=1e-9)
         none = replace(ref, bright_sky=ref.bright_sky[:0], bright_mag=mag[:0])
         halo = halo_level("T", rows, header, none, 25.0, files.law)
         self.assertFalse(halo.any())
@@ -394,7 +405,7 @@ class TestCatalog(unittest.TestCase):
             self.assertEqual((len(f), f[1].name), (2, "HDU01"))
             self.assertEqual(f[0].header["PHOTIERR"], 0.01)
             h = f[1].header
-            expected = {"REFMAGLO": 12.25, "REFMAGHI": 14.5, "PSFZP": 24.9}
+            expected = {"REFMAGLO": 12.25, "REFMAGHI": 14.5, "PSFZP": 25.0}
             expected |= {"PSFZPERR": 0.0012, "PSFERRV": 1}
             expected |= {"PSFFSCAL": 1.135, "PSFPSCAL": 0.785}
             expected |= {"PSFNZP": 345, "PSFKSIG": 1.14, "PSFMIXID": "a" * 64}
@@ -413,6 +424,27 @@ class TestCatalog(unittest.TestCase):
                 self.assertEqual(cards, [name, tform, comment])
                 a, b = np.asarray(f[1].data[name]), np.asarray(catalog[name])
                 np.testing.assert_array_equal(a, b, name)
+
+    def test_columns_from_the_cards(self):
+        """MAG, SNR, MAGERR and HALO made again with the cards of the written file."""
+        files, rows = self.files, self.files.fitted()
+        path = f"{files.base}.psf.sources.fits"
+        files.write(path, files.build(rows, 0.012), 0.012)
+        t, h = fits.getdata(path, 1, header=True)
+        flux, error = np.asarray(rows["FLUX"]), np.asarray(rows["DFLUX"])
+        ok = t["QFLG"] != "X"
+        mag = h["PSFZP"] - 2.5 * np.log10(flux[ok])
+        np.testing.assert_allclose(t["MAG"][ok], mag, rtol=1e-6)
+        snr = flux[ok] / (h["PSFFSCAL"] * error[ok])
+        np.testing.assert_allclose(t["SNR"][ok], snr, rtol=1e-6)
+        floor = fits.getheader(path)["PHOTIERR"]
+        err = np.hypot(2.5 / np.log(10) / snr, floor)
+        np.testing.assert_allclose(t["MAGERR"][ok], err, rtol=1e-6)
+        r = np.hypot(
+            rows["X_TILE"] - 300, rows["Y_TILE"] - 251.9
+        )  # of the star, 12 mag
+        halo = 10 ** (-0.4 * (12 - h["PSFZP"])) * 0.2 * r**-3 / 5
+        np.testing.assert_allclose(t["HALO"], halo, rtol=1e-4)
 
     @staticmethod
     def write_half(hdul, path, *args, **kwargs):

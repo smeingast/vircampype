@@ -8,6 +8,7 @@ raises, naming the file.
 
 import contextlib
 import os
+import uuid
 import warnings
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -104,14 +105,14 @@ def replacing(path: str) -> Iterator[str]:
     """Temporary name next to ``path`` to write to. The file is moved to ``path`` if all
     went well, else removed; an older ``path`` stays then."""
     folder, name = os.path.split(path)
-    tmp = os.path.join(folder, f"tmp_{name}")
-    if os.path.exists(tmp):
-        os.remove(tmp)
+    tmp = os.path.join(
+        folder, f"tmp_{uuid.uuid4().hex}_{name}"
+    )  # not that of another run
     try:
         yield tmp
         os.replace(tmp, path)
     finally:
-        if os.path.exists(tmp):
+        with contextlib.suppress(FileNotFoundError):
             os.remove(tmp)
 
 

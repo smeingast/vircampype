@@ -383,7 +383,7 @@ to a row.
 | `SNR` | flux over its error, without the error floor |
 | `QFLG` | the quality flag, one letter, see below |
 | `HALO` | brightness of the halo of a bright star at this position, in units of the noise of a sky pixel, see below |
-| `SX_ID`, `SX_MATCH`, `SX_SEP` | the SX source of the row, how it was found (0 none; 1 the two are the nearest neighbors of each other within 0.3 arcsec; 2 a valid SX source without such a row, linked to the nearest free row within the FWHM) and its distance |
+| `SX_ID`, `SX_MATCH`, `SX_SEP` | the SX source of the row, how it was found (0 none; 1 the same source: the two are the nearest neighbors of each other within 0.3 arcsec, valid SX sources and valid rows are matched first; 2 a valid SX source without such a row, linked to the nearest free row within the FWHM) and its distance |
 | `SX_MAGTOT` | total magnitude of SX (Kron); use it for galaxies, whose PSF magnitude is too faint |
 | `SUPPORT` | share of the PSF (19 x 19 px) on good pixels |
 | `FRACFLUX` | flux of the source over all light under the PSF; small in blends. Noise can bring it below 0 or above 1 |

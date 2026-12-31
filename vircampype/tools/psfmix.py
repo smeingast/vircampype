@@ -519,8 +519,8 @@ class StackPSF:
         g = np.arange(DETECTION_STEP // 2, size, DETECTION_STEP)
         r, c = (a.ravel() for a in np.meshgrid(g, g, indexing="ij"))
         use = self.total[r, c] > 0
-        if not use.any():
-            raise PipelineValueError(f"{where}: no stack on the detection grid")
+        if not use.any():  # a thin strip of data: the mixtures of the nearest pixels
+            use[:] = True
         core, share = self.mixture(r[use], c[use])
         grid = np.sum([v.mean() * self.ren[o].outer for o, v in share.items()], axis=0)
         sl = slice(GRID_HALF - CORE, GRID_HALF + CORE + 1)

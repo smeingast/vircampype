@@ -114,11 +114,26 @@ class SmallTile:
         cat["FLUX_MAX"] = (self.flux * 0.15).astype("f4")
         hdus = [fits.PrimaryHDU(), fits.BinTableHDU(), fits.BinTableHDU(cat)]
         fits.HDUList(hdus).writeto(self.inputs.path_catalog)
+        self.tables = tables
         write_mix(self.path_mix, self.inputs, folder, tables)
         ra, dec = WCS(header).all_pix2world(*SATSTAR, 0)
         self.path_2mass = self.path("T_2mass.fits")
         cat = Table({"RAJ2000": [ra], "DEJ2000": [dec], "Hmag": [7.5]})
         cat.write(self.path_2mass)
+
+    def strip(self, x: float, y: float, flux: float) -> None:
+        """A star, and data only in the first 20 columns of tile and stack."""
+        mix = psfmix.read_mix(self.path_mix, self.path_tile)
+        stamp = psfmix.StackPSF(mix, 0, 0, SIZE, "test")(y, x, stampsz=59)
+        i, j = round(y), round(x)
+        with fits.open(self.path_tile, mode="update") as f:
+            f[0].data[i - 29 : i + 30, : j + 30] += flux * stamp[:, 29 - j :]
+            f[0].data[:, 20:] = np.nan
+        for name in ("T.weight", "T.satmap", "T_01.stack.weight"):
+            with fits.open(self.path(f"{name}.fits"), mode="update") as f:
+                f[-1].data[:, 20:] = 0
+        psfmix._close_weights()
+        write_mix(self.path_mix, self.inputs, self.folder, self.tables)
 
     @staticmethod
     def _model() -> fits.BinTableHDU:
@@ -535,6 +550,23 @@ class TestTileFit(unittest.TestCase):
                 self.assertAlmostEqual(cat["Y_TILE"][0], 600.2, delta=0.01)
                 self.assertAlmostEqual(cat["FLUX"][0] / flux, 1, delta=0.01)
 
+    def test_strip_beside_the_detection_grid(self):
+        """Data only in 20 columns, where no point of the 64 px grid lies."""
+        tile, star = SmallTile(self.enterContext(tempfile.TemporaryDirectory())), 1e4
+        tile.strip(10.2, 300.4, star)
+        with tile.fit() as fit:
+            res = dict(fit.run(psffit.noise_width, {0: (fit.blocks[0],)}, "test"))
+            self.assertEqual(res, {0: (True, None)})  # no sky far from the edge
+            blocks = [b for b in fit.blocks if b.cx0 == 0]
+            cat = fit.fit(1.0, blocks, tile.path("images.fits"))
+        self.assertLess(cat["X_TILE"][cat["VALID"]].max(), 19.5)
+        d = np.hypot(cat["X_TILE"] - 10.2, cat["Y_TILE"] - 300.4)
+        row = cat[np.argmin(d)]
+        self.assertTrue(row["VALID"])
+        self.assertLess(d.min(), 0.05)
+        self.assertLess(abs(row["FLUX"] - star) / row["DFLUX"], 5)
+        self.assertAlmostEqual(row["FLUX"] / star, 1, delta=0.03)
+
     def test_wings_measured_to_a_smaller_radius(self):
         """Also in a kept file that is used again: a warning, below 30 px an error."""
         tile, path = self.tile, self.tile.path("short.psfmix.fits")
@@ -603,6 +635,11 @@ class TestTileFit(unittest.TestCase):
                     PipelineValueError, "in only 1 of 4 blocks with data"
                 ):
                     fit.noise()
+            res[0] = (res[0][0], (True, 1.2))  # half of the blocks are enough
+            with mock.patch.object(fit, "run", return_value=iter(res)):
+                k_sigma, blocks = fit.noise()
+            self.assertAlmostEqual(k_sigma, 1.1)
+            self.assertEqual(len(blocks), 4)
 
     def test_blocks_without_data_do_not_count_for_the_noise(self):
         tile = self.tile

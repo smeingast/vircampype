@@ -106,7 +106,7 @@ class _Field:
 
 class Wing:
     """Smooth radial law: monotone cubic interpolation of log S in log r through the
-    table, power law beyond its ends."""
+    table, power law beyond its ends (``slope``: the outer one)."""
 
     def __init__(self, r: np.ndarray, s: np.ndarray):
         self.r, self.s = np.asarray(r, dtype=float), np.asarray(s, dtype=float)
@@ -120,17 +120,17 @@ class Wing:
         self._f = PchipInterpolator(np.log(self.r), np.log(self.s))
         lr, ls = np.log(self.r), np.log(self.s)
         self._low = (ls[1] - ls[0]) / (lr[1] - lr[0])
-        self._high = (ls[-1] - ls[-3]) / (lr[-1] - lr[-3])
-        if not (np.isfinite(self._high) and self._high < 0):
+        self.slope = (ls[-1] - ls[-3]) / (lr[-1] - lr[-3])
+        if not (np.isfinite(self.slope) and self.slope < 0):
             raise PipelineValueError(
-                f"wing law: outer slope {self._high:.3g}, must be negative"
+                f"wing law: outer slope {self.slope:.3g}, must be negative"
             )
 
     def __call__(self, r: np.ndarray) -> np.ndarray:
         r = np.asarray(r, dtype=float)
         x = np.log(np.clip(r, self.r[0], self.r[-1]))
         low = self._low * np.log(np.clip(r, 0.5, self.r[0]) / self.r[0])
-        high = self._high * np.log(np.maximum(r, self.r[-1]) / self.r[-1])
+        high = self.slope * np.log(np.maximum(r, self.r[-1]) / self.r[-1])
         return np.exp(self._f(x) + low + high)
 
     def flux(self, a: float, b: float) -> float:

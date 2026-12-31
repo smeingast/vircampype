@@ -1,3 +1,4 @@
+import contextlib
 import gc
 import glob
 import logging
@@ -4463,7 +4464,8 @@ class Tile(SkyImages):
                     dpi=setup.qc_plot_dpi,
                 )
         finally:
-            remove_file(path_images)
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(path_images)
 
 
 class MasterSky(MasterImages):

@@ -8,7 +8,7 @@ import numpy as np
 from astropy.io import fits
 
 from vircampype.pipeline.errors import PipelineFileNotFoundError, PipelineValueError
-from vircampype.tools.psfinputs import psf_inputs, read_band
+from vircampype.tools.psfinputs import psf_inputs, read_band, replacing
 
 WCS = {
     "CTYPE1": "RA---TAN",
@@ -28,6 +28,38 @@ def _header(crpix1, crpix2, **cards):
     for k, v in cards.items():
         h[k] = v
     return h
+
+
+class TestReplacing(unittest.TestCase):
+    def test_two_runs_at_once(self):
+        """Each has its own temporary file; the last one done stays."""
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        path = os.path.join(folder, "a.fits")
+        with replacing(path) as one:
+            with open(one, "w") as f:
+                f.write("one")
+            with replacing(path) as two:
+                self.assertNotEqual(one, two)
+                self.assertEqual(os.path.splitext(two)[1], ".fits")
+                with open(two, "w") as f:
+                    f.write("two")
+            with open(one) as f:
+                self.assertEqual(f.read(), "one")
+        with open(path) as f:
+            self.assertEqual(f.read(), "one")
+        with self.assertRaises(ZeroDivisionError), replacing(path) as tmp:
+            with open(tmp, "w") as f:
+                f.write("half")
+            raise ZeroDivisionError
+        self.assertEqual(os.listdir(folder), ["a.fits"])
+
+    def test_cleanup_hides_only_a_missing_file(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        with self.assertRaises(PermissionError), replacing(f"{folder}/a.fits") as tmp:
+            open(tmp, "w").close()
+            self.addCleanup(os.chmod, folder, 0o700)
+            os.chmod(folder, 0o500)
+            raise ValueError
 
 
 class TestPsfInputs(unittest.TestCase):
