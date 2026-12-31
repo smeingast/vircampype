@@ -460,6 +460,19 @@ class TestEstimateAstrmsFloor(unittest.TestCase):
         )
         self.assertEqual(corr, 0.0)
 
+    def test_star_without_a_known_error_is_left_out(self):
+        rng, n = np.random.default_rng(6), 2000
+        ones, zeros = np.ones(n), np.zeros(n)
+        offsets = rng.normal(0, 4, (2, n))
+        good = estimate_astrms_floor(
+            *offsets[:, 1:], *[v[1:] for v in (ones, ones, zeros, ones, ones)]
+        )
+        for k in range(5):  # of the source, its covariance, of Gaia
+            var = [ones.copy(), ones.copy(), zeros.copy(), ones.copy(), ones.copy()]
+            var[k][0] = np.nan
+            self.assertEqual(estimate_astrms_floor(*offsets, *var), good)
+        self.assertAlmostEqual(good[0], np.sqrt(16 - 2), delta=0.2)
+
     def test_empty_sample_returns_nan(self):
         # Empty/all-nan input must return nan floors (the caller steps down the
         # fallback ladder), NOT raise.

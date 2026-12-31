@@ -5,20 +5,22 @@ All rows of the fit in the layout of an ESO source list, with
 - the error model. The formal errors are for the noise around the source (``psffit``).
   MAGERR is the formal error times FLUX_SCALE, measured in H and used for all bands, and
   the photometric error floor. The position error is the covariance of the fit in x and
-  y, turned to the sky with the CD matrix, and the astrometric floor (against Gaia) of
-  the nearest SX row;
+  y, turned to the sky with the CD matrix, times the square of a scale, and an
+  astrometric floor; scale and floor are measured on every tile against Gaia, see
+  ``calibrate_positions``;
 - HALO, how bright the halo of the brightest star nearby is, see ``halo_level``;
 - QFLG, the only flag, see ``quality_flag``.
 """
 
 import logging
 import os
+from dataclasses import dataclass
 
 import numpy as np
 from astropy.coordinates import SkyCoord, angular_separation
 from astropy.io import fits
 from astropy.table import QTable, Table
-from scipy.spatial import cKDTree
+from astropy.time import Time
 
 from vircampype.external.crowdsource import CSCOMMIT
 from vircampype.pipeline.errors import PipelineValueError
@@ -32,23 +34,44 @@ from vircampype.tools.psfinputs import (
     positive_card,
     replacing,
 )
-from vircampype.tools.psfrows import FLUX_SCALE, Reference, _wcs, magnitude
+from vircampype.tools.psfrows import (
+    FLUX_SCALE,
+    ISO_SHARE,
+    ZP_SUPPORT,
+    Reference,
+    _wcs,
+    magnitude,
+)
 from vircampype.tools.psfwing import R_NEAR, Wing
-from vircampype.tools.tabletools import SOURCE_COLUMNS, quality_grade, write_source_list
+from vircampype.tools.tabletools import (
+    SOURCE_COLUMNS,
+    estimate_astrms_floor,
+    quality_grade,
+    write_source_list,
+)
+from vircampype.tools.wcstools import gaia_refscatter
 
 log = logging.getLogger(__name__)
 
 __all__ = [
     "PSF_COLUMNS",
+    "PositionErrors",
     "build_catalog",
+    "calibrate_positions",
     "halo_level",
     "magnitude_errors",
     "quality_flag",
     "write_catalog",
 ]
 
-ERROR_MODEL = 3  # version, raised with every change of the errors or their scales
-FLOOR_ARCMIN = 10.0  # farthest SX row with an astrometric floor: one cell of its map
+ERROR_MODEL = 4  # version, raised with every change of the errors or their scales
+# Position errors against Gaia, see calibrate_positions. The defaults, for a tile with too
+# few stars, are the medians of four tiles in H and Ks with a seeing of 0.6 to 1.05 arcsec.
+POS_SCALE, POS_FLOOR = 1.03, (3.5, 4.4, 0.0)  # mas in RA cos(Dec), Dec; correlation
+FLOOR_SIGMA = 2.0  # mas, largest formal error of the stars of the floor
+FLOOR_STARS, SCALE_STARS = 30, 200
+SCALE_FLOORS = 2.0  # smallest formal error of the stars of the scale, in floors
+POS_ITER = 20
 MAG_SNR = 2.5 / np.log(10)
 FLAGS = "ABCDEHX"  # QFLG
 HALO_MAX = 1.0  # QFLG H from here: the halo is as bright as the noise of the sky
@@ -154,13 +177,6 @@ PSF_COLUMNS = (
 )
 
 
-def _unit_vectors(ra, dec) -> np.ndarray:
-    ra, dec = np.radians(np.asarray(ra, float)), np.radians(np.asarray(dec, float))
-    return np.column_stack(
-        [np.cos(dec) * np.cos(ra), np.cos(dec) * np.sin(ra), np.sin(dec)]
-    )
-
-
 # ---------------------------------------------------------------------- errors
 
 
@@ -185,57 +201,19 @@ def magnitude_errors(snr: np.ndarray, floor: float) -> np.ndarray:
     return err.astype("f4")
 
 
-def read_statistics(path_ctab: str) -> tuple[fits.FITS_rec, fits.FITS_rec, str]:
-    """Rows of the full catalog, of its statistics table, and the origin of the
-    astrometric floor. The two must belong together."""
-    path = f"{path_ctab}.stats"
-    with named_errors(path_ctab):
-        cat, h_cat = fits.getdata(path_ctab, 2, header=True)
-        image = fits.getdata(path_ctab, 1)
-    with named_errors(path):
-        stats, h_stats = fits.getdata(path, 2, header=True)
-        same = np.array_equal(fits.getdata(path, 1), image)
-        cards = [
-            {c.keyword: c.value for c in h.cards if c.keyword.startswith("PYPE ")}
-            for h in (h_cat, h_stats)
-        ]
-        source = str(cards[1].pop("PYPE ASTRMS SRC", "missing")).strip()
-    if not same or cards[0] != cards[1] or len(cat) != len(stats):
-        raise PipelineValueError(f"{path}: not made from {path_ctab}")
-    if source not in ("GAIA", "SCAMP"):
-        raise PipelineValueError(
-            f"{path}: origin of the astrometric floor (HIERARCH PYPE ASTRMS SRC) is "
-            f"{source}; build the statistics tables again"
-        )
-    return cat, stats, source
+@dataclass(frozen=True)
+class PositionErrors:
+    """Scale of the formal position errors of a tile and the astrometric floor."""
+
+    scale: float
+    floor: tuple[float, float, float]  # RA cos(Dec), Dec (mas), correlation
+    n_scale: int  # stars of the scale, 0: POS_SCALE
+    n_floor: int  # stars of the floor, 0: POS_FLOOR
 
 
-def _astrometric_floor(cat, stats, ra, dec, path: str) -> np.ndarray:
-    """ASTRMS1, ASTRMS2 (mas), ASTRMS_CORR of the nearest SX row that has a floor, for
-    every position; shape (3, n)."""
-    with named_errors(path):
-        values = [np.asarray(stats[c], float) for c in ("ASTRMS1", "ASTRMS2")]
-        values = np.array([*values, np.asarray(stats["ASTRMS_CORR"], float)])
-        xyz = _unit_vectors(cat["ALPHAWIN_SKY"], cat["DELTAWIN_SKY"])
-    ok = np.isfinite(values[:2]).all(axis=0) & np.isfinite(xyz).all(axis=1)
-    if not ok.any():
-        raise PipelineValueError(f"{path}: no astrometric floor")
-    chord, i = cKDTree(xyz[ok]).query(_unit_vectors(ra, dec))
-    far = np.degrees(2 * np.arcsin(chord.max() / 2)) * 60
-    if not far <= FLOOR_ARCMIN:
-        raise PipelineValueError(
-            f"{path}: nearest source with an astrometric floor up to {far:.1f} arcmin "
-            f"away"
-        )
-    a1, a2, r = out = values[:, ok][:, i]
-    if not ((a1 > 0) & (a2 > 0) & (np.abs(r) <= 1)).all():  # also stops NaN
-        raise PipelineValueError(f"{path}: astrometric floor or correlation not legal")
-    return out
-
-
-def _covariance(dx, dy, corr, cd: np.ndarray, floor: np.ndarray) -> np.ndarray:
+def _covariance(dx, dy, corr, cd: np.ndarray) -> np.ndarray:
     """
-    Covariance of the positions on the sky, C = J P J^T + F, P that of x and y.
+    Covariance of the positions on the sky, C = J P J^T, P that of x and y.
 
     Parameters
     ----------
@@ -243,8 +221,6 @@ def _covariance(dx, dy, corr, cd: np.ndarray, floor: np.ndarray) -> np.ndarray:
         Errors (px) in x and y, not finite: none; their correlation.
     cd : ndarray
         CD matrix (deg / px).
-    floor : ndarray
-        See ``_astrometric_floor``.
 
     Returns
     -------
@@ -256,17 +232,93 @@ def _covariance(dx, dy, corr, cd: np.ndarray, floor: np.ndarray) -> np.ndarray:
     ok = np.isfinite(dx) & np.isfinite(dy)
     dx, dy = np.where(ok, dx, np.nan), np.where(ok, dy, np.nan)
     xx, yy, xy = dx**2, dy**2, corr * dx * dy
-    a1, a2, r = floor
     return np.array(
         [
-            j11**2 * xx + j12**2 * yy + 2 * j11 * j12 * xy + a1**2,
-            j21**2 * xx + j22**2 * yy + 2 * j21 * j22 * xy + a2**2,
-            j11 * j21 * xx
-            + j12 * j22 * yy
-            + (j11 * j22 + j12 * j21) * xy
-            + r * a1 * a2,
+            j11**2 * xx + j12**2 * yy + 2 * j11 * j12 * xy,
+            j21**2 * xx + j22**2 * yy + 2 * j21 * j22 * xy,
+            j11 * j21 * xx + j12 * j22 * yy + (j11 * j22 + j12 * j21) * xy,
         ]
     )
+
+
+def _with_floor(cov: np.ndarray, scale: float, floor) -> np.ndarray:
+    a1, a2, r = floor
+    return scale**2 * cov + np.array([a1**2, a2**2, r * a1 * a2])[:, None]
+
+
+def calibrate_positions(
+    name: str,
+    rows: Table,
+    header: fits.Header,
+    share: np.ndarray,
+    gaia: tuple[SkyCoord, np.ndarray, np.ndarray],
+) -> PositionErrors:
+    """
+    Scale and floor of the position errors of a tile, from PSF minus Gaia positions of
+    isolated valid stars.
+
+    The floor is what the scatter of the bright stars has in excess of their errors and
+    those of Gaia, as for the SX list (``estimate_astrms_floor``). The scale makes the
+    robust width of (difference / error) of the faint stars 1. Each needs the other, so
+    both are repeated until they stay.
+
+    Parameters
+    ----------
+    name : str
+        Tile, for the log.
+    rows : Table
+        ``TileFit.fit``.
+    header : fits.Header
+        Of the tile image.
+    share : ndarray
+        Neighbor share of the rows, see ``zero_point``.
+    gaia : tuple[SkyCoord, ndarray, ndarray]
+        ``psfqc.read_gaia``.
+    """
+    cov = _covariance(
+        *(rows[c] for c in ("DX", "DY", "XYCORR")), _wcs(header).pixel_scale_matrix
+    )
+    use = np.asarray(rows["VALID"], bool) & (np.asarray(rows["SUPPORT"]) > ZP_SUPPORT)
+    use &= (share < ISO_SHARE) & np.isfinite(cov).all(axis=0)
+    ra, dec, mjd = (np.asarray(rows[c], float) for c in ("RA", "DEC", "MJD"))
+    match = gaia_refscatter(ra, dec, mjd, ~use, np.zeros(len(ra)), gaia[0])
+    row, star = match["rows"], match["reference"]
+    # Gaia moved from the epoch of its position errors to that of the source
+    years = (Time(mjd[row], format="mjd") - gaia[0].obstime).to_value("yr")
+    var = gaia[1][:, star] ** 2 + (gaia[2][:, star] * years) ** 2
+    diff, cov = np.array([match["dx"], match["dy"]]), cov[:, row]
+    known = np.isfinite(var).all(axis=0)
+    diff, var, cov = diff[:, known], var[:, known], cov[:, known]
+    formal = np.sqrt(cov[:2].max(axis=0))  # of the worse axis
+
+    scale, floor, n_scale, n_floor = POS_SCALE, POS_FLOOR, 0, 0
+    for _ in range(POS_ITER):
+        before = scale, floor
+        k = scale * formal < FLOOR_SIGMA
+        *measured, n = estimate_astrms_floor(
+            *diff[:, k], *(scale**2 * cov[:, k]), *var[:, k]
+        )
+        good = n >= FLOOR_STARS and min(measured[:2]) > 0
+        floor, n_floor = (tuple(measured), n) if good else (POS_FLOOR, 0)
+        k = scale * formal > SCALE_FLOORS * max(floor[:2])
+        n_scale = int(k.sum())
+        if n_scale < SCALE_STARS:
+            scale, n_scale = POS_SCALE, 0
+        else:
+            total = _with_floor(cov[:, k], scale, floor)[:2] + var[:, k]
+            pull = diff[:, k] / np.sqrt(total)
+            pull -= np.median(pull, axis=1, keepdims=True)
+            scale *= 1.4826 * float(np.median(np.abs(pull)))
+        if np.allclose((scale, *floor), (before[0], *before[1]), rtol=1e-4, atol=1e-4):
+            break
+    a1, a2, r = floor
+    log.info(
+        f"PSF positions of {name} against Gaia, {diff.shape[1]} isolated stars: scale of "
+        f"the errors {scale:.3f} ({f'{n_scale} stars' if n_scale else 'default'}), floor "
+        f"{a1:.2f} and {a2:.2f} mas, correlation {r:.2f} "
+        f"({f'{n_floor} stars' if n_floor else 'default'})"
+    )
+    return PositionErrors(scale, floor, n_scale, n_floor)
 
 
 def _position_errors(cov: np.ndarray) -> dict[str, np.ndarray]:
@@ -367,7 +419,7 @@ def build_catalog(
     rows: Table,
     sx: Table,
     inputs: PsfInputs,
-    statistics: tuple[fits.FITS_rec, fits.FITS_rec, str],
+    positions: PositionErrors,
     reference: Reference,
     law: Wing,
     zp: float,
@@ -385,8 +437,8 @@ def build_catalog(
         ``read_sx``.
     inputs : PsfInputs
         Of the tile.
-    statistics : tuple[fits.FITS_rec, fits.FITS_rec, str]
-        ``read_statistics`` of the calibrated full catalog.
+    positions : PositionErrors
+        ``calibrate_positions``.
     reference, law
         See ``halo_level``.
     zp : float
@@ -402,8 +454,6 @@ def build_catalog(
         Table with the columns of PSF_COLUMNS.
     """
     name = os.path.basename(inputs.path_tile)
-    path_ctab = inputs.path_tile.removesuffix(".fits") + ".full.fits.ctab"
-    cat, stats, source = statistics
     ra, dec = (np.asarray(rows[c], float) for c in ("RA", "DEC"))
     if not (np.isfinite(ra).all() and np.isfinite(dec).all()):
         raise PipelineValueError(f"{name}: rows without a position")
@@ -421,9 +471,9 @@ def build_catalog(
     usable = np.asarray(rows["VALID"], bool)
 
     header = fits.getheader(inputs.path_tile)
-    limits = _astrometric_floor(cat, stats, ra, dec, f"{path_ctab}.stats")
     cd = _wcs(header).pixel_scale_matrix
-    cov = _covariance(*(rows[c] for c in ("DX", "DY", "XYCORR")), cd, limits)
+    cov = _covariance(*(rows[c] for c in ("DX", "DY", "XYCORR")), cd)
+    cov = _with_floor(cov, positions.scale, positions.floor)
     definite = (cov[0] > 0) & (cov[1] > 0) & (cov[0] * cov[1] > cov[2] ** 2)
     if (usable & ~definite).any():
         raise PipelineValueError(
@@ -474,7 +524,7 @@ def build_catalog(
     letters = {k: int((out["QFLG"] == k).sum()) for k in FLAGS}
     log.info(
         f"PSF catalog of {name}: {len(out)} rows, QFLG {letters}, "
-        f"{(~definite).sum()} without a position error, astrometric floor from {source}"
+        f"{(~definite).sum()} without a position error"
     )
     n = [int((out["SX_MATCH"] == k).sum()) for k in range(3)]
     linked = np.isin(np.arange(len(sx)), row)
@@ -496,7 +546,7 @@ def write_catalog(
     k_sigma: float,
     mix_id: str,
     wing_radius: float,
-    floor_source: str,
+    positions: PositionErrors,
 ) -> None:
     """
     Write the catalog under a temporary name and move it into place.
@@ -521,10 +571,11 @@ def write_catalog(
         Identity of the kept file.
     wing_radius : float
         Radius (px) out to which its wing law of the tile is measured.
-    floor_source : str
-        Origin of the astrometric floor, see ``read_statistics``.
+    positions : PositionErrors
+        ``calibrate_positions``.
     """
     zp, zp_err, n = zero_point
+    source = "GAIA" if positions.n_floor else "DEFAULT"
     cards = [
         ("REFMAGLO", limits[0], "2MASS bright limit of PSFZP (mag)"),
         ("REFMAGHI", limits[1], "2MASS faint limit of PSFZP (mag)"),
@@ -537,7 +588,13 @@ def write_catalog(
         ("PSFMIXID", mix_id, ""),
         ("PSFWINGR", wing_radius, "PSF wings measured to this radius (px)"),
         ("CSCOMMIT", CSCOMMIT, "crowdsource version"),
-        ("ASTRFSRC", floor_source, "Origin of the astrometric error floor"),
+        ("PSFPSCAL", positions.scale, "Scale of the formal position errors"),
+        ("PSFNPSCL", positions.n_scale, "Gaia stars of PSFPSCAL, 0: default value"),
+        ("ASTRFLRA", positions.floor[0], "Astrometric floor in RA cos(Dec) (mas)"),
+        ("ASTRFLDE", positions.floor[1], "Astrometric floor in Dec (mas)"),
+        ("ASTRFLCO", positions.floor[2], "Correlation of the astrometric floor"),
+        ("ASTRFLN", positions.n_floor, "Gaia stars of the floor, 0: default value"),
+        ("ASTRFSRC", source, "Origin of the astrometric error floor"),
     ]
     with replacing(path) as tmp:
         write_source_list(

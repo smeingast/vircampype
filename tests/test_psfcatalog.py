@@ -7,9 +7,11 @@ from dataclasses import replace
 from unittest.mock import patch
 
 import numpy as np
+from astropy import units as u
 from astropy.coordinates import SkyCoord
 from astropy.io import fits
 from astropy.table import Table
+from astropy.time import Time
 from astropy.wcs import WCS
 
 from tests.test_sdpcheck import PHOTOMETRY, RAW_FILES, _observation, _prov
@@ -18,11 +20,12 @@ from vircampype.tools import psfcatalog
 from vircampype.tools.psfcatalog import (
     PSF_COLUMNS,
     STATISTICS,
+    PositionErrors,
     build_catalog,
+    calibrate_positions,
     halo_level,
     magnitude_errors,
     quality_flag,
-    read_statistics,
     write_catalog,
 )
 from vircampype.tools.psfinputs import PsfInputs
@@ -33,6 +36,7 @@ from vircampype.tools.tabletools import SOURCE_COLUMNS, quality_grade
 
 SIZE = 400
 FLOOR = (4.0, 9.0, -0.4)  # mas, mas, correlation
+POSITIONS = PositionErrors(1.2, FLOOR, 3000, 2000)
 
 
 def _wcs_cards(angle: float = 95.0) -> dict:
@@ -57,19 +61,12 @@ class Files:
         self.wcs = WCS(header)
         shape = (SIZE, SIZE)
         fits.writeto(f"{self.base}.fits", np.zeros(shape, "f4"), header)
-        # SX: rows of the full catalog; the source list has all but the last
-        self.sx_x = np.array([50.0, 150.0, 250.0, 350.0, 30.0])
-        self.sx_y = np.array([50.0, 60.0, 70.0, 80.0, 350.0])
-        self.full = Table()
+        # the sources of SX
+        self.sx_x = np.array([50.0, 150.0, 250.0, 350.0])
+        self.sx_y = np.array([50.0, 60.0, 70.0, 80.0])
         ra, dec = self.wcs.all_pix2world(self.sx_x, self.sx_y, 0)
-        self.full["ALPHAWIN_SKY"], self.full["DELTAWIN_SKY"] = ra, dec
-        self.stats = Table({"ASTRMS1": np.full(5, FLOOR[0], "f4")})
-        self.stats["ASTRMS2"] = np.full(5, FLOOR[1], "f4")
-        self.stats["ASTRMS_CORR"] = np.full(5, FLOOR[2], "f4")
-        self.source = "GAIA"
-        self.field = fits.Header({"FIELD": 10.0})
         self.sx = Table({"SX_ID": [f"S{k}" for k in range(4)]})
-        self.sx["RA"], self.sx["DEC"] = ra[:4], dec[:4]
+        self.sx["RA"], self.sx["DEC"] = ra, dec
         self.sx["SX_VALID"] = [True, False, True, True]
         self.sx["MAG_TOTAL"] = [14.0, 15.0, np.nan, 17.0]
         # a star of 12 mag 8 px from row 6, and wings that fall as r^-3
@@ -97,19 +94,6 @@ class Files:
             stacks=(),
         )
 
-    def write_catalogs(self) -> None:
-        cards = self.field.tostring().ljust(160)
-        image = np.array([[cards[k : k + 80] for k in (0, 80)]], dtype="U80")
-        column = fits.Column("Field Header Card", "160A", dim="(80, 2)", array=image)
-        for table, name in ((self.full, "ctab"), (self.stats, "ctab.stats")):
-            hdu = fits.BinTableHDU(table)
-            hdu.header["HIERARCH PYPE REFMAG LO"] = 12.25
-            if name == "ctab.stats" and self.source:
-                hdu.header["HIERARCH PYPE ASTRMS SRC"] = self.source
-            hdus = [fits.PrimaryHDU(), fits.BinTableHDU.from_columns([column]), hdu]
-            path = f"{self.base}.full.fits.{name}"
-            fits.HDUList(hdus).writeto(path, overwrite=True)
-
     def fitted(self) -> Table:
         """0, 1: at SX 0 and 1; 2: faint; 3: no flux; 4: no gradient; 5: extended; 6:
         extended and next to the bright star."""
@@ -135,12 +119,11 @@ class Files:
         return t
 
     def build(self, rows: Table | None = None, floor: float = 0.01):
-        self.write_catalogs()
         return build_catalog(
             rows=self.fitted() if rows is None else rows,
             sx=self.sx,
             inputs=self.inputs,
-            statistics=read_statistics(f"{self.base}.full.fits.ctab"),
+            positions=POSITIONS,
             reference=self.reference,
             law=self.law,
             zp=25.0,
@@ -159,7 +142,7 @@ class Files:
             k_sigma=1.14,
             mix_id="a" * 64,
             wing_radius=240.0,
-            floor_source="GAIA",
+            positions=POSITIONS,
         )
 
 
@@ -173,7 +156,7 @@ class TestCatalog(unittest.TestCase):
         """Against shifts of the pixel position drawn at random and put on the sky."""
         files, rng, n = self.files, np.random.default_rng(1), 400_000
         t = files.build()[0]
-        cov = [[0.05**2, 0.6 * 0.05 * 0.01], [0.6 * 0.05 * 0.01, 0.01**2]]
+        cov = 1.2**2 * np.array([[25, 3], [3, 1]]) * 1e-4  # with the scale
         dx, dy = rng.multivariate_normal([0, 0], cov, n).T
         ra, dec = files.wcs.all_pix2world(50.2 + dx, 50.0 + dy, 0)
         a1, a2, r = FLOOR
@@ -362,47 +345,63 @@ class TestCatalog(unittest.TestCase):
             self.assertEqual((t["QFLG"][2], grade[2]), ("D", "D"))
             psfcatalog.refresh_catalog(path, 0.0095)
 
-    def test_astrometric_floor(self):
-        files = self.files
-        files.stats["ASTRMS1"][0] = np.nan  # then the floor of the nearest other row
-        files.stats["ASTRMS1"][1] = 100.0
-        t = files.build()
-        self.assertGreater(t["RAERR"][0], 100)
-        self.assertLess(t["RAERR"][5], 20)
-        for column, value in (("ASTRMS2", 0.0), ("ASTRMS_CORR", 1.1)):
-            old = files.stats[column][1]
-            files.stats[column][1] = value
-            with self.assertRaisesRegex(PipelineValueError, "stats: .* not legal"):
-                files.build()
-            files.stats[column][1] = old
-        files.stats["ASTRMS_CORR"][1] = np.nan
-        with self.assertRaisesRegex(PipelineValueError, "stats: .* not legal"):
-            files.build()
-        files.stats["ASTRMS_CORR"][1] = 0.0
-        files.full["DELTAWIN_SKY"] += 0.2
-        with self.assertRaisesRegex(PipelineValueError, r"up to 1\d.\d arcmin"):
-            files.build()
+    def gaia_field(self, n, seed=1):
+        """Isolated stars with position errors of 0.1 to 50 mas that are 1.3 times too
+        small, a floor, and a Gaia catalog of 10 years before with errors."""
+        rng = np.random.default_rng(seed)
+        t = Table({"RA": rng.uniform(280, 281, n), "DEC": rng.uniform(-37, -36, n)})
+        t["MJD"], t["VALID"], t["SUPPORT"] = 57754.0, True, 1.0
+        t["DX"] = 10 ** rng.uniform(-1, 1.7, n) / 1000 * 3  # px of 1 / 3 arcsec
+        t["DY"], t["XYCORR"] = 0.7 * t["DX"], 0.5
+        header = fits.getheader(self.files.inputs.path_tile)
+        cd = WCS(header).pixel_scale_matrix * 3.6e6
+        x, y = rng.normal(0, 1, (2, n))
+        y = 0.5 * x + np.sqrt(0.75) * y
+        shift = 1.3 * cd @ np.array([x * t["DX"], y * t["DY"]])
+        a1, a2, r = FLOOR
+        shift += rng.multivariate_normal(
+            [0, 0], [[a1**2, r * a1 * a2], [r * a1 * a2, a2**2]], n
+        ).T
+        errors, motions = np.full((2, n), 1.0), np.array([[0.3], [0.6]]) * np.ones(n)
+        shift += rng.normal(0, 1, (2, n)) * np.hypot(errors, 10 * motions)
+        ra = t["RA"] - shift[0] / np.cos(np.radians(t["DEC"])) / 3.6e6
+        stars = SkyCoord(
+            ra,
+            t["DEC"] - shift[1] / 3.6e6,
+            unit="deg",
+            pm_ra_cosdec=np.zeros(n) * u.mas / u.yr,
+            pm_dec=np.zeros(n) * u.mas / u.yr,
+            obstime=Time(57754.0 - 3652.5, format="mjd"),
+        )
+        return t, header, np.zeros(n), (stars, errors, motions)
 
-    def test_statistics_table_belongs_to_the_catalog(self):
-        files = self.files
-        for source in ("", "OTHER"):
-            files.source = source
-            with self.assertRaisesRegex(PipelineValueError, "stats: origin of"):
-                files.build()
-        files.source = "SCAMP"
-        files.write_catalogs()
-        path = f"{files.base}.full.fits.ctab.stats"
-        self.assertEqual(read_statistics(path.removesuffix(".stats"))[2], "SCAMP")
-        for change in (
-            lambda f: f[2].header.set("HIERARCH PYPE REFMAG LO", 12.0),
-            lambda f: f[1].data.field(0).__setitem__((0, 1), "OTHER   = 1"),
-            lambda f: f.__setitem__(2, fits.BinTableHDU(f[2].data[:4], f[2].header)),
-        ):
-            files.write_catalogs()
-            with fits.open(path, mode="update") as f:
-                change(f)
-            with self.assertRaisesRegex(PipelineValueError, "stats: not made from"):
-                read_statistics(f"{files.base}.full.fits.ctab")
+    def test_scale_and_floor_of_the_positions(self):
+        rows, header, share, gaia = self.gaia_field(20000)
+        # what must not count: neighbors, rows not valid, Gaia stars without errors
+        shifted = np.arange(20000) % 4
+        rows["DEC"][shifted == 1] += 50 / 3.6e6
+        rows["DEC"][shifted == 2] -= 50 / 3.6e6
+        share[shifted == 1], rows["VALID"][shifted == 2] = 0.02, False
+        gaia[2][:, :200] = np.nan
+        with self.assertLogs(psfcatalog.log, "INFO") as logs:
+            p = calibrate_positions("T", rows, header, share, gaia)
+        self.assertIn("PSF positions of T against Gaia, 9900 isolated", logs.output[0])
+        self.assertAlmostEqual(p.scale, 1.3, delta=0.07)
+        np.testing.assert_allclose(p.floor, FLOOR, atol=0.5)
+        self.assertGreater(p.n_scale, 1000)
+        self.assertGreater(p.n_floor, 1000)
+
+    def test_too_few_stars_for_the_positions(self):
+        """The default values, with 0 stars in the numbers, and the log says so."""
+        rows, header, share, gaia = self.gaia_field(20000)
+        few = np.arange(20000) < 40
+        default = PositionErrors(psfcatalog.POS_SCALE, psfcatalog.POS_FLOOR, 0, 0)
+        with self.assertLogs(psfcatalog.log, "INFO") as logs:
+            p = calibrate_positions("T", rows[few], header, share[few], gaia)
+        self.assertEqual(p, default)
+        self.assertEqual(logs.output[0].count("default"), 2)
+        rows["DEC"] += 1  # no Gaia star at all
+        self.assertEqual(calibrate_positions("T", rows, header, share, gaia), default)
 
     def test_rows_that_cannot_be_published(self):
         for change, message in (
@@ -439,11 +438,17 @@ class TestCatalog(unittest.TestCase):
             self.assertEqual(f[0].header["PHOTIERR"], 0.01)
             h = f[1].header
             expected = {"REFMAGLO": 12.25, "REFMAGHI": 14.5, "PSFZP": 25.0}
-            expected |= {"PSFZPERR": 0.0012, "PSFERRV": 3}
+            expected |= {"PSFZPERR": 0.0012, "PSFERRV": 4}
             expected |= {"PSFFSCAL": 1.07}
             expected |= {"PSFNZP": 345, "PSFKSIG": 1.14, "PSFMIXID": "a" * 64}
             expected |= {
                 "PSFWINGR": 240,
+                "PSFPSCAL": 1.2,
+                "PSFNPSCL": 3000,
+                "ASTRFLRA": 4.0,
+                "ASTRFLDE": 9.0,
+                "ASTRFLCO": -0.4,
+                "ASTRFLN": 2000,
                 "ASTRFSRC": "GAIA",
                 "CSCOMMIT": "e648ee9+9 patches",
             }

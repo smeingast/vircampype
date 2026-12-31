@@ -1020,6 +1020,9 @@ def estimate_astrms_floor(
         & np.isfinite(dr_delta_mas)
         & np.isfinite(cov_ra_mas2)
         & np.isfinite(cov_dec_mas2)
+        & np.isfinite(cov_radec_mas2)
+        & np.isfinite(var_gaia_ra_mas2)
+        & np.isfinite(var_gaia_dec_mas2)
     )
     if not np.any(finite):
         return np.nan, np.nan, 0.0, 0

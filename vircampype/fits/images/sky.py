@@ -4349,10 +4349,7 @@ class Tile(SkyImages):
         master = self.get_master_photometry()
         reference = psfrows.read_reference(master, inputs.band, path_ctab)
         sx = psfrows.read_sx(setup.path_coadd_sources, path_ctab, header)
-        statistics = psfcatalog.read_statistics(path_ctab)
-        gaia = None
-        if setup.qc_plots:
-            gaia = psfqc.read_gaia(self.get_master_astrometry())
+        gaia = psfqc.read_gaia(self.get_master_astrometry())
         fit = TileFit(
             inputs=inputs,
             path_background=setup.path_coadd_background,
@@ -4368,12 +4365,15 @@ class Tile(SkyImages):
                 fit.tile.name, cat, header, reference
             )
             psfrows.assign_sources(sx, cat, fit.tile.fwhm, fit.match_px)
+            positions = psfcatalog.calibrate_positions(
+                fit.tile.name, cat, header, share, gaia
+            )
             floor = setup.photometric_error_floor
             catalog = psfcatalog.build_catalog(
                 rows=cat,
                 sx=sx,
                 inputs=inputs,
-                statistics=statistics,
+                positions=positions,
                 reference=reference,
                 law=mix.tile_law,
                 zp=zp[0],
@@ -4390,7 +4390,7 @@ class Tile(SkyImages):
                 k_sigma=k_sigma,
                 mix_id=identity,
                 wing_radius=mix.wing_radius,
-                floor_source=statistics[2],
+                positions=positions,
             )
             if setup.qc_plots:
                 base = f"{setup.folders['qc_photometry']}{fit.tile.name}.psf"

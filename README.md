@@ -413,7 +413,9 @@ not X.
 
 **Cards.** The catalog has the cards of its own photometry: zero point (`PSFZP`, `PSFZPERR`, `PSFNZP`), the 2MASS magnitudes
 used for it (`REFMAGLO`, `REFMAGHI`), and the error model with its version (`PSFERRV`), the scale of the flux
-errors (`PSFFSCAL`), the photometric floor (`PHOTIERR`) and the origin of the astrometric floor (`ASTRFSRC`).
+errors (`PSFFSCAL`), the photometric floor (`PHOTIERR`), the scale of the position errors (`PSFPSCAL`) with its number
+of Gaia stars (`PSFNPSCL`), and the astrometric floor in RA and Dec (`ASTRFLRA`, `ASTRFLDE`, in mas) with its correlation
+(`ASTRFLCO`), number of Gaia stars (`ASTRFLN`) and origin (`ASTRFSRC`: `GAIA`, or `DEFAULT` for too few stars).
 The cards `PHOTZP`, `PHOTZPER`, `ABMAGLIM` and `ABMAGSAT` of the tile belong to the SExtractor photometry and are not in
 this catalog.
 
@@ -448,8 +450,11 @@ the noise differs from that of the rest of the tile (the threshold of the detect
 it together with `QFLG`. It is a repeat error: it describes the scatter between observations of the same field. Against
 artificial stars brighter than H = 16 in clean sky, `MAGERR` is too small by a factor of 1.2 to 1.45. That
 factor is for `MAGERR` only. The factor `PSFFSCAL` was measured in H and is used unchanged for J and Ks. The position errors
-come from the covariance of flux, x and y of the source, with the derivatives of its PSF. They are repeat errors too and
-contain the astrometric floor of the tile. Neighbors do not enter any of these errors, so the errors of blended sources
+come from the covariance of flux, x and y of the source, with the derivatives of its PSF. They are then multiplied by a
+scale, and a floor is added in quadrature. Scale and floor are measured on every tile with isolated stars against Gaia,
+whose own errors, with those of the proper motions, are taken out: the floor on bright stars, the scale on faint ones. A
+tile with fewer than 30 stars for the floor or 200 for the scale gets a default value; its number of stars is then 0 in
+the cards. Neighbors do not enter any of these errors, so the errors of blended sources
 are too small.
 
 **Reliability.** Rows without an SX source (`SX_MATCH` 0) are less certain, and most false rows lie next to bright stars
