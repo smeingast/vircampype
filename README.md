@@ -361,74 +361,89 @@ takes 1-2 GB, and up to 7 GB in crowded fields (45,000 sources in a window of 13
 | `qc/photometry/<name>.psf.compare.pdf` | difference to the SX magnitudes, and the tile without sky and fitted sources |
 | `qc/photometry/<name>.psf.residuals.pdf` | median image and radial profile of up to 2000 isolated stars in the magnitude range of the calibration, before and after the fit is subtracted. The band spans the 16th to 84th percentile |
 | `qc/photometry/<name>.psf.phot.2D.pdf` | median magnitude differences over the tile, in bins of the same size: 2MASS minus PSF for all stars in the magnitude range of the calibration (also those with neighbors), and PSF minus SExtractor for isolated stars with S/N of 20 or more. The scatter is the standard deviation of the bins |
-| `qc/photometry/<name>.psf.detections.pdf` | number counts of the `GOOD` sources that SExtractor has or has not found, of the valid SExtractor sources, and of the `VALID` forced fits (`ORIGIN` 1). Below and right: share and position of the `GOOD` sources that only the PSF fit found |
-| `qc/photometry/<name>.psf.neighbors.pdf` | left: density of fainter `GOOD` sources around up to 5000 bright unsaturated stars, relative to the density at 10-15 FWHM; the band is the Poisson error. Right: 2MASS minus PSF magnitude against the flux of the neighbors within 3 arcsec; the error bars span the 16th to 84th percentile, and the curve is the difference if 2MASS contains all of that flux. The calibration stars are those of the zero point, all left of the isolation limit |
-| `qc/photometry/<name>.psf.morphology.pdf` | left: `SPREAD_MODEL` of the `GOOD` sources, with plus and minus three times the median `SPREADERR` of the magnitude bin; extended sources lie above the upper line. Right: the flux that sources with S/N of 20 or more lose against the total SExtractor magnitude (`SX_MAGTOT`), for stars (SExtractor class above 0.5) and others; the band spans the 16th to 84th percentile |
-| `qc/photometry/<name>.psf.astrom.pdf` | median and robust scatter (1.4826 MAD) of PSF minus Gaia position for the `GOOD` sources, and the scatter of the SExtractor positions of the same sources; RA offsets are on the sky. Right: scatter in units of the errors of PSF and Gaia, 1 if the errors are right |
-| `qc/photometry/<name>.psf.quality.pdf` | `RCHI2` and `FRACFLUX` (share of the light that is of this source) of the `GOOD` sources with their medians, and the bright limit of the calibration |
+| `qc/photometry/<name>.psf.detections.pdf` | number counts of the clean sources that SExtractor has or has not found, and of the valid SExtractor sources. Below and right: share and position of the clean sources that only the PSF fit found |
+| `qc/photometry/<name>.psf.neighbors.pdf` | left: density of fainter clean sources around up to 5000 bright unsaturated stars, relative to the density at 10-15 FWHM; the band is the Poisson error. Right: 2MASS minus PSF magnitude against the flux of the neighbors within 3 arcsec; the error bars span the 16th to 84th percentile, and the curve is the difference if 2MASS contains all of that flux. The calibration stars are those of the zero point, all left of the isolation limit |
+| `qc/photometry/<name>.psf.morphology.pdf` | left: `SPREAD_MODEL` of the clean and the extended (`QFLG` E) sources with S/N of 5 or more, with plus and minus three times the median `SPREADERR` of the magnitude bin; extended sources lie above the upper line. Right: the flux that sources with S/N of 20 or more lose against the total SExtractor magnitude (`SX_MAGTOT`), for stars (SExtractor class above 0.5) and others; the band spans the 16th to 84th percentile |
+| `qc/photometry/<name>.psf.astrom.pdf` | median and robust scatter (1.4826 MAD) of PSF minus Gaia position for the clean sources, and the scatter of the SExtractor positions of the same sources; RA offsets are on the sky. Right: scatter in units of the errors of PSF and Gaia, 1 if the errors are right |
+| `qc/photometry/<name>.psf.quality.pdf` | `RCHI2` and `FRACFLUX` (share of the light that is of this source) of the clean sources with their medians, and the bright limit of the calibration |
+
+Clean sources are those with `QFLG` A, B or C. The other plots use all rows with a measurement (`QFLG` not X).
 
 With `build_stacks: true` the PSF is made anew from the stacks of the run, without it the `psfmix` file of an earlier
 run is used; it must belong to the tile. `archive` keeps both files uncompressed.
 
-**Rows.** `ORIGIN` 0: found by the fit. `ORIGIN` 1: a valid source of the SX list (`CFLG` False and a finite `MAG`)
-that the fit did not find; its flux is the one of a PSF at the SX position, after sky and all fitted sources are
-subtracted. Every valid SX source therefore has one row.
+**Rows.** The catalog has one row for every source that the PSF fit found. A source that only SX found has no row; it is
+in the SX list. The two lists are not mixed: the columns `SX_ID`, `SX_MATCH` and `SX_SEP` only say which SX source belongs
+to a row.
 
 | Column | Meaning |
 |---|---|
 | `MAG`, `MAGERR` | PSF magnitude (Vega, own zero point `PSFZP`) and its error, see below |
 | `SNR` | flux over its error, without the error floor |
-| `VALID` | usable measurement: positive flux, good center pixel, at least 80 % of the PSF on good pixels |
-| `GOOD` | found by the fit, `VALID`, and S/N of 6 or more with the error floor |
-| `EFLG` | difficult surroundings: bright background, or a saturated pixel within 20 arcsec. The background is compared with the median of the tile, so on a tile that is mostly nebula too few rows are flagged. `GOOD` does not use it |
-| `SX_ID`, `SX_MATCH`, `SX_SEP` | the SX source of the row, how it was found (0 none, 1 same source within 0.3 arcsec, 2 nearest one within the FWHM, 3 `ORIGIN` 1) and its distance |
+| `QFLG` | the quality flag, one letter, see below |
+| `HALO` | brightness of the halo of a bright star at this position, in units of the noise of a sky pixel, see below |
+| `SX_ID`, `SX_MATCH`, `SX_SEP` | the SX source of the row, how it was found (0 none; 1 the two are the nearest neighbors of each other within 0.3 arcsec; 2 a valid SX source without such a row, linked to the nearest free row within the FWHM) and its distance |
 | `SX_MAGTOT` | total magnitude of SX (Kron); use it for galaxies, whose PSF magnitude is too faint |
 | `SUPPORT` | share of the PSF (19 x 19 px) on good pixels |
-| `FRACFLUX` | share of the light under the PSF that belongs to the source; small in blends |
-| `RCHI2` | reduced chi2 weighted with the PSF. The noise includes the correlation of neighboring pixels, so faint stars have about 0.6, and bright stars well above 1 |
+| `FRACFLUX` | flux of the source over all light under the PSF; small in blends. Noise can bring it below 0 or above 1 |
+| `RCHI2` | mean of (residual / noise)^2, weighted with the PSF. It is not a reduced chi2: the noise includes the correlation of neighboring pixels, so faint stars have about 0.6, and bright stars well above 1 |
 | `SPREAD_MODEL`, `SPREADERR` | star/galaxy measure (0 for a star, above 0 for extended sources) and its error |
-| `FWHM`, `ELLIPTICITY` | size (arcsec) and 1 - b/a of the source after the other fitted sources are subtracted, see below; empty if the row is not `VALID` or the moments give no usable size |
+| `FWHM`, `ELLIPTICITY` | size (arcsec) and 1 - b/a of the source after the other fitted sources are subtracted, see below; empty if `QFLG` is X or the moments give no usable size |
 
-**Sizes.** `FWHM` and `ELLIPTICITY` come from second moments on 19 x 19 px, for fitted and forced rows, after sky and the
-other fitted sources are subtracted. The weight W is a circular Gaussian 1.5 times as wide as the PSF of the tile; it is
-taken out of the moments M with C^-1 = M^-1 - W^-1, and `FWHM` is 2.355 sqrt(a b), with the axes a and b of C. The
-following numbers were measured on CoronaAustralis_wide_4_3_A (H). Because of the wings of the PSF, stars read about 13 %
-above the card `PSF_FWHM`. Noise raises `ELLIPTICITY`: for artificial stars with a true 0.03, injected into the tile after
-the fit at positions without sources, the median is 0.13 at `SNR` 18 and 0.24 at `SNR` 9. A galaxy that the fit has split
-into pieces reads near the width of the PSF; the size of the whole galaxy is in the SX list. No row is left out for low
-S/N; use `SNR` to cut.
+**Quality flag.** `QFLG` is the only flag of the catalog. The first letter that applies is written:
 
-Rows that are not `VALID` are published too; do not use their magnitudes. `VALID` False, `EFLG` True and a finite `MAG`
-together point to a saturated star, but do not define one: on the H tile CoronaAustralis_wide_4_3_A 1288 of the 1346
-such rows lie within 1 arcsec of a star that SX flags as saturated. Of the 1332 stars flagged there, 44 have no row and
-one is `VALID`. The SX list (bit 4 of `CFLG_REASON`) says which stars are saturated.
+| `QFLG` | Meaning |
+|---|---|
+| X | no usable measurement: no positive flux, a masked or saturated center, less than 80 % of the PSF on good pixels, or no epoch or exposure time |
+| H | in the halo of a bright star: `HALO` is 1 or more |
+| E | extended, or not like the PSF: `SPREAD_MODEL` is above 0.01. These are galaxies, but also knots of nebulae and pieces of spikes |
+| A, B, C, D | `MAGERR` below 0.10857, 0.15510, 0.21714, or above (S/N 10, 7, 5), as in the SX list |
+
+- Point sources with good photometry: `QFLG` A, B or C.
+- All measurements: `QFLG` not X. Many rows with H or E are real sources. `HALO`, `SPREAD_MODEL`, `SNR`, `MAGERR` and
+  `SX_MATCH` are there for other cuts, for example H rows that have an SX source.
+- A row in a halo that is also extended shows H. A row does not need an SX source to be A, B or C.
+
+`HALO` is the largest value of `10^(-0.4 (m - PSFZP)) S(r) / BACKSIG` over all 2MASS stars brighter than the card
+`REFMAGLO`. m is the 2MASS magnitude, r the distance to the star, S the measured wings of the PSF (constant inside
+3.5 px), and `BACKSIG` the noise of a sky pixel in the header of the tile. Such a star itself is H too, if it is not X.
+
+**Cards.** The catalog has the cards of its own photometry: zero point (`PSFZP`, `PSFZPERR`, `PSFNZP`), the 2MASS magnitudes
+used for it (`REFMAGLO`, `REFMAGHI`), and the error model with its version (`PSFERRV`), the scales of the flux and position
+errors (`PSFFSCAL`, `PSFPSCAL`), the photometric floor (`PHOTIERR`) and the origin of the astrometric floor (`ASTRFSRC`).
+The cards `PHOTZP`, `PHOTZPER`, `ABMAGLIM` and `ABMAGSAT` of the tile belong to the SExtractor photometry and are not in
+this catalog.
+
+**Sizes.** `FWHM` and `ELLIPTICITY` come from second moments on 19 x 19 px, after sky and the other fitted sources
+are subtracted. The weight W is a circular Gaussian 1.5 times as wide as the PSF of the tile; it is taken out of the moments
+M with C^-1 = M^-1 - W^-1, and `FWHM` is 2.355 sqrt(a b), with the axes a and b of C. The following numbers were
+measured on an H tile with a seeing of 0.74 arcsec. Because of the wings of the PSF, stars read about 13 % above the
+card `PSF_FWHM`. Noise raises `ELLIPTICITY`: for artificial stars with a true 0.03, injected into the tile after the fit
+at positions without sources, the median is 0.13 at `SNR` 18 and 0.24 at `SNR` 9. A galaxy that the fit has split into
+pieces reads near the width of the PSF; the size of the whole galaxy is in the SX list. No row is left out for low S/N;
+use `SNR` to cut.
+
+Rows with `QFLG` X are published too; do not use their magnitudes. The SX list (bit 4 of `CFLG_REASON`) says which stars
+are saturated.
 
 **Errors.** `MAGERR` is `sqrt((1.0857 / SNR)^2 + floor^2)` with `photometric_error_floor`; `--refresh-photometry` updates
-it together with `GOOD`. It is a repeat error: it describes the scatter between observations of the same field. Against
+it together with `QFLG`. It is a repeat error: it describes the scatter between observations of the same field. Against
 artificial stars brighter than H = 16 in clean sky, `MAGERR` is too small by a factor of 1.2 to 1.45. That
 factor is for `MAGERR` only. The position errors are repeat errors too and contain the astrometric floor of the tile.
 The scales of both errors were measured in H and are used unchanged for J and Ks.
 
-**Reliability.** Rows without an SX source (`SX_MATCH` 0) are less certain. On CoronaAustralis_wide_1_2 (H, six epochs)
-they are 6.6 % of the `GOOD` rows, and 37.5 % of them are not found in at least 2 of the 5 other epochs, against 1.2 %
-of the rows with an SX source and 6.2 % of the valid SX sources. Those found again scatter 1.2 to 2.3 times more, and
-their `MAGERR` is too small by a factor of 1.1 to 2.2. Not found again are also 40.8 % of the `GOOD` rows with
-`FRACFLUX` below 0.7 (5.4 % of all; the others 1.5 %) and 15.3 % of those with `EFLG` (the others 2.8 %). Around stars
-with S/N of several hundred the PSF model leaves residuals, and the fit can make false companions of them: 0.20 % of the
-`GOOD` rows on CoronaAustralis_deep_H_1 and 0.30 % on deep_Ks_1 lie within 1 arcsec of a star brighter than 16 mag that
-is at least 2 mag brighter than the row (0.11 % on wide_4_3_A). None has an SX source, and all but one have `FRACFLUX`
-below 0.7. On the mirrored image (clean sky) these two deep tiles have more false detections than SX, by 0.4 % of the
-`GOOD` rows; three wide H tiles (CoronaAustralis_wide_4_3_A, 1_1_A and 1_2_A), deep_J_1 and the VHS Ks tile named under
-Range have fewer. Sources that are not clearly stars are too faint in `MAG`: at 16 to 18 mag by 25 to 490 mmag against
-SX (medians per magnitude bin, the three deep tiles and the VHS tile), at most by 670 mmag (deep_Ks_1, 15 to 16 mag).
-Use `SX_MAGTOT` for them.
+**Reliability.** Rows without an SX source (`SX_MATCH` 0) are less certain, and most false rows lie next to bright stars
+or in nebulae. The letters H and E take most of them out. Test against a deeper tile or another band, for rows with S/N of
+6 or more: 2.5 % of the rows of a wide H tile were not found again, and 0.6 % of those that are neither H nor E. On a deep
+Ks tile these numbers are 3.2 % and 1.3 %. H and E also mark 5 to 6 % of the rows that were found again. The flag does not
+find false companions next to unsaturated stars of 11 to 13 mag on deep tiles (they have a small `FRACFLUX`), sources in
+the cores of nebulae, and ghosts of the brightest stars far from the star. Sources that are not clearly stars are too
+faint in `MAG`, by up to 0.7 mag. Use `SX_MAGTOT` for them.
 
-**Range.** A star at the seeing of the tile saturates at the magnitude in the card `ABMAGSAT` (AB; minus 1.39 for H in
-Vega): H = 12.6 on CoronaAustralis_wide_4_3_A, 11.8 to 13.1 on the 73 H tiles of that field checked, median 12.5. Some
-brighter stars do not saturate and are `VALID`, the brightest at H = 11.1 to 11.5; they are few. The zero point uses
-stars fainter than the card `REFMAGLO` (about 12 mag); brighter magnitudes are extrapolated, their scatter was tested up
-to H = 11.5. CoronaAustralis_deep_J_1, deep_H_1, deep_Ks_1 and the VHS tile P95A_Str25_GPS_RA_XXX_302_1_1_14_Ks were run
-with the same parameters: the zero point agrees with SX within 2.2 mmag and every valid SX source has a row.
+**Range.** A star at the seeing of the tile saturates at the magnitude in the card `ABMAGSAT` of the tile (AB; minus 1.39
+for H in Vega), in H at about 12.5. Some brighter stars do not saturate; they have a flux, but `QFLG` H if they are
+brighter than `REFMAGLO` (about 12 mag). The zero point uses stars fainter than that; brighter magnitudes are
+extrapolated, their scatter was tested up to H = 11.5.
 
 ## Logging
 

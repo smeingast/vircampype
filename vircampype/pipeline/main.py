@@ -1721,7 +1721,7 @@ class Pipeline:
         written into the images; every card but PHOTZPER must keep its value. Then
         the source lists (PHOTIERR, MAGERR, QFLG), the ZP and Gaia QC plots and
         the QC summary are deleted and built again, the PSF catalog gets its new
-        PHOTIERR, PHOTZPER, MAGERR and GOOD, and all products are sealed again
+        PHOTIERR, MAGERR and QFLG, and all products are sealed again
         (PROCSOFT/PROCCOMM of this version, the original ones kept in
         ORIGSOFT/ORIGCOMM). The status, SExtractor, the calibrated tables, completeness, statistics and
         classification are not touched, and no pixel data are written. Safe to run
@@ -1774,11 +1774,7 @@ class Pipeline:
         if self.setup.build_psf_photometry:
             from vircampype.tools.psfcatalog import refresh_catalog
 
-            refresh_catalog(
-                path=self.setup.path_coadd_psf_sources,
-                path_tile=self.setup.path_coadd,
-                floor=floor,
-            )
+            refresh_catalog(path=self.setup.path_coadd_psf_sources, floor=floor)
 
         # Delete what is regenerated, then build it again (a failure leaves it missing)
         paths = [os.path.join(self.setup.folders["qc"], "qc_summary.ecsv")]

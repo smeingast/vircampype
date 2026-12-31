@@ -24,9 +24,8 @@ Changes, all in crowdsource_base.py and each marked with a ``vircampype`` commen
   significance images of every pass.
 - Imports (lines 22 and 1596): psf and galconv are imported from this package.
 
-After an update of upstream, check again what vircampype replaces or calls inside it:
-``get_sizes``, exchanged during a fit in ``psffit.stamp_sizes``, and ``compute_stats``,
-called in ``psfrows.py``.
+After an update of upstream, check again what vircampype replaces inside it:
+``get_sizes``, exchanged during a fit in ``psffit.stamp_sizes``.
 
 ``SHA256`` holds the hashes of the files as committed here (tests/test_crowdsource.py),
 so an edit cannot go unnoticed. Unused parts of the files need modules that are not

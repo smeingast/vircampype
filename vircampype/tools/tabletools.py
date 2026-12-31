@@ -168,6 +168,10 @@ def quality_grade(magerr, cflg) -> np.ndarray:
 # the UCD vocabulary
 UCD_BAND = {"J": "J", "H": "H", "KS": "K"}
 
+# Cards of the image data header copied to the source list
+SOURCES_IMAGE_KEYS = ("PHOTSYS", "PHOTZP", "PHOTZPER", "ABMAGLIM", "ABMAGSAT")
+SOURCES_IMAGE_KEYS += ("PSF_FWHM", "ELLIPTIC")
+
 # Primary cards of the source list copied from the tile primary (plan §2.4)
 SOURCES_PRIMARY_KEYS = (
     "ORIGIN",
@@ -1561,6 +1565,7 @@ def write_source_list(
     table_cards=(),
     data_headers: list[fits.Header] | None = None,
     columns: tuple[tuple, ...] = SOURCE_COLUMNS,
+    image_cards: tuple[str, ...] = SOURCES_IMAGE_KEYS,
 ) -> None:
     """
     Write a source list in the SCIENCE.SRCTBL layout (plan §2.4, ESO §9.2).
@@ -1569,8 +1574,8 @@ def write_source_list(
     image primary (``SOURCES_PRIMARY_KEYS`` and the indexed TELESCi/INSTRi/
     FILTERi/PROGIDi/OBIDi), ``PROV1`` = the image file name and ``primary_cards``.
     One table (:func:`source_list_hdu`) follows per data array of the image (one
-    for a tile, 16 for a pawprint or stack), each with the photometric cards of
-    its image data header and ``table_cards``. Every header ends with 36 blank
+    for a tile, 16 for a pawprint or stack), each with ``image_cards`` of its image
+    data header and ``table_cards``. Every header ends with 36 blank
     cards, reserved for PRODCATG and the checksums of the finalizer.
 
     Parameters
@@ -1594,6 +1599,8 @@ def write_source_list(
         whose primary holds the data (``[image_header]``).
     columns : tuple[tuple, ...], optional
         See :func:`source_list_hdu`.
+    image_cards : tuple[str, ...], optional
+        Cards copied from the image data header, by default all of its photometry.
 
     Raises
     ------
@@ -1625,12 +1632,11 @@ def write_source_list(
         primary.set(key, value, comment)
 
     hdul = fits.HDUList([fits.PrimaryHDU(header=primary)])
-    phot_keys = ("PHOTSYS", "PHOTZP", "PHOTZPER", "ABMAGLIM", "ABMAGSAT")
     for index, (table_sources, header) in enumerate(zip(sources, data_headers), 1):
         table = source_list_hdu(
             table_sources, passband, extname=f"HDU{index:02d}", columns=columns
         )
-        for key in phot_keys + ("PSF_FWHM", "ELLIPTIC"):
+        for key in image_cards:
             if key not in header:
                 raise PipelineValueError(
                     f"{key} missing in data header {index} of {image_name}",

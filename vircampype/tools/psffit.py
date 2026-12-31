@@ -7,7 +7,7 @@ inwards. Only sources, model and sky of the core are kept.
 Two passes over the blocks: the noise width of every block, whose median over the tile is
 the factor K_SIGMA between the noise of the detection images (``tools/detection.py``) and
 the one that makes the significance image of crowdsource have width 1 on blank sky; then
-the fits. Both run in one pool of processes, the forced fits (``psfrows``) in a new one.
+the fits. Both run in one pool of processes.
 
 Pixel coordinates are 0-based, x = NAXIS1 = second numpy axis. crowdsource calls the first
 numpy axis x; this is turned around only where it is called and where its table is read.
@@ -639,8 +639,7 @@ def _one_blas_thread() -> Iterator[None]:
 
 class TileFit:
     """
-    Fit of one tile. Use as context manager, also more than once: the worker processes live
-    inside it.
+    Fit of one tile. Use as context manager: the worker processes live inside it.
 
     Parameters
     ----------

@@ -4326,9 +4326,8 @@ class Tile(SkyImages):
     def build_psf_catalog(self) -> None:
         """
         PSF photometry of the tile with the PSF of ``<tile>.psfmix.fits``: fit, zero
-        point, a row for every valid source of the source list, and the catalog
-        ``<tile>.psf.sources.fits`` (tools/psffit.py, psfrows.py, psfcatalog.py), and
-        its QC plots (tools/psfqc.py).
+        point, links to the source list, and the catalog ``<tile>.psf.sources.fits``
+        (tools/psffit.py, psfrows.py, psfcatalog.py), and its QC plots (tools/psfqc.py).
         """
         from vircampype.tools import psfcatalog, psfqc, psfrows
         from vircampype.tools.psffit import TileFit
@@ -4362,17 +4361,15 @@ class Tile(SkyImages):
             zp, share, calibrators = psfrows.zero_point(
                 fit.tile.name, cat, header, reference
             )
-            added = psfrows.assign_sources(sx, cat, fit.tile.fwhm, fit.match_px)
-            with fit:
-                forced = psfrows.forced_rows(
-                    fit, sx["X"][added], sx["Y"][added], k_sigma, path_images
-                )
+            psfrows.assign_sources(sx, cat, fit.tile.fwhm, fit.match_px)
             floor = setup.photometric_error_floor
             catalog = psfcatalog.build_catalog(
-                rows=psfcatalog.join_rows(cat, forced, sx, added),
+                rows=cat,
                 sx=sx,
                 inputs=inputs,
                 statistics=statistics,
+                reference=reference,
+                wings=mix.wings,
                 zp=zp[0],
                 floor=floor,
                 survey=setup.survey_name,
@@ -4382,6 +4379,7 @@ class Tile(SkyImages):
                 catalog=catalog,
                 inputs=inputs,
                 floor=floor,
+                limits=reference.limits,
                 zero_point=zp,
                 k_sigma=k_sigma,
                 mix_id=identity,

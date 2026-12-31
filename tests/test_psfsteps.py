@@ -106,17 +106,14 @@ class TestPsfCatalog(StepCase):
         fit.fit.side_effect = write_images
         self.fit = fit
         calls.read_sx.return_value = Table({"X": [1.0, 2.0], "Y": [3.0, 4.0]})
-        calls.assign_sources.return_value = np.array([1])
         calls.zero_point.return_value = (24.9, 0.001, 345), "share", "calibrators"
         calls.build_catalog.return_value = "catalog"
         self.patch("psffit", TileFit=calls.TileFit)
         self.patch("psfinputs", psf_inputs=calls.psf_inputs)
         self.patch("psfmix", read_mix=calls.read_mix, mix_id=lambda path: "ID")
-        names = ("read_reference", "read_sx", "zero_point", "assign_sources")
-        for n in (*names, "forced_rows"):
+        for n in ("read_reference", "read_sx", "zero_point", "assign_sources"):
             self.patch("psfrows", **{n: getattr(calls, n)})
-        names = ("read_statistics", "join_rows", "build_catalog", "write_catalog")
-        for n in names:
+        for n in ("read_statistics", "build_catalog", "write_catalog"):
             self.patch("psfcatalog", **{n: getattr(calls, n)})
         self.plots = {
             "plot_reference": "phot.1D",
@@ -156,11 +153,13 @@ class TestPsfCatalog(StepCase):
         self.assertEqual(args[:2], (setup.path_coadd_sources, path_ctab))
         self.assertEqual(args[2]["CARD"], 1)
         self.fit.fit.assert_called_once_with(1.1, "blocks", setup.path_coadd_psf_images)
-        args = calls.forced_rows.call_args[0]
-        self.assertEqual((list(args[1]), list(args[2])), ([2.0], [4.0]))
-        self.assertEqual(args[3:], (1.1, setup.path_coadd_psf_images))
         calls.read_statistics.assert_called_once_with(path_ctab)
+        calls.assign_sources.assert_called_once()
+        reference = calls.read_reference.return_value
         kwargs = calls.build_catalog.call_args[1]
+        self.assertEqual(kwargs["rows"], "cat")  # the rows of the fit and no others
+        self.assertIs(kwargs["reference"], reference)
+        self.assertIs(kwargs["wings"], calls.read_mix.return_value.wings)
         self.assertEqual(kwargs["statistics"], calls.read_statistics.return_value)
         self.assertEqual(kwargs["zp"], 24.9)
         self.assertEqual(kwargs["floor"], setup.photometric_error_floor)
@@ -169,6 +168,7 @@ class TestPsfCatalog(StepCase):
             catalog="catalog",
             inputs=inputs,
             floor=setup.photometric_error_floor,
+            limits=reference.limits,
             zero_point=(24.9, 0.001, 345),
             k_sigma=1.1,
             mix_id="ID",
@@ -203,8 +203,8 @@ class TestPsfCatalog(StepCase):
         self.calls.TileFit.assert_not_called()
 
     def test_failure_leaves_no_images(self):
-        self.calls.forced_rows.side_effect = PipelineValueError("block 3")
-        with self.assertRaisesRegex(PipelineValueError, "block 3"):
+        self.calls.zero_point.side_effect = PipelineValueError("too few stars")
+        with self.assertRaisesRegex(PipelineValueError, "too few stars"):
             Tile.build_psf_catalog(self.tile)
         self.assertFalse(os.path.exists(self.setup.path_coadd_psf_images))
         self.calls.write_catalog.assert_not_called()

@@ -322,7 +322,7 @@ class TestRefreshPhotometry(unittest.TestCase):
         pipeline.finalize_products.assert_called_once()
 
     def test_refreshes_psf_catalog(self):
-        """After the new PHOTZPER is in the tile; refused if it is not finished."""
+        """After the cards of the tile; refused if it is not finished."""
         pipeline, catalogs = self._pipeline()
         pipeline.setup.build_psf_photometry = True
         with self.assertRaisesRegex(PipelineValueError, r"psf_photometry_tile not"):
@@ -337,9 +337,7 @@ class TestRefreshPhotometry(unittest.TestCase):
             Pipeline.refresh_photometry(pipeline)
         self.assertEqual([c[0] for c in calls.mock_calls], ["cards", "refresh"])
         calls.refresh.assert_called_once_with(
-            path=pipeline.setup.path_coadd_psf_sources,
-            path_tile=pipeline.setup.path_coadd,
-            floor=FLOOR_NEW,
+            path=pipeline.setup.path_coadd_psf_sources, floor=FLOOR_NEW
         )
 
     def test_unfinished_run_refused(self):

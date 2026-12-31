@@ -1,11 +1,10 @@
-"""Zero point, SExtractor sources and forced rows of the tile PSF photometry (4.0).
+"""Zero point and SExtractor sources of the tile PSF photometry (4.0).
 
 - Zero point of the PSF fluxes against 2MASS: list, cleaning, magnitude limits and
   estimator are those of the pipeline; the errors only make the weights.
-- Every valid source of ``<tile>.sources.fits`` (SX) gets a row of the PSF catalog: the
-  fitted row at its position, else a free valid one within one FWHM (link).
-- For those still without a row the flux of a PSF at the fixed SX position is measured on
-  the residual image (tile - sky - model), with PSF, masks and noise of the fit.
+- Rows of the PSF catalog are linked to the sources of ``<tile>.sources.fits`` (SX): the
+  fitted row at the position of a source, else a free valid one within one FWHM. The link
+  is information only, no row is added for a source that the fit did not find.
 
 Pixel coordinates are 0-based, x = NAXIS1, as in ``psffit``.
 """
@@ -18,25 +17,12 @@ import numpy as np
 from astropy.coordinates import SkyCoord
 from astropy.io import fits
 from astropy.stats import sigma_clip
-from astropy.table import Table, vstack
+from astropy.table import Table
 from astropy.wcs import WCS, FITSFixedWarning
 from scipy.spatial import cKDTree
 
-from vircampype.external.crowdsource import crowdsource_base as cb
 from vircampype.pipeline.errors import PipelineError, PipelineValueError
 from vircampype.tools.photometry import get_zeropoint
-from vircampype.tools.psffit import (
-    _TILE,
-    SHAPES,
-    SIZE,
-    SUPPORT_MIN,
-    Block,
-    TileFit,
-    keep_output,
-    read_window,
-    source_shapes,
-    window_psf,
-)
 from vircampype.tools.psfinputs import BANDS, named_errors, pixel_scale
 
 log = logging.getLogger(__name__)
@@ -44,7 +30,6 @@ log = logging.getLogger(__name__)
 __all__ = [
     "Reference",
     "assign_sources",
-    "forced_rows",
     "magnitude",
     "match_window",
     "read_reference",
@@ -61,11 +46,8 @@ MIN_CALIBRATORS = 100
 MATCH_ARCSEC, CLIP_SIGMA, CLIP_ITER = 1.0, 2.5, 5  # fixed inside get_zeropoint
 BOOT_BLOCK, BOOT_DRAWS, BOOT_SEED = 1000, 200, 3  # px, number, seed
 
-POSITION_ERRORS = ("RAERR", "DECERR", "RADECCORR", "ERRMAJ", "ERRMIN", "ERRPA")
 WCS_PX = 0.01  # largest offset between the SX list and the full catalog
 MAG_NONE = 90  # SExtractor writes 99 for a magnitude it could not measure
-STAMP = 19  # px, of a forced fit, as for faint sources in the fit
-STATISTICS = ("RCHI2", "FRACFLUX", "SPREAD_MODEL", "DSPREAD_MODEL")  # of crowdsource
 
 
 # ------------------------------------------------------------------ zero point
@@ -73,12 +55,15 @@ STATISTICS = ("RCHI2", "FRACFLUX", "SPREAD_MODEL", "DSPREAD_MODEL")  # of crowds
 
 @dataclass(frozen=True)
 class Reference:
-    """Cleaned 2MASS stars of a tile and the magnitude limits of its zero points."""
+    """Cleaned 2MASS stars of a tile and the magnitude limits of its zero points, and all
+    2MASS stars brighter than these limits, for HALO."""
 
     limits: tuple[float, float]
     sky: SkyCoord
     mag: np.ndarray
     err: np.ndarray
+    bright_sky: SkyCoord
+    bright_mag: np.ndarray
 
 
 def read_reference(master, band: str, path_ctab: str) -> Reference:
@@ -111,7 +96,7 @@ def read_reference(master, band: str, path_ctab: str) -> Reference:
         )
     with named_errors(master.paths_full[0]):
         table = master.file2table(file_index=0)[0]
-        table = table[master.get_purge_index(passband=band)]
+        clean = master.get_purge_index(passband=band)
         column = master.translate_passband(band)
         ra, dec, mag, err = (
             np.ma.filled(np.ma.asarray(table[c], float), np.nan)
@@ -119,7 +104,11 @@ def read_reference(master, band: str, path_ctab: str) -> Reference:
         )
     ok = np.isfinite(ra) & np.isfinite(dec) & np.isfinite(mag)
     sky = SkyCoord(ra[ok], dec[ok], unit="deg")
-    return Reference(limits, sky, mag[ok], err[ok])
+    mag, err, clean = mag[ok], err[ok], clean[ok]
+    bright = mag < limits[0]  # also those with bad flags: they have halos too
+    return Reference(
+        limits, sky[clean], mag[clean], err[clean], sky[bright], mag[bright]
+    )
 
 
 def match_window(
@@ -297,15 +286,13 @@ def read_sx(path_sources: str, path_ctab: str, header: fits.Header) -> Table:
     Returns
     -------
     Table
-        SX_ID, position (RA, DEC, X, Y) and its errors (POSITION_ERRORS), SX_VALID (not
-        contaminated, with a magnitude), MAG_TOTAL (Kron, NaN if none).
+        SX_ID, position (RA, DEC, X, Y), SX_VALID (not contaminated, with a magnitude),
+        MAG_TOTAL (Kron, NaN if none).
     """
-    columns = (*POSITION_ERRORS, "MAG", "CFLG", "ID")
+    columns = ("RA_ICRS", "DEC_ICRS", "MAG", "CFLG", "ID")
     with named_errors(path_sources):
         d = fits.getdata(path_sources, 1)
-        ra, dec, *errors, mag, cflg, ids = (
-            d[c] for c in ("RA_ICRS", "DEC_ICRS", *columns)
-        )
+        ra, dec, mag, cflg, ids = (d[c] for c in columns)
     with named_errors(path_ctab):
         g = fits.getdata(path_ctab, 2)
         full = np.column_stack([g["XWIN_IMAGE"] - 1, g["YWIN_IMAGE"] - 1])
@@ -315,8 +302,6 @@ def read_sx(path_sources: str, path_ctab: str, header: fits.Header) -> Table:
         raise PipelineValueError(f"{path_sources}: identifiers are not unique")
     t["RA"], t["DEC"] = np.asarray(ra, float), np.asarray(dec, float)
     t["X"], t["Y"] = _wcs(header).all_world2pix(t["RA"], t["DEC"], 0)
-    for c, v in zip(columns, errors):
-        t[c] = np.asarray(v, float)
     t["SX_VALID"] = ~np.asarray(cflg, bool) & np.isfinite(np.asarray(mag, float))
     if not t["SX_VALID"].any():
         raise PipelineValueError(f"{path_sources}: no valid source")
@@ -346,9 +331,9 @@ def _match(
     return np.flatnonzero(ok), ib[ok]
 
 
-def assign_sources(sx: Table, cat: Table, fwhm: float, radius: float) -> np.ndarray:
+def assign_sources(sx: Table, cat: Table, fwhm: float, radius: float) -> None:
     """
-    Give every valid SX source a row of the PSF catalog, one to one.
+    Link the rows of the PSF catalog to the SX sources, one to one.
 
     First the mutual nearest neighbors within ``radius``: the valid SX sources before the
     others, for both the valid rows before the others. A valid SX source left over takes
@@ -366,11 +351,6 @@ def assign_sources(sx: Table, cat: Table, fwhm: float, radius: float) -> np.ndar
         Of the tile (px).
     radius : float
         Match radius (px), ``TileFit.match_px``.
-
-    Returns
-    -------
-    ndarray
-        Rows of ``sx``: the valid sources without a row, for ``forced_rows``.
     """
     p = np.column_stack([sx["X"], sx["Y"]])
     c = np.column_stack([cat["X_TILE"], cat["Y_TILE"]])
@@ -399,123 +379,3 @@ def assign_sources(sx: Table, cat: Table, fwhm: float, radius: float) -> np.ndar
             if row[i[k]] < 0 and owner[j[k]] < 0:
                 row[i[k]], owner[j[k]], kind[j[k]] = j[k], i[k], 2
     cat["SX_ROW"], cat["SX_MATCH"] = owner, kind
-    return np.flatnonzero(sx_valid & (row < 0))
-
-
-# ----------------------------------------------------------------- forced rows
-
-
-def _forced_table(x: np.ndarray, y: np.ndarray, block: int, **values) -> Table:
-    """Forced rows; without ``values`` rows of positions where nothing can be measured."""
-    n = len(x)
-    empty = np.full(n, np.nan)
-    columns = {"VALID": np.zeros(n, bool), "FLUX": empty, "DFLUX": empty, "SNR": empty}
-    columns |= {"SUPPORT": np.zeros(n)} | dict.fromkeys((*STATISTICS, *SHAPES), empty)
-    t = Table({"X_TILE": x, "Y_TILE": y, "BLOCK": np.full(n, block, dtype="i4")})
-    for name, v in (columns | values).items():
-        t[name] = v
-    return t
-
-
-@keep_output()
-def _forced_block(
-    b: Block, x: np.ndarray, y: np.ndarray, k_sigma: float, path_images: str
-) -> Table:
-    """Flux of a PSF at fixed tile positions in the core of a block, in a worker."""
-    win = read_window(b)
-    if not win.good.any():
-        return _forced_table(x, y, b.number)
-    psf, w = window_psf(b, win), win.isig(k_sigma)
-    sl = np.s_[b.y0 : b.y0 + SIZE, b.x0 : b.x0 + SIZE]
-    with named_errors(path_images), fits.open(path_images, memmap=True) as f:
-        model, sky = (np.asarray(h.section[sl], "f4") for h in f[:2])
-    residual, half = win.image - sky - model, STAMP // 2
-    yw, xw = y - b.y0, x - b.x0
-    i, j = np.round(yw).astype(int), np.round(xw).astype(int)
-    p = np.asarray(psf(yw, xw, stampsz=STAMP), dtype=float)
-
-    def stamps(image: np.ndarray) -> np.ndarray:
-        padded = np.pad(image, half)
-        cut = [padded[a : a + STAMP, c : c + STAMP] for a, c in zip(i, j)]
-        return np.array(cut, dtype=float)
-
-    def total(*factors: np.ndarray) -> np.ndarray:
-        return np.prod(factors, axis=0).sum(axis=(1, 2))
-
-    r, ws = stamps(residual), stamps(w)
-    v = ws**2
-    pp, pr = total(v, p, p), total(v, p, r)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        flux, dflux = pr / pp, 1 / np.sqrt(pp)
-    bad = ~np.isfinite(flux) | ~np.isfinite(dflux)  # no good pixel under the PSF
-    # numbers of the source as crowdsource makes them at the end of a fit; the light of
-    # the source is still in the residual, its neighbors are not
-    fitted = np.where(bad, 0, flux)
-    star = fitted[:, None, None] * p
-    stats = cb.compute_stats(
-        yw - i, xw - j, (r, stamps(win.image - sky), star, ws, star), fitted
-    )
-    stats = {
-        c: np.where(bad, np.nan, np.asarray(stats[f"{c.lower()}_b0"], float))
-        for c in STATISTICS
-    }
-    shapes = source_shapes(r, star, v > 0, yw - i, xw - j, _TILE[0].fwhm)
-    flux[bad] = dflux[bad] = np.nan
-    support = total(p, v > 0) / p.sum(axis=(1, 2))
-    return _forced_table(
-        x,
-        y,
-        b.number,
-        VALID=(flux > 0) & (w[i, j] > 0) & (support >= SUPPORT_MIN),
-        FLUX=flux,
-        DFLUX=dflux,
-        SNR=flux / dflux,
-        SUPPORT=support,
-        **stats,
-        **dict(zip(SHAPES, shapes, strict=True)),
-    )
-
-
-def forced_rows(
-    fit: TileFit, x: np.ndarray, y: np.ndarray, k_sigma: float, path_images: str
-) -> Table:
-    """
-    PSF flux at fixed positions on tile - sky - model.
-
-    Parameters
-    ----------
-    fit : TileFit
-        The fit of the tile, with its processes running.
-    x, y : ndarray
-        Tile positions (px).
-    k_sigma : float
-        Noise scale of the fit.
-    path_images : str
-        Model and sky written by ``TileFit.fit``.
-
-    Returns
-    -------
-    Table
-        X_TILE, Y_TILE, BLOCK, VALID, FLUX, DFLUX, SNR, SUPPORT, STATISTICS and
-        SHAPES, one row per position in the order given; fluxes and statistics are NaN
-        where no good pixel is under the PSF.
-    """
-    x, y = np.asarray(x, float), np.asarray(y, float)
-    with named_errors(path_images), fits.open(path_images) as f:
-        shapes = [f[0].shape, f["SKY"].shape]
-        if shapes != [fit.tile.shape] * 2:
-            raise PipelineValueError(f"images of {shapes}, not {fit.tile.shape}")
-    if len(x) == 0:
-        return _forced_table(x, y, 0)
-    rows = {b.number: np.flatnonzero(b.in_core(x, y)) for b in fit.blocks}
-    if sum(len(k) for k in rows.values()) != len(x):
-        raise PipelineValueError(f"{fit.tile.path_tile}: forced positions off the tile")
-    jobs = {
-        b.number: (b, x[rows[b.number]], y[rows[b.number]], k_sigma, path_images)
-        for b in fit.blocks
-        if len(rows[b.number])
-    }
-    done = dict(fit.run(_forced_block, jobs, "PSF forced rows"))
-    numbers = sorted(done)
-    out = vstack([done[n] for n in numbers], metadata_conflicts="silent")
-    return out[np.argsort(np.concatenate([rows[n] for n in numbers]))]

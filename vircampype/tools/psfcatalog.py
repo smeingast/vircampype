@@ -1,13 +1,13 @@
 """Catalog of the tile PSF photometry (4.0): ``<tile>.psf.sources.fits``.
 
-All rows of the fit (ORIGIN 0) and the forced rows at SX positions (ORIGIN 1) in the
-layout of an ESO source list, with the error model:
+All rows of the fit in the layout of an ESO source list, with
 
-- MAGERR is the formal error times FLUX_SCALE and the photometric error floor.
-- The position error is the formal error in x and y times POS_SCALE, turned to the sky
-  with the CD matrix, and the astrometric floor (against Gaia) of the nearest SX row.
-
-Both scales were measured in H and are used for all bands.
+- the error model. MAGERR is the formal error times FLUX_SCALE and the photometric error
+  floor. The position error is the formal error in x and y times POS_SCALE, turned to the
+  sky with the CD matrix, and the astrometric floor (against Gaia) of the nearest SX row.
+  Both scales were measured in H and are used for all bands;
+- HALO, how bright the halo of the brightest star nearby is, see ``halo_level``;
+- QFLG, the only flag, see ``quality_flag``.
 """
 
 import logging
@@ -16,7 +16,7 @@ import os
 import numpy as np
 from astropy.coordinates import SkyCoord, angular_separation
 from astropy.io import fits
-from astropy.table import QTable, Table, vstack
+from astropy.table import QTable, Table
 from scipy.spatial import cKDTree
 
 from vircampype.external.crowdsource import CSCOMMIT
@@ -24,27 +24,37 @@ from vircampype.fits.tables.sextractor import _sample_statistics_grid
 from vircampype.pipeline.errors import PipelineValueError
 from vircampype.tools.miscellaneous import skycoord2visionsid
 from vircampype.tools.psffit import SHAPES
-from vircampype.tools.psfinputs import PsfInputs, named_errors, pixel_scale, replacing
-from vircampype.tools.psfrows import FLUX_SCALE, STATISTICS, _wcs, magnitude
-from vircampype.tools.tabletools import SOURCE_COLUMNS, write_source_list
+from vircampype.tools.psfinputs import (
+    PsfInputs,
+    named_errors,
+    pixel_scale,
+    positive_card,
+    replacing,
+    same_grid,
+)
+from vircampype.tools.psfrows import FLUX_SCALE, Reference, _wcs, magnitude
+from vircampype.tools.psfwing import R_NEAR, Wing
+from vircampype.tools.tabletools import SOURCE_COLUMNS, quality_grade, write_source_list
 
 log = logging.getLogger(__name__)
 
 __all__ = [
     "PSF_COLUMNS",
     "build_catalog",
-    "join_rows",
+    "halo_level",
     "magnitude_errors",
+    "quality_flag",
     "write_catalog",
 ]
 
+ERROR_MODEL = 1  # version, raised with every change of the errors or their scales
 POS_SCALE = 0.785  # true over formal error of the PSF positions
-GOOD_SNR = 6.0  # with the error floor
 FLOOR_ARCMIN = 10.0  # farthest SX row with an astrometric floor: one cell of its map
 NO_GRADIENT = 1e10  # px; crowdsource writes 1e20 as error of such a position
-EFLG_EXCESS = 0.5  # background above the median, in SEXBKDEV
-EFLG_RADIUS = 20.0  # arcsec, distance to a saturated pixel
 MAG_SNR = 2.5 / np.log(10)
+HALO_MAX = 1.0  # QFLG H from here: the halo is as bright as the noise of the sky
+SPREAD_MAX = 0.01  # QFLG E above; 20 times the scatter of stars
+STATISTICS = ("RCHI2", "FRACFLUX", "SPREAD_MODEL", "DSPREAD_MODEL")  # of crowdsource
 
 _AS_SX = {c[0]: c for c in SOURCE_COLUMNS}
 
@@ -66,27 +76,16 @@ PSF_COLUMNS = (
     _like_sx("ERRMIN"),
     _like_sx("ERRPA"),
     _like_sx("MAG", "PSF magnitude (Vega)"),
-    _like_sx(
-        "MAGERR", "Repeat error; true error 1.2-1.45 larger at H < 16 (measured in H)"
-    ),
+    _like_sx("MAGERR", "Repeat error of MAG, with the error floor PHOTIERR"),
     ("SNR", "E", "", "stat.snr", "Flux over its error, without error floor", "F10.2"),
-    ("VALID", "L", "", "meta.code", "Usable measurement", None),
-    ("GOOD", "L", "", "meta.code.qual", "ORIGIN 0, VALID, S/N >= 6 with floor", None),
+    _like_sx("QFLG", "X unusable, H halo of a star, E extended, else A-D by MAGERR"),
     (
-        "EFLG",
-        "L",
+        "HALO",
+        "E",
         "",
-        "meta.code",
-        "Bright background or saturated pixel within 20 arcsec",
-        None,
-    ),
-    (
-        "ORIGIN",
-        "I",
-        "",
-        "meta.code",
-        "0 = found by the PSF fit, 1 = PSF flux at the SX position",
-        "I3",
+        "phot.flux.sb;arith.ratio",
+        "Largest halo of a bright star here over the noise of a sky pixel",
+        "E10.3",
     ),
     ("SX_ID", "20A", "", "meta.id.cross", "ID in the SExtractor source list", None),
     (
@@ -94,7 +93,7 @@ PSF_COLUMNS = (
         "I",
         "",
         "meta.code",
-        "SX_ID: 0 none, 1 same source, 2 nearest within a FWHM, 3 ORIGIN 1",
+        "SX_ID: 0 none, 1 same position (0.3 arcsec), 2 near (within FWHM)",
         "I3",
     ),
     ("SX_SEP", "E", "arcsec", "pos.angDistance", "Distance to the SX position", "F6.3"),
@@ -119,10 +118,17 @@ PSF_COLUMNS = (
         "E",
         "",
         "phot.flux;arith.ratio",
-        "Share of the light under the PSF that is of this source",
+        "Flux of the source over all light under the PSF, not 0-1 in noise",
         "F7.4",
     ),
-    ("RCHI2", "E", "", "stat.fit.chi2", "Reduced chi2, weighted with the PSF", "F9.3"),
+    (
+        "RCHI2",
+        "E",
+        "",
+        "stat.fit.chi2",
+        "PSF-weighted mean of (residual / noise)^2",
+        "F9.3",
+    ),
     (
         "SPREAD_MODEL",
         "E",
@@ -149,55 +155,6 @@ PSF_COLUMNS = (
 )
 
 
-# ------------------------------------------------------------------------ rows
-
-
-def join_rows(fitted: Table, forced: Table, sx: Table, added) -> Table:
-    """
-    Fitted rows followed by the forced ones.
-
-    Parameters
-    ----------
-    fitted : Table
-        ``TileFit.fit`` after ``assign_sources``.
-    forced : Table
-        ``forced_rows`` for ``added``.
-    sx : Table
-        ``read_sx``.
-    added : ndarray
-        Rows of ``sx`` that ``forced`` belongs to.
-
-    Returns
-    -------
-    Table
-        All columns of the fit, empty (NaN) in forced rows where they have none, with
-        ORIGIN, SX_ROW and SX_MATCH.
-    """
-    if len(forced) != len(added):
-        raise PipelineValueError(f"{len(added)} sources without a forced row each")
-    out = fitted.copy()
-    out["ORIGIN"] = np.zeros(len(out), dtype="i2")
-    if len(added):
-        new = forced.copy()
-        for c in ("RA", "DEC"):
-            new[c] = np.asarray(sx[c])[added]
-        new["ORIGIN"], new["SX_ROW"] = np.int16(1), np.asarray(added)
-        new["SX_MATCH"] = np.int16(3)
-        out = vstack([out, new], metadata_conflicts="silent")
-        for c in out.colnames:
-            if np.ma.is_masked(out[c]) and out[c].dtype.kind == "f":
-                out[c] = out[c].filled(np.nan)
-    row = np.asarray(out["SX_ROW"])
-    n = np.bincount(row[row >= 0], minlength=len(sx))
-    valid = np.asarray(sx["SX_VALID"], bool)
-    if (n > 1).any() or (n[valid] != 1).any():
-        raise PipelineValueError(
-            f"{(n[valid] == 0).sum()} valid SX sources without a row, {(n > 1).sum()} "
-            f"with more than one"
-        )
-    return out
-
-
 def _unit_vectors(ra, dec) -> np.ndarray:
     ra, dec = np.radians(np.asarray(ra, float)), np.radians(np.asarray(dec, float))
     return np.column_stack(
@@ -208,9 +165,9 @@ def _unit_vectors(ra, dec) -> np.ndarray:
 # ---------------------------------------------------------------------- errors
 
 
-def magnitude_errors(snr: np.ndarray, floor: float) -> tuple[np.ndarray, np.ndarray]:
+def magnitude_errors(snr: np.ndarray, floor: float) -> np.ndarray:
     """
-    MAGERR and whether the S/N with the floor reaches GOOD_SNR.
+    MAGERR, NaN without a positive S/N.
 
     Parameters
     ----------
@@ -224,7 +181,7 @@ def magnitude_errors(snr: np.ndarray, floor: float) -> tuple[np.ndarray, np.ndar
     err = np.full(len(snr), np.nan)
     ok = np.isfinite(snr) & (snr > 0)
     err[ok] = np.hypot(MAG_SNR / snr[ok], floor)
-    return err, ok & (np.nan_to_num(err, nan=np.inf) <= MAG_SNR / GOOD_SNR)
+    return err
 
 
 def read_statistics(path_ctab: str) -> tuple[fits.FITS_rec, fits.FITS_rec, str]:
@@ -323,54 +280,77 @@ def _position_errors(cov: np.ndarray) -> dict[str, np.ndarray]:
     }
 
 
-# ---------------------------------------------------------------- surroundings
+# ----------------------------------------------------------------------- flag
 
 
-def _surroundings(
-    cat, rows: Table, path_ctab: str, path_satmap: str, scale: float
+def halo_level(
+    name: str,
+    rows: Table,
+    header: fits.Header,
+    reference: Reference,
+    zp: float,
+    wings: dict[int, Wing],
 ) -> np.ndarray:
-    """EFLG: the background at the nearest SX source is EFLG_EXCESS x SEXBKDEV above the
-    median of the tile, or a saturated pixel is within EFLG_RADIUS. ``scale`` is the
-    pixel scale (arcsec / px)."""
-    with named_errors(path_ctab):
-        cards = fits.getdata(path_ctab, 1)["Field Header Card"][0]
-        header = fits.Header.fromstring("".join(str(c).ljust(80) for c in cards))
-        sigma = float(header["SEXBKDEV"])
-        background = np.asarray(cat["BACKGROUND"], float)
-        xyz = _unit_vectors(cat["ALPHAWIN_SKY"], cat["DELTAWIN_SKY"])
-    if not (np.isfinite(sigma) and sigma > 0):
-        raise PipelineValueError(f"{path_ctab}: SEXBKDEV = {sigma}")
-    ok = np.isfinite(background) & np.isfinite(xyz).all(axis=1)
-    if not ok.any():
-        raise PipelineValueError(f"{path_ctab}: no source with a background")
-    excess = (background[ok] - np.median(background[ok])) / sigma
-    i = cKDTree(xyz[ok]).query(_unit_vectors(rows["RA"], rows["DEC"]))[1]
-    out = excess[i] > EFLG_EXCESS
-    with named_errors(path_satmap):
-        satmap = fits.getdata(path_satmap)
-        y, x = np.nonzero(np.isfinite(satmap) & (satmap != 0))
-    if len(x):
-        tree = cKDTree(np.column_stack([x, y]).astype(float))
-        out |= tree.query(np.column_stack([rows["X_TILE"], rows["Y_TILE"]]))[0] <= (
-            EFLG_RADIUS / scale
-        )
-    return out
+    """
+    HALO: the largest surface brightness of a bright star at every position, in units of
+    the noise of a sky pixel (BACKSIG): 10^(-0.4 (m - zp)) S(r) / BACKSIG.
+
+    Parameters
+    ----------
+    name : str
+        Tile, for errors.
+    rows : Table
+        Positions X_TILE, Y_TILE (px).
+    header : fits.Header
+        Of the tile image.
+    reference : Reference
+        Its bright stars: all of 2MASS brighter than the limit of the calibration.
+    zp : float
+        Zero point of the PSF fluxes.
+    wings : dict[int, Wing]
+        Wing laws of the stacks (``PsfMix.wings``). S is their geometric mean, constant
+        inside R_NEAR.
+    """
+    x, y = (np.asarray(rows[c], float) for c in ("X_TILE", "Y_TILE"))
+    level, nearest = np.zeros(len(x)), np.full(len(x), np.inf)
+    sky, noise = reference.bright_sky, positive_card(header, "BACKSIG", name)
+    xs, ys = _wcs(header).all_world2pix(sky.ra.deg, sky.dec.deg, 0)
+    flux = 10 ** (-0.4 * (reference.bright_mag - zp))
+    # S falls with r: a star counts only where no brighter one is nearer
+    for k in np.argsort(-flux):
+        r = np.hypot(x - xs[k], y - ys[k])
+        i = np.flatnonzero(r < nearest)
+        nearest[i] = r[i]
+        at = np.maximum(r[i], R_NEAR)
+        law = np.exp(np.mean([np.log(w(at)) for w in wings.values()], axis=0))
+        level[i] = np.maximum(level[i], flux[k] * law / noise)
+    return level
+
+
+def quality_flag(
+    magerr: np.ndarray, usable: np.ndarray, halo: np.ndarray, spread: np.ndarray
+) -> np.ndarray:
+    """QFLG, the first that applies: X not usable, H in the halo of a bright star, E
+    extended, A to D the grades of the SX list by MAGERR."""
+    flag = quality_grade(magerr, ~usable)
+    flag[usable & (spread > SPREAD_MAX)] = "E"
+    flag[usable & (halo >= HALO_MAX)] = "H"
+    return flag
 
 
 # --------------------------------------------------------------------- catalog
 
 
 def _epochs(inputs: PsfInputs, ra, dec) -> tuple[np.ndarray, np.ndarray]:
-    """MJD and EXPTIME from the statistics images of the tile."""
+    """MJD and EXPTIME from the statistics images of the tile; NaN and 0 without any."""
     base, images = inputs.path_tile.removesuffix(".fits"), []
     for kind in ("mjd.eff", "exptime", "nimg"):
-        with named_errors(f"{base}.{kind}.fits"):
-            data, header = fits.getdata(f"{base}.{kind}.fits", header=True)
-        images.append(data)
-        if data.shape != images[0].shape:
-            raise PipelineValueError(f"{base}.{kind}.fits: another grid")
-    x, y = _wcs(header).all_world2pix(ra, dec, 0)
-    return _sample_statistics_grid(x, y, *images)[:2]
+        path = f"{base}.{kind}.fits"
+        with named_errors(path):
+            images.append(fits.getdata(path, header=True))
+        same_grid(images[0][1], images[-1][1], path)
+    x, y = _wcs(images[0][1]).all_world2pix(ra, dec, 0)
+    return _sample_statistics_grid(x, y, *(data for data, _ in images))[:2]
 
 
 def build_catalog(
@@ -378,23 +358,27 @@ def build_catalog(
     sx: Table,
     inputs: PsfInputs,
     statistics: tuple[fits.FITS_rec, fits.FITS_rec, str],
+    reference: Reference,
+    wings: dict[int, Wing],
     zp: float,
     floor: float,
     survey: str,
 ) -> QTable:
     """
-    The published columns.
+    The published columns, one row for every row of the fit in the same order.
 
     Parameters
     ----------
     rows : Table
-        ``join_rows``.
+        ``TileFit.fit`` after ``assign_sources``.
     sx : Table
         ``read_sx``.
     inputs : PsfInputs
-        Of the tile. Reads the statistics images and the saturation map.
+        Of the tile. Reads the statistics images.
     statistics : tuple[fits.FITS_rec, fits.FITS_rec, str]
         ``read_statistics`` of the calibrated full catalog.
+    reference, wings
+        See ``halo_level``.
     zp : float
         Zero point of the PSF fluxes.
     floor : float
@@ -413,7 +397,6 @@ def build_catalog(
     ra, dec = (np.asarray(rows[c], float) for c in ("RA", "DEC"))
     if not (np.isfinite(ra).all() and np.isfinite(dec).all()):
         raise PipelineValueError(f"{name}: rows without a position")
-    valid, forced = np.asarray(rows["VALID"], bool), np.asarray(rows["ORIGIN"]) == 1
 
     out = QTable()
     out["ID"] = skycoord2visionsid(SkyCoord(ra, dec, unit="deg"))
@@ -424,22 +407,23 @@ def build_catalog(
         )
     out["RA_ICRS"], out["DEC_ICRS"] = ra, dec
 
-    # position errors; a forced row has the position of its SX source and its errors
+    # usable: with a flux on good pixels, and covered by the statistics images
+    out["MJD"], exptime = _epochs(inputs, ra, dec)
+    out["EXPTIME"] = exptime.astype("f4")
+    usable = np.asarray(rows["VALID"], bool) & np.isfinite(out["MJD"]) & (exptime > 0)
+
     header = fits.getheader(inputs.path_tile)
-    cd = _wcs(header).pixel_scale_matrix
     limits = _astrometric_floor(cat, stats, ra, dec, f"{path_ctab}.stats")
+    cd = _wcs(header).pixel_scale_matrix
     cov = _covariance(rows["DX"], rows["DY"], cd, limits)
-    row = np.asarray(rows["SX_ROW"])
-    e1, e2, r = (np.asarray(sx[c])[row] for c in ("RAERR", "DECERR", "RADECCORR"))
-    cov = np.where(forced, np.array([e1**2, e2**2, r * e1 * e2]), cov)
     definite = (cov[0] > 0) & (cov[1] > 0) & (cov[0] * cov[1] > cov[2] ** 2)
-    if (valid & ~definite).any():
+    if (usable & ~definite).any():
         raise PipelineValueError(
-            f"{name}: {(valid & ~definite).sum()} valid rows without a legal position "
+            f"{name}: {(usable & ~definite).sum()} usable rows without a legal position "
             f"error"
         )
     for c, v in _position_errors(np.where(definite, cov, np.nan)).items():
-        out[c] = np.where(forced, np.asarray(sx[c])[row], v).astype("f4")
+        out[c] = v.astype("f4")
 
     flux, dflux = (np.asarray(rows[c], float) for c in ("FLUX", "DFLUX"))
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -448,18 +432,14 @@ def build_catalog(
         )
     out["MAG"] = magnitude(flux, zp).astype("f4")
     snr = snr.astype("f4")
-    err, reached = magnitude_errors(snr, floor)
+    err = magnitude_errors(snr, floor)
     out["MAGERR"], out["SNR"] = err.astype("f4"), snr
-    out["VALID"], out["GOOD"] = valid, valid & ~forced & reached
     for c in ("MAG", "MAGERR"):
-        if (valid & ~np.isfinite(out[c])).any():
-            raise PipelineValueError(f"{name}: valid rows without {c}")
-    out["EFLG"] = _surroundings(
-        cat, rows, path_ctab, inputs.path_satmap, pixel_scale(header)
-    )
+        if (usable & ~np.isfinite(out[c])).any():
+            raise PipelineValueError(f"{name}: usable rows without {c}")
 
+    row = np.asarray(rows["SX_ROW"])
     has = row >= 0
-    out["ORIGIN"] = np.asarray(rows["ORIGIN"], "i2")
     out["SX_ID"] = np.where(has, np.asarray(sx["SX_ID"])[row], "")
     out["SX_MATCH"] = np.asarray(rows["SX_MATCH"], "i2")
     there = (np.radians(np.asarray(sx[c])[row]) for c in ("RA", "DEC"))
@@ -473,22 +453,24 @@ def build_catalog(
         v = np.where(measured, np.asarray(rows[c], float), np.nan)
         out["SPREADERR" if c == "DSPREAD_MODEL" else c] = v.astype("f4")
     for c, unit in zip(SHAPES, (pixel_scale(header), 1), strict=True):  # arcsec / px
-        v = np.where(valid, np.asarray(rows[c], float) * unit, np.nan)
+        v = np.where(usable, np.asarray(rows[c], float) * unit, np.nan)
         out[c] = v.astype("f4")
-    out["MJD"], exptime = _epochs(inputs, ra, dec)
-    out["EXPTIME"] = exptime.astype("f4")
     out["SURVEY"] = np.full(len(out), survey, dtype="U10")
+
+    halo = halo_level(name, rows, header, reference, zp, wings)
+    out["HALO"] = halo.astype("f4")
+    out["QFLG"] = quality_flag(err, usable, out["HALO"], out["SPREAD_MODEL"])
+    letters = {k: int((out["QFLG"] == k).sum()) for k in "ABCDEHX"}
     log.info(
-        f"PSF catalog of {name}: {len(out)} rows, {valid.sum()} valid, "
-        f"{out['GOOD'].sum()} good, {forced.sum()} at SX positions, "
-        f"{out['EFLG'].sum()} in difficult surroundings, {(~definite).sum()} without a "
-        f"position error, astrometric floor from {source}"
+        f"PSF catalog of {name}: {len(out)} rows, QFLG {letters}, "
+        f"{(~definite).sum()} without a position error, astrometric floor from {source}"
     )
-    n = [int((out["SX_MATCH"] == k).sum()) for k in range(4)]
+    n = [int((out["SX_MATCH"] == k).sum()) for k in range(3)]
+    linked = np.isin(np.arange(len(sx)), row)
     log.info(
-        f"PSF catalog of {name}: {n[1]} rows are also SX sources, {n[2]} linked to the "
-        f"nearest one, {n[3]} added for SX sources without a row, {n[0]} not in SX; "
-        f"{np.isnan(out['MAG']).sum()} rows without a magnitude"
+        f"PSF catalog of {name}: {n[1]} rows are also SX sources, {n[2]} linked to a near "
+        f"one, {n[0]} not in SX; {(np.asarray(sx['SX_VALID']) & ~linked).sum()} valid SX "
+        f"sources without a row"
     )
     return out[[c[0] for c in PSF_COLUMNS]]
 
@@ -498,6 +480,7 @@ def write_catalog(
     catalog: QTable,
     inputs: PsfInputs,
     floor: float,
+    limits: tuple[float, float],
     zero_point: tuple[float, float, int],
     k_sigma: float,
     mix_id: str,
@@ -517,6 +500,8 @@ def write_catalog(
         Of the tile.
     floor : float
         Photometric error floor (mag).
+    limits : tuple[float, float]
+        2MASS magnitudes of the zero point (``Reference.limits``).
     zero_point : tuple[float, float, int]
         Zero point of the PSF fluxes, its error, number of stars.
     k_sigma : float
@@ -528,15 +513,16 @@ def write_catalog(
     floor_source : str
         Origin of the astrometric floor, see ``read_statistics``.
     """
-    path_ctab = inputs.path_tile.removesuffix(".fits") + ".full.fits.ctab"
-    with named_errors(path_ctab):
-        bright = float(fits.getheader(path_ctab, 2)["HIERARCH PYPE REFMAG LO"])
     zp, zp_err, n = zero_point
     cards = [
-        ("REFMAGLO", round(bright, 3), "2MASS bright limit of the calibration (mag)"),
+        ("REFMAGLO", limits[0], "2MASS bright limit of PSFZP (mag)"),
+        ("REFMAGHI", limits[1], "2MASS faint limit of PSFZP (mag)"),
         ("PSFZP", zp, "Zero point of the PSF fluxes (Vega mag)"),
         ("PSFZPERR", zp_err, "Uncertainty of PSFZP (mag)"),
         ("PSFNZP", n, "Number of stars of PSFZP"),
+        ("PSFERRV", ERROR_MODEL, "Version of the error model"),
+        ("PSFFSCAL", FLUX_SCALE, "Scale of the formal flux errors"),
+        ("PSFPSCAL", POS_SCALE, "Scale of the formal position errors"),
         ("PSFKSIG", k_sigma, "Noise of the tile in units of its weight map"),
         ("PSFMIXID", mix_id, ""),
         ("PSFWINGR", wing_radius, "PSF wings measured to this radius (px)"),
@@ -553,39 +539,34 @@ def write_catalog(
             [("PHOTIERR", round(float(floor), 4), "Internal photometric error (mag)")],
             cards,
             columns=PSF_COLUMNS,
+            image_cards=("PHOTSYS", "PSF_FWHM", "ELLIPTIC"),
         )
     log.info(f"Written: {path}")
 
 
-def refresh_catalog(path: str, path_tile: str, floor: float) -> None:
+def refresh_catalog(path: str, floor: float) -> None:
     """
     Bring the error model of a finished catalog up to date for another photometric error
-    floor: PHOTIERR, PHOTZPER (as in the tile header), MAGERR and GOOD. All else stays.
-    MAGERR and GOOD come from the column SNR, so that a repeated refresh gives the same.
+    floor: PHOTIERR, MAGERR and the grades of QFLG. All else stays. All comes from the
+    columns of the file, so that a repeated refresh gives the same.
 
     Parameters
     ----------
     path : str
         Catalog, replaced under the same name.
-    path_tile : str
-        Tile image, with its new photometric cards.
     floor : float
         Photometric error floor (mag).
     """
-    with named_errors(path_tile):
-        header = fits.getheader(path_tile)
-        photzper = header["PHOTZPER"], header.comments["PHOTZPER"]
     with (
         replacing(path) as tmp,
         named_errors(path),
         fits.open(path, memmap=False) as hdul,
     ):
         hdul[0].header["PHOTIERR"] = round(float(floor), 4)
-        hdul[1].header["PHOTZPER"] = photzper
         data = hdul[1].data
-        err, reached = magnitude_errors(data["SNR"], floor)
+        err = magnitude_errors(data["SNR"], floor)
         data["MAGERR"] = err.astype("f4")
-        data["GOOD"] = data["VALID"] & (data["ORIGIN"] == 0) & reached
-        n = int(data["GOOD"].sum())
+        usable = data["QFLG"] != "X"
+        data["QFLG"] = quality_flag(err, usable, data["HALO"], data["SPREAD_MODEL"])
         hdul.writeto(tmp)
-    log.info(f"Refreshed: {path}, floor {floor:g} mag, {n} good rows")
+    log.info(f"Refreshed: {path}, floor {floor:g} mag")

@@ -5,15 +5,15 @@
   sources.
 - ``<tile>.psf.residuals.pdf``: median star, and what the fit leaves of it.
 - ``<tile>.psf.phot.2D.pdf``: differences to 2MASS and SX over the tile.
-- ``<tile>.psf.detections.pdf``: number counts of the kinds of rows.
+- ``<tile>.psf.detections.pdf``: number counts of the clean rows with and without SX.
 - ``<tile>.psf.neighbors.pdf``: rows around bright stars, photometry with close neighbors.
 - ``<tile>.psf.morphology.pdf``: SPREAD_MODEL and the flux that extended sources lose.
 - ``<tile>.psf.astrom.pdf``: positions and their errors against Gaia, and those of SX.
 - ``<tile>.psf.quality.pdf``: RCHI2 and FRACFLUX against the magnitude.
 
 The figures have short labels only; README.md says what they show. A panel whose sample is
-too small says so. The rows of ``TileFit.fit`` come first in the
-catalog and in the same order.
+too small says so. The rows of ``TileFit.fit`` and of the catalog are the same, in the same
+order. The clean sample of the plots is QFLG A, B or C, see ``_clean``.
 """
 
 import logging
@@ -36,6 +36,7 @@ from vircampype.tools.psfrows import (
     Reference,
     match_window,
 )
+from vircampype.tools.tabletools import quality_grade
 from vircampype.tools.wcstools import binned_median_sigma, gaia_refscatter
 
 log = logging.getLogger(__name__)
@@ -81,7 +82,7 @@ RCHI2 = (0.1, 1e4)  # axis
 SPREAD, LOSS = (-0.02, 0.04), (-0.5, 2.5)  # axes: SPREAD_MODEL, mag
 
 INK, GREY = "0.15", "0.55"
-BLUE, ORANGE, AQUA = "#257de0", "#f47230", "#00b894"
+BLUE, ORANGE = "#257de0", "#f47230"
 DIVERGING = ("#104281", "#2a78d6", "#efefef", "#e34948", "#8c1c1c")
 
 
@@ -129,12 +130,21 @@ def _note_if_empty(ax, n: int) -> None:
         _too_few(ax, n)
 
 
+def _usable(catalog: QTable) -> np.ndarray:
+    """Rows with a measurement."""
+    return np.asarray(catalog["QFLG"]) != "X"
+
+
+def _clean(catalog: QTable) -> np.ndarray:
+    """Point sources of S/N 5 or more that are not in the halo of a bright star."""
+    return np.isin(catalog["QFLG"], ["A", "B", "C"])
+
+
 def _match_reference(
     catalog: QTable, ref: Reference
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Valid rows of the fit (ORIGIN 0) with a 2MASS star, its magnitude, and 2MASS minus
-    PSF magnitude."""
-    use = np.flatnonzero(catalog["VALID"] & (catalog["ORIGIN"] == 0))
+    """Usable rows with a 2MASS star, its magnitude, and 2MASS minus PSF magnitude."""
+    use = np.flatnonzero(_usable(catalog))
     if len(use) == 0:
         return use, np.zeros(0), np.zeros(0)
     sky = SkyCoord(catalog["RA_ICRS"][use], catalog["DEC_ICRS"][use], unit="deg")
@@ -191,7 +201,7 @@ def _magnitude_edges(*mags: np.ndarray) -> np.ndarray:
 def _density(
     fig, ax, edges: np.ndarray, mag: np.ndarray, y: np.ndarray, cells: np.ndarray
 ) -> None:
-    """Number of GOOD rows in cells of 0.1 mag between the first and last of ``edges``,
+    """Number of rows in cells of 0.1 mag between the first and last of ``edges``,
     and ``cells`` (edges) in y."""
     from matplotlib.colors import LogNorm
 
@@ -249,8 +259,7 @@ def plot_reference(
     path: str, catalog: QTable, ref: Reference, band: str, dpi: int
 ) -> None:
     """
-    2MASS minus PSF magnitude of the valid rows of the fit (ORIGIN 0), against the 2MASS
-    magnitude.
+    2MASS minus PSF magnitude of the usable rows, against the 2MASS magnitude.
 
     Parameters
     ----------
@@ -341,7 +350,7 @@ def plot_compare(
     sources = read_sources(path_sources)
     ids, mag = np.asarray(sources["ID"]), np.asarray(sources["MAG"])
     star = np.asarray(sources["CLEAN"] & (sources["CLS"] > CLS_STAR))
-    use = np.asarray(catalog["VALID"]) & (np.asarray(catalog["SX_MATCH"]) == 1)
+    use = _usable(catalog) & (np.asarray(catalog["SX_MATCH"]) == 1)
     order = np.argsort(ids)
     row = order[np.searchsorted(ids, catalog["SX_ID"][use], sorter=order) % len(ids)]
     if not (ids[row] == catalog["SX_ID"][use]).all():
@@ -437,10 +446,9 @@ def plot_residuals(
     import matplotlib.pyplot as plt
     from matplotlib.colors import LogNorm
 
-    catalog = catalog[: len(fitted)]
     x, y, flux = (np.asarray(fitted[c], float) for c in ("X_TILE", "Y_TILE", "FLUX"))
     mag = np.asarray(catalog["MAG"], float)
-    use = np.asarray(catalog["GOOD"]) & _isolated(catalog, share)
+    use = _clean(catalog) & _isolated(catalog, share)
     use &= (mag >= ref.limits[0]) & (mag <= ref.limits[1])
     use = np.flatnonzero(use & _inside(x, y, inputs.shape, STAR_HALF))
     if len(use) > STAR_MAX:
@@ -566,10 +574,9 @@ def plot_phot2d(
     """
     import matplotlib.pyplot as plt
 
-    catalog = catalog[: len(fitted)]
     row, mag, diff = _match_reference(catalog, ref)
     window = (mag >= ref.limits[0]) & (mag <= ref.limits[1])
-    use = np.asarray(catalog["VALID"]) & (np.asarray(catalog["SX_MATCH"]) == 1)
+    use = _usable(catalog) & (np.asarray(catalog["SX_MATCH"]) == 1)
     use &= _isolated(catalog, share) & (np.asarray(catalog["SNR"]) >= MAP_SNR)
     use = np.flatnonzero(use)
     of = sources[np.asarray(fitted["SX_ROW"])[use]]
@@ -624,8 +631,8 @@ def plot_detections(
     dpi: int,
 ) -> None:
     """
-    What is in the catalog? Number counts of the kinds of rows, the share of the GOOD rows
-    without an SX source, and where these are.
+    What is in the catalog? Number counts of the clean rows, the share of them without
+    an SX source, and where these are.
 
     Parameters
     ----------
@@ -644,9 +651,8 @@ def plot_detections(
     """
     import matplotlib.pyplot as plt
 
-    mag, good = np.asarray(catalog["MAG"], float), np.asarray(catalog["GOOD"])
+    mag, good = np.asarray(catalog["MAG"], float), _clean(catalog)
     match = np.asarray(catalog["SX_MATCH"])
-    forced = np.asarray(catalog["ORIGIN"]) == 1
     sx = np.asarray(sources["MAG"])[np.asarray(sources["CLEAN"])]
     sx = sx[np.isfinite(sx)]
     alone = good & (match == 0)
@@ -654,11 +660,6 @@ def plot_detections(
         ("SExtractor", sx, {"color": GREY, "lw": 4, "alpha": 0.6}),
         ("PSF, in SExtractor", mag[good & (match > 0)], {"color": BLUE}),
         ("PSF only", mag[alone], {"color": ORANGE}),
-        (
-            "Forced fit",
-            mag[forced & np.asarray(catalog["VALID"])],
-            {"color": AQUA, "ls": "-.", "lw": 2},
-        ),
     ]
     edges = _magnitude_edges(sx, mag[good])
 
@@ -699,10 +700,7 @@ def plot_detections(
     else:
         bins = [np.arange(0, n + COUNT_BIN, COUNT_BIN) - 0.5 for n in (ny, nx)]
         yx = np.column_stack([fitted["Y_TILE"], fitted["X_TILE"]])
-        n = len(fitted)
-        every, found = (
-            np.histogram2d(*yx[k[:n]].T, bins=bins)[0] for k in (good, alone)
-        )
+        every, found = (np.histogram2d(*yx[k].T, bins=bins)[0] for k in (good, alone))
         cmap = plt.get_cmap("magma").with_extremes(bad="0.75")
         drawn = right.imshow(
             np.where(every > 0, found, np.nan),
@@ -750,7 +748,7 @@ def plot_neighbors(
 ) -> None:
     """
     How much do bright stars and close neighbors disturb the catalog? Left: density of the
-    fainter GOOD rows around bright unsaturated stars, relative to that at INNER_FWHM to
+    fainter clean rows around bright unsaturated stars, relative to that at INNER_FWHM to
     OUTER_FWHM; the FRACFLUX of these rows is low by construction and not used. Right: 2MASS minus PSF magnitude
     against the neighbor share.
 
@@ -779,9 +777,8 @@ def plot_neighbors(
 
     fig, (left, right) = plt.subplots(ncols=2, figsize=(15, 6), layout="constrained")
 
-    # left: all from the GOOD rows
-    catalog = catalog[: len(fitted)]
-    good = np.flatnonzero(catalog["GOOD"])
+    # left: all from the clean rows
+    good = np.flatnonzero(_clean(catalog))
     xy = np.column_stack([fitted["X_TILE"], fitted["Y_TILE"]])[good]
     mag = np.asarray(catalog["MAG"], float)[good]
     half = int(np.ceil(OUTER_FWHM * fwhm))
@@ -815,7 +812,7 @@ def plot_neighbors(
 
     # right: the stars of the zero point and those that it leaves out for a neighbor
     ra, dec = (np.asarray(catalog[c], float) for c in ("RA_ICRS", "DEC_ICRS"))
-    use = np.asarray(catalog["VALID"]) & np.isfinite(share)
+    use = _usable(catalog) & np.isfinite(share)
     row, i = match_window(use, ra, dec, ref)
     y = ref.mag[i] - np.asarray(catalog["MAG"], float)[row]
     kept = calibrators[row]
@@ -899,8 +896,9 @@ def plot_morphology(
     dpi: int,
 ) -> None:
     """
-    Which sources are not point-like, and what flux do they lose? Left: SPREAD_MODEL of
-    the GOOD rows against the magnitude. Right: PSF minus total SX magnitude against
+    Which sources are not point-like, and what flux do they lose? Left: SPREAD_MODEL
+    against the magnitude, of the rows that are clean or would be if they were not extended
+    (QFLG E). Right: PSF minus total SX magnitude against
     SPREAD_MODEL, for stars and other sources by the SX class.
 
     Parameters
@@ -920,12 +918,13 @@ def plot_morphology(
     """
     import matplotlib.pyplot as plt
 
-    catalog = catalog[: len(fitted)]
     mag, spread, error, total = (
         np.asarray(catalog[c], float)
         for c in ("MAG", "SPREAD_MODEL", "SPREADERR", "SX_MAGTOT")
     )
-    good = np.asarray(catalog["GOOD"]) & np.isfinite(spread)
+    # the grade by MAGERR also of the extended rows
+    grade = quality_grade(catalog["MAGERR"], np.isin(catalog["QFLG"], ["X", "H"]))
+    good = np.isin(grade, ["A", "B", "C"]) & np.isfinite(spread)
 
     fig, (left, right) = plt.subplots(ncols=2, figsize=(15, 6), layout="constrained")
     if good.sum() < MIN_SOURCES:
@@ -1004,7 +1003,7 @@ def plot_astrometry(
 ) -> None:
     """
     Are the PSF positions and their errors right against Gaia? Left: median and robust
-    scatter (1.4826 MAD) of PSF minus Gaia position of the GOOD rows, with the scatter of
+    scatter (1.4826 MAD) of PSF minus Gaia position of the clean rows, with the scatter of
     the SX positions of the same sources. Right: robust width of the difference in units
     of its error. Matches as the astrometry QC of the SX list (``gaia_refscatter``).
 
@@ -1027,13 +1026,10 @@ def plot_astrometry(
     """
     import matplotlib.pyplot as plt
 
-    catalog = catalog[: len(fitted)]
     ra, dec, mjd, magerr = (
         np.asarray(catalog[c], float) for c in ("RA_ICRS", "DEC_ICRS", "MJD", "MAGERR")
     )
-    match = gaia_refscatter(
-        ra, dec, mjd, ~np.asarray(catalog["GOOD"]), magerr, reference=gaia[0]
-    )
+    match = gaia_refscatter(ra, dec, mjd, ~_clean(catalog), magerr, reference=gaia[0])
     row = match["rows"]
     mag = np.asarray(catalog["MAG"], float)[row]
     diff = np.array([match["dx"], match["dy"]])  # PSF - Gaia
@@ -1100,7 +1096,7 @@ def plot_quality(
     path: str, catalog: QTable, ref: Reference, inputs: PsfInputs, dpi: int
 ) -> None:
     """
-    Where does the fit go wrong? RCHI2 (left) and FRACFLUX (right) of the GOOD rows
+    Where does the fit go wrong? RCHI2 (left) and FRACFLUX (right) of the clean rows
     against the magnitude.
 
     Parameters
@@ -1119,7 +1115,7 @@ def plot_quality(
     import matplotlib.pyplot as plt
     from matplotlib.patheffects import withStroke
 
-    good = np.asarray(catalog["GOOD"])
+    good = _clean(catalog)
     mag, chi2, fracflux = (
         np.asarray(catalog[c], float)[good] for c in ("MAG", "RCHI2", "FRACFLUX")
     )

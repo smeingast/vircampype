@@ -34,6 +34,7 @@ __all__ = [
     "read_headers",
     "read_pixels",
     "replacing",
+    "same_grid",
     "stack_hdus",
 ]
 
@@ -174,7 +175,7 @@ def _shape(header: fits.Header, name: str) -> tuple[int, int]:
         return header["NAXIS2"], header["NAXIS1"]
 
 
-def _same_grid(reference: fits.Header, header: fits.Header, name: str) -> None:
+def same_grid(reference: fits.Header, header: fits.Header, name: str) -> None:
     """Same shape and WCS as the reference (offset 0)."""
     shape = _shape(header, name)
     if shape != (reference["NAXIS2"], reference["NAXIS1"]):
@@ -217,7 +218,7 @@ def stack_hdus(
             if len(others) != len(headers):
                 raise PipelineValueError(f"{name}: {kind} has another layout")
             for idx, (header, other) in enumerate(zip(headers, others), start=1):
-                _same_grid(header, other, f"{name} {kind}[{idx}]")
+                same_grid(header, other, f"{name} {kind}[{idx}]")
         for idx, header in enumerate(headers, start=1):
             label = f"{name}[{idx}]"
             if header.get("OFFSET_I") != offset:
@@ -259,9 +260,9 @@ def psf_inputs(
     header = read_headers(_require(path_tile))[0]
     band, shape = read_band(header, name), _shape(header, name)
     path_weight = _require(path_tile.removesuffix(".fits") + ".weight.fits")
-    _same_grid(header, read_headers(path_weight)[0], f"{name} weight")
+    same_grid(header, read_headers(path_weight)[0], f"{name} weight")
     path_satmap = _require(saturation_map_path(path_tile))
-    _same_grid(header, read_headers(path_satmap)[0], f"{name} satmap")
+    same_grid(header, read_headers(path_satmap)[0], f"{name} satmap")
     path_catalog = _require(path_tile.removesuffix(".fits") + ".full.fits.tab")
     with named_errors(path_catalog):
         h = fits.getheader(path_catalog, 2)

@@ -3,6 +3,7 @@
 import os
 import tempfile
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
 
@@ -10,7 +11,7 @@ import numpy as np
 from astropy import units as u
 from astropy.coordinates import SkyCoord
 from astropy.io import fits
-from astropy.table import QTable, Table, vstack
+from astropy.table import QTable, Table
 from astropy.time import Time
 from matplotlib.text import Text
 
@@ -53,23 +54,18 @@ class TestPlots(unittest.TestCase):
 
         n = 60
         ra, mag = 280 + np.arange(n) * 0.01, np.linspace(12, 17.9, n)
-        self.ref = Reference(
-            (12.0, 14.5),
-            SkyCoord(ra, np.full(n, -37.0), unit="deg"),
-            mag,
-            np.full(n, 0.02),
-        )
+        sky, err = SkyCoord(ra, np.full(n, -37.0), unit="deg"), np.full(n, 0.02)
+        self.ref = Reference((12.0, 14.5), sky, mag, err, sky[:0], mag[:0])
         self.sources = Table({"ID": [f"S{k:02d}" for k in range(n)], "MAG": mag})
         self.sources["CLS"], self.sources["CFLG"] = 0.9, False
         self.sources["CLS"][3], self.sources["CFLG"][4] = 0.1, True
         self.sources["RA_ICRS"], self.sources["DEC_ICRS"] = ra, -37.0
         self.catalog = QTable({"RA_ICRS": ra[::-1], "DEC_ICRS": np.full(n, -37.0)})
         self.catalog["MAG"] = (mag[::-1] + 0.25).astype("f4")
-        self.catalog["VALID"], self.catalog["ORIGIN"] = True, 0
-        self.catalog["SX_MATCH"] = 1
+        self.catalog["QFLG"], self.catalog["SX_MATCH"] = "A", 1
         self.catalog["SX_ID"] = self.sources["ID"][::-1]
-        self.catalog["VALID"][0] = False  # S59
-        self.catalog["ORIGIN"][1], self.catalog["SX_MATCH"][1] = 1, 3  # S58
+        self.catalog["QFLG"][:2] = "X"  # S59, S58
+        self.catalog["QFLG"][3:6] = ["H", "E", "D"]  # usable
         self.catalog["SX_ID"][2], self.catalog["SX_MATCH"][2] = "", 0  # S57
 
     def compare(self, name="compare.pdf"):
@@ -156,7 +152,8 @@ class TestNewPlots(unittest.TestCase):
 
         ra = 280 + np.arange(n) * 0.01
         sky = SkyCoord(ra, np.full(n, -37.0), unit="deg")
-        self.ref = Reference((12.0, 14.5), sky, self.mag + 0.03, np.full(n, 0.02))
+        mag, err = self.mag + 0.03, np.full(n, 0.02)
+        self.ref = Reference((12.0, 14.5), sky, mag, err, sky[:0], mag[:0])
         self.sources = Table({"ID": [f"S{k:03d}" for k in range(n)]})
         self.sources["MAG"], self.sources["CLS"] = self.mag - 0.02, 0.9
         self.sources["CFLG"] = False
@@ -166,8 +163,8 @@ class TestNewPlots(unittest.TestCase):
         self.fitted = Table({"X_TILE": x, "Y_TILE": y, "FLUX": flux})
         self.fitted["SX_ROW"] = np.arange(n)
         c = QTable({"RA_ICRS": ra, "DEC_ICRS": np.full(n, -37.0), "MAG": self.mag})
-        c["GOOD"] = c["VALID"] = True
-        c["ORIGIN"], c["SX_MATCH"], c["SUPPORT"], c["SNR"] = 0, 1, 1.0, 100.0
+        c["QFLG"] = np.resize(["A", "B", "C"], n)  # all of them clean
+        c["SX_MATCH"], c["SUPPORT"], c["SNR"] = 1, 1.0, 100.0
         c["FRACFLUX"], c["SPREAD_MODEL"], c["SPREADERR"] = 0.95, 0.001, 0.001
         c["SX_MAGTOT"] = self.mag - 0.1
         c["RCHI2"], c["MJD"], c["MAGERR"] = 2.0, 57754.0, 0.01
@@ -289,17 +286,15 @@ class TestNewPlots(unittest.TestCase):
     def test_detections(self):
         self.catalog["SX_MATCH"][:30] = 0
         self.catalog["SX_MATCH"][30:35] = 2
-        forced = self.catalog[:4].copy()  # one of them without a magnitude
-        forced["ORIGIN"], forced["SX_MATCH"], forced["GOOD"] = 1, 3, False
-        forced["MAG"][0], forced["VALID"][0] = np.nan, False
-        self.catalog = vstack([self.catalog, forced])
+        self.catalog["QFLG"][[0, 1, 30, 40, 50, 51]] = ["X", "D", "H", "E", "X", "H"]
+        self.catalog["MAG"][0] = np.nan
         top, _, right, *_ = self.plot("detections")
         labels = [t.get_text() for t in top.get_legend().get_texts()]
-        names = ["SExtractor", "PSF, in SExtractor", "PSF only", "Forced fit"]
+        names = ["SExtractor", "PSF, in SExtractor", "PSF only"]
         self.assertEqual(labels, names)
         numbers = [np.nansum(p.get_data().values) for p in top.patches]
-        self.assertEqual(numbers, [100, 70, 30, 3])
-        self.assertEqual(np.nansum(right.images[0].get_array()), 30)
+        self.assertEqual(numbers, [100, 66, 28])
+        self.assertEqual(np.nansum(right.images[0].get_array()), 28)
 
     def test_rings(self):
         rng = np.random.default_rng(1)
@@ -325,7 +320,7 @@ class TestNewPlots(unittest.TestCase):
         ra, dec, ref = self.catalog["RA_ICRS"], self.catalog["DEC_ICRS"], self.ref
         sky = SkyCoord(np.r_[ra + 0.5 / 3600, ra], np.r_[dec, dec], unit="deg")
         mag = np.r_[ref.mag, np.full(self.N, 16.0)]
-        self.ref = Reference(ref.limits, sky, mag, np.r_[ref.err, ref.err])
+        self.ref = replace(ref, sky=sky, mag=mag, err=np.r_[ref.err, ref.err])
         right = self.plot("neighbors")[1]
         y = right.collections[1].get_offsets()[:, 1]  # of the calibration stars
         np.testing.assert_allclose(y, np.full(self.N, 0.03))
@@ -346,9 +341,13 @@ class TestNewPlots(unittest.TestCase):
         np.testing.assert_allclose(after.lines[0].get_ydata(), 1)
 
     def test_morphology(self):
-        self.catalog["SPREAD_MODEL"][:10] = 0.01
-        _, right, *_ = self.plot("morphology")
+        """Extended rows are shown, those in halos or without a measurement are not."""
+        self.catalog["SPREAD_MODEL"][:30], self.catalog["QFLG"][:30] = 0.0201, "E"
+        self.catalog["QFLG"][[40, 50]], self.catalog["SX_MAGTOT"][[40, 50]] = "H", 9.0
+        left, right, *_ = self.plot("morphology")
+        self.assertEqual(np.nansum(left.collections[0].get_array()), 98)
         y = right.lines[0].get_ydata()  # of the stars
+        self.assertEqual(np.isfinite(y).sum(), 2)
         np.testing.assert_allclose(y[np.isfinite(y)], 0.1, atol=1e-6)
 
     def test_astrometry(self):
