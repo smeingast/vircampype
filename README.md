@@ -222,6 +222,7 @@ loaders warn and ignore them for compatibility with existing configurations.
 | `build_pawprints` | `false` | Build one single-exposure pawprint product per raw exposure (`products/pawprints/<name>_NN.pawprint.fits`, ESO SCIENCE.MEFIMAGE, with its weight map and source list) from the resampled pawprints. The pawprint catalogs, their photometric calibration (formerly `calibrate_pawprints`, now deprecated), statistics and classification run if and only if this is set. Enabling it on an existing run: reset the status from `pawprints` (`PipelineStatus.reset_from("pawprints")`), which also rebuilds the QC summary and re-runs the finalizer |
 | `build_tile` | `true` | Build the final co-added tile with its exposure map, catalogs, classification and source list |
 | `build_psf_photometry` | `false` | PSF photometry of the tile in addition to the SExtractor source list, which it does not change; needs `build_tile` (see [PSF photometry of the tile](#psf-photometry-of-the-tile)) |
+| `n_jobs_psf` | `5` | Parallel processes of the PSF photometry (at most `n_jobs`); choose fewer in crowded fields, where each takes up to 7 GB |
 | `reference` | `2023A&A...673A..59M` | Publication written to the REFERENC keyword (ADS bibcode or `doi:...`); default: the vircampype pipeline paper (VISIONS II) |
 | `build_completeness` | `false` | Run completeness analysis on tile |
 | `bpm_noise_mask` | `true` | Add pixels with excess temporal noise (from pairs of linearity darks) to the master bad pixel mask |
@@ -347,9 +348,10 @@ In the vicinity of bright stars, the classification (`CLS`) and the photometry o
 ## PSF photometry of the tile
 
 With `build_psf_photometry: true` the tile gets a second source list, made by fitting the PSF to all sources at the
-same time ([crowdsource](https://github.com/schlafly/crowdsource), a fixed version with two small changes is part of
-the package). The products of SExtractor (SX) stay as they are. The fit runs in `n_jobs_sex` processes of 2-3 GB each,
-up to 5 GB in globular clusters.
+same time ([crowdsource](https://github.com/schlafly/crowdsource), a fixed version with a few small changes is part of
+the package). The products of SExtractor (SX) stay as they are. The fit runs in `n_jobs_psf` processes. Each
+takes 1-2 GB, and up to 7 GB in crowded fields (45,000 sources in a window of 1324 x 1324 px). A window with more than
+80,000 sources could need 12 GB and stops the run with an error that names it.
 
 | File | Content |
 |---|---|

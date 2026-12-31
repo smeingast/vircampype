@@ -4353,15 +4353,17 @@ class Tile(SkyImages):
         gaia = None
         if setup.qc_plots:
             gaia = psfqc.read_gaia(self.get_master_astrometry())
-        fit = TileFit(inputs, setup.path_coadd_background, mix, setup.n_jobs_sex)
+        fit = TileFit(inputs, setup.path_coadd_background, mix, setup.n_jobs_psf)
         try:
             with fit:
                 k_sigma, blocks = fit.noise()
                 cat = fit.fit(k_sigma, blocks, path_images)
-                zp, share, calibrators = psfrows.zero_point(
-                    fit.tile.name, cat, header, reference
-                )
-                added = psfrows.assign_sources(sx, cat, fit.tile.fwhm, fit.match_px)
+            # without the processes of the fit, which keep their memory
+            zp, share, calibrators = psfrows.zero_point(
+                fit.tile.name, cat, header, reference
+            )
+            added = psfrows.assign_sources(sx, cat, fit.tile.fwhm, fit.match_px)
+            with fit:
                 forced = psfrows.forced_rows(
                     fit, sx["X"][added], sx["Y"][added], k_sigma, path_images
                 )

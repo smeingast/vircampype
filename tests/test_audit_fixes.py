@@ -223,6 +223,10 @@ class TestSetupStatusWorkerAndPipeline(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             make_test_setup(self._tmp.name, n_jobs_basic=0)
+        with self.assertRaisesRegex(ValueError, "n_jobs_psf"):
+            make_test_setup(self._tmp.name, n_jobs_psf=0)
+        s = make_test_setup(self._tmp.name, n_jobs=2, n_jobs_sex=1)
+        self.assertEqual(s.n_jobs_psf, 2)  # its own number, at most n_jobs
 
         self.assertEqual(make_test_setup(self._tmp.name).max_scamp_running, 2)
         self.assertEqual(

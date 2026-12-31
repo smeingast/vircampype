@@ -37,6 +37,7 @@ class Setup:
     n_jobs: int = -2  # Parallel jobs: 0=all cores, -1=all-1, -2=all-2, >0=exact
     n_jobs_basic: int = 2  # Parallel jobs for basic processing steps
     n_jobs_sex: int = 5  # Parallel jobs for SExtractor runs
+    n_jobs_psf: int = 5  # Parallel PSF fits, 1-2 GB each, 7 GB in crowded fields
     n_jobs_scamp: int | None = None  # Parallel jobs for SCAMP (None = n_jobs)
     n_jobs_swarp: int | None = None  # Parallel jobs for SWarp (None = n_jobs)
     max_scamp_running: int = 2  # SCAMP processes allowed at once on this machine
@@ -61,9 +62,9 @@ class Setup:
     build_pawprints: bool = False  # Single-exposure pawprint products (MEFIMAGE + weight per exposure, with their photometry)
     build_stacks: bool = False  # Build stacked images per offset position
     build_tile: bool = True  # Build the final coadded tile
-    # PSF photometry of the tile (4.0, in development; needs build_tile). Uses n_jobs_sex
-    # processes of 2-3 GB each, up to 5 GB in globular clusters. With build_stacks the PSF
-    # is made anew from the stacks, without it <tile>.psfmix.fits of an earlier run is used
+    # PSF photometry of the tile (4.0, in development; needs build_tile). Runs in
+    # n_jobs_psf processes. With build_stacks the PSF is made anew from the stacks,
+    # without it <tile>.psfmix.fits of an earlier run is used
     build_psf_photometry: bool = False
     classification_n_seeing: int = 32  # Number of SEEING_FWHM grid points
     classification_seeing_step_warn: float = 0.05  # Warn if step exceeds this (arcsec)
@@ -461,7 +462,13 @@ class Setup:
             self.n_jobs = max(1, physical_cores + self.n_jobs)
         elif self.n_jobs > physical_cores:
             self.n_jobs = physical_cores
-        for attr in ("n_jobs_basic", "n_jobs_sex", "n_jobs_scamp", "n_jobs_swarp"):
+        for attr in (
+            "n_jobs_basic",
+            "n_jobs_sex",
+            "n_jobs_psf",
+            "n_jobs_scamp",
+            "n_jobs_swarp",
+        ):
             val = getattr(self, attr)
             if val is None:
                 setattr(self, attr, self.n_jobs)

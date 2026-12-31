@@ -23,7 +23,7 @@ class StepCase(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.setup = make_test_setup(
-            tmp.name, build_psf_photometry=True, n_jobs=3, n_jobs_sex=3, silent=True
+            tmp.name, build_psf_photometry=True, n_jobs=3, n_jobs_psf=2, silent=True
         )
         self.path = self.setup.path_coadd
         self.master = SimpleNamespace(paths_full=["2mass.fits"])
@@ -146,7 +146,7 @@ class TestPsfCatalog(StepCase):
         stacks = calls.read_mix.return_value.stacks
         calls.psf_inputs.assert_called_once_with(self.path, [], stacks=stacks)
         calls.TileFit.assert_called_once_with(
-            inputs, setup.path_coadd_background, calls.read_mix.return_value, 3
+            inputs, setup.path_coadd_background, calls.read_mix.return_value, 2
         )
         calls.read_reference.assert_called_once_with(
             self.master, inputs.band, path_ctab
