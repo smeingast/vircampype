@@ -79,7 +79,8 @@ class TestSelectPsfStars(unittest.TestCase):
         good, info = pm.select_psf_stars(cat, saturate=1000.0, unusable=unusable)
         self.assertTrue(good.all())
         self.assertAlmostEqual(info["fwhm_locus"], 2.5, delta=0.05)
-        self.assertAlmostEqual(info["fwhm_low"], 0.9 * info["fwhm_ref"])
+        self.assertAlmostEqual(info["fwhm_min"], 0.9 * info["fwhm_locus"])
+        self.assertAlmostEqual(info["fwhm_max"], 1.3 * info["fwhm_locus"])
 
         bad = catalog()
         bad["FWHM_IMAGE"][:10] = 5.0  # off the locus (galaxies)
@@ -106,9 +107,22 @@ class TestSelectPsfStars(unittest.TestCase):
         self.assertFalse(good.any())
         self.assertEqual(info["selected"], 0)
 
-    def test_unusable_bright_stars_do_not_bias_reference_fwhm(self):
-        # Clean stars at FWHM=2.5 (moderate S/N) plus broadened saturated stars in the
-        # REF_SN (100-2000) bin whose cutouts touch unusable (satmap) pixels
+    def test_one_rule_for_every_seeing_and_depth(self):
+        """The low cut is 0.9 times the locus: also in very good seeing, and with few or
+        no stars of S/N above 100."""
+        for fwhm, brightest in ((1.55, 1000), (2.5, 1000), (2.5, 99)):
+            cat = catalog(n_stars=300)
+            cat["FWHM_IMAGE"] = np.linspace(0.93, 1.07, 300) * fwhm
+            cat["FWHM_IMAGE"][:20] = 0.88 * fwhm
+            cat["SNR_WIN"] = np.linspace(51, brightest, 300)
+            good, _ = pm.select_psf_stars(cat, 1000.0, np.zeros((500, 500), bool))
+            with self.subTest(fwhm=fwhm, brightest=brightest):
+                self.assertFalse(good[:20].any())
+                self.assertTrue(good[20:].all())
+
+    def test_unusable_bright_stars_do_not_bias_the_locus(self):
+        # Clean stars at FWHM=2.5 (moderate S/N) plus broadened saturated stars of high
+        # S/N whose cutouts touch unusable (satmap) pixels
         clean = catalog(n_stars=80, seed=2)
         clean["XWIN_IMAGE"] = np.linspace(40, 220, 80)
         clean["YWIN_IMAGE"] = np.linspace(40, 220, 80)
@@ -118,7 +132,7 @@ class TestSelectPsfStars(unittest.TestCase):
         sat = catalog(n_stars=60, seed=3)
         sat["XWIN_IMAGE"] = np.linspace(280, 460, 60)
         sat["YWIN_IMAGE"] = np.linspace(280, 460, 60)
-        sat["FWHM_IMAGE"] = 3.1  # still inside 1.3x of 2.5, would inflate fwhm_ref
+        sat["FWHM_IMAGE"] = 3.1  # still inside 1.3x of 2.5, would inflate the locus
         sat["SNR_WIN"] = np.linspace(200, 1500, 60)
 
         cat = np.concatenate([clean, sat])
@@ -129,7 +143,7 @@ class TestSelectPsfStars(unittest.TestCase):
             ] = True
 
         good, info = pm.select_psf_stars(cat, saturate=1000.0, unusable=unusable)
-        self.assertAlmostEqual(info["fwhm_ref"], 2.5, delta=0.05)
+        self.assertAlmostEqual(info["fwhm_locus"], 2.5, delta=0.05)
         self.assertTrue(good[:80].all())
         self.assertFalse(good[80:].any())
 

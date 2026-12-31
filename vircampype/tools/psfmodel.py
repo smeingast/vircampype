@@ -68,10 +68,9 @@ SN_LOCUS = 50.0  # stars that define the FWHM locus
 PEAK_MAX = 0.8  # FLUX_MAX below this fraction of the stack SATURATE
 ELLIP_MAX = 0.3
 FWHM_LOOSE = (0.5, 8.0)  # FWHM_IMAGE range before the locus (px)
-FWHM_LIMITS = (1.5, 6.0)  # final FWHM_IMAGE range (px)
-LOCUS_WIDTH = 1.3  # stars within the locus FWHM times/divided by this factor
-REF_SN = (100.0, 2000.0)  # S/N range of the reference FWHM (FWHM_IMAGE is flat there)
-REF_LOW = 0.9  # low FWHM cut = this times the reference FWHM
+LOCUS_WIDTH = 1.3  # the locus FWHM is measured within this factor, and the high cut
+LOCUS_LOW = 0.9  # low cut, in units of the locus FWHM: blends and noise are below
+FWHM_MAX = 6.0  # px
 CORR_FWHM_MAX = 2.3  # only apply empirical correction below/near Nyquist (px)
 CORR_MIN_STARS = 200  # minimum S/N >= CORR_SN_MIN stars to apply empirical correction
 CORR_SN_MIN = 50.0  # minimum S/N of stars contributing to empirical residual bins
@@ -117,8 +116,7 @@ def select_psf_stars(
     FWHM 0.5-8 px, FLUX_RADIUS 0.6-4 px, ISOAREA 5-2000 px, FLUX_MAX < 0.8 SATURATE,
     20 px from the edge) and no unusable pixel in the cutout, then the FWHM locus
     (mode of log FWHM of the S/N > 50 stars, refined by four medians within a
-    factor 1.3; stars within a factor 1.3 of it), then FWHM between
-    max(1.5, 0.9 x reference) and 6 px (reference: median FWHM at S/N 100-2000).
+    factor 1.3), then FWHM between 0.9 and 1.3 times the locus and up to 6 px.
 
     Returns the selection mask over ``cat`` and a dict with the counts at each stage.
     """
@@ -161,19 +159,12 @@ def select_psf_stars(
             return np.zeros(len(cat), bool), dict(info, selected=0)
         locus = float(np.median(values[near]))
     center = float(np.exp(locus))
-    good = loose & (fw > center / LOCUS_WIDTH) & (fw < center * LOCUS_WIDTH)
-    ref = good & (sn >= REF_SN[0]) & (sn <= REF_SN[1])
-    if ref.sum() < 30:
-        ref = good & (sn >= REF_SN[0])
-    fwhm_ref = float(np.median(fw[ref])) if ref.sum() >= 30 else center
-    low = max(FWHM_LIMITS[0], REF_LOW * fwhm_ref)
-    good &= (fw >= low) & (fw <= FWHM_LIMITS[1])
+    low, high = LOCUS_LOW * center, min(LOCUS_WIDTH * center, FWHM_MAX)
+    good = loose & (fw >= low) & (fw < high)
     info.update(
         fwhm_locus=center,
-        fwhm_ref=fwhm_ref,
-        fwhm_low=low,
-        fwhm_min=max(low, center / LOCUS_WIDTH),
-        fwhm_max=min(FWHM_LIMITS[1], center * LOCUS_WIDTH),
+        fwhm_min=low,
+        fwhm_max=high,
         selected=int(good.sum()),
     )
     return good, info
