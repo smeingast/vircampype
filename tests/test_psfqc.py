@@ -456,6 +456,8 @@ class TestNewPlots(unittest.TestCase):
         for catalog in (QTable({"QFLG": flags}), read):
             self.assertEqual(psfqc._clean(catalog).tolist(), [True] * 3 + [False] * 4)
             self.assertEqual(psfqc._usable(catalog).tolist(), [True] * 6 + [False])
+        two = QTable({"QFLG": ["AX", "X"]})  # not cut to its first letter
+        self.assertEqual(psfqc._has_flag(two, "A").tolist(), [False, False])
 
     def test_nothing_in_the_axes(self):
         """Enough rows, but none in the range of the density."""

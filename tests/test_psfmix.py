@@ -274,8 +274,8 @@ class TestKeptFile(Files):
             ("TILE_LAW", "needs one table TILE_LAW, has 0"),
             ("SCALE", "needs one table SCALE, has 0"),
             ("I_2", "wing laws of stacks"),
-            ("PSF_01_02", "without PSF_01_02"),
-            ("WEIGHT_02_01", "without WEIGHT_02_01"),
+            ("PSF_01_02", "needs one HDU PSF_01_02"),
+            ("WEIGHT_02_01", "needs one HDU WEIGHT_02_01"),
         ):
             with self.subTest(name):
                 self.write()
@@ -288,6 +288,16 @@ class TestKeptFile(Files):
                     PipelineValueError, f"T.psfmix.fits: {message}"
                 ):
                     psfmix.verify_mix(self.mix, "T")
+
+    def test_psf_model_that_is_there_twice(self):
+        """``read_mix`` would take the first one."""
+        self.write()
+        with fits.open(self.mix, disable_image_compression=True) as f:
+            f.append(f["PSF_01_02"].copy())
+            f[0].header["NHDU"] = len(f)
+            f.writeto(self.mix, checksum=True, overwrite=True)
+        with self.assertRaisesRegex(PipelineValueError, "needs one HDU PSF_01_02$"):
+            psfmix.verify_mix(self.mix, "T")
 
     def test_damaged_weight_is_named(self):
         """The weights are read window by window, long after the file was checked."""

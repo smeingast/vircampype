@@ -284,6 +284,39 @@ class TestCatalog(unittest.TestCase):
         halo = halo_level("T", rows, header, ref, 25.0, wing)
         np.testing.assert_allclose(halo, [10 ** (0.4 * 14.5) * 1e-3 / 5], rtol=1e-6)
 
+    def test_halo_of_a_flat_or_short_law(self):
+        """Against the law for every row and star: with an outer slope near 0, where
+        flux^(2 / slope) is 0 as a float, and with a table that ends below 3.5 px."""
+        files, rng = self.files, np.random.default_rng(1)
+        header = fits.getheader(files.inputs.path_tile)
+        x, y = [100.0, 250.0], [200.0, 220.0]
+        ra, dec = files.wcs.all_pix2world(x, y, 0)
+        sky = SkyCoord(ra, dec, unit="deg")
+        rows = Table(dict(zip(("X_TILE", "Y_TILE"), rng.uniform(0, 400, (2, 500)))))
+        rows["X_TILE"][:3], rows["Y_TILE"][:3] = [103.2, 110, 200], 200
+        rows["X_TILE"][3], rows["Y_TILE"][3] = 310, 220  # at the end of the table
+        r = [np.hypot(rows["X_TILE"] - a, rows["Y_TILE"] - b) for a, b in zip(x, y)]
+        flat = ([4, 8, 15, 30, 60], [1e-2, 1e-3, 1e-6, 9.95e-7, 9.9e-7])
+        for mag, (radii, s), winners in (
+            ([10.0, 24.0], flat, 1),
+            ([27.5, 24.0], flat, 2),  # the first too faint for the short way, wins near
+            ([20.0, 24.0], ([1, 1.5, 2, 2.5, 3], [1, 0.5, 0.2, 0.1, 0.05]), 2),
+        ):
+            ref = replace(files.reference, bright_sky=sky, bright_mag=np.array(mag))
+            law, flux = (
+                Wing(np.array(radii), np.array(s)),
+                10 ** (-0.4 * (np.array(mag) - 25)),
+            )
+            every = [f * law(np.maximum(d, 3.5)) / 5 for f, d in zip(flux, r)]
+            self.assertEqual(len(set(np.argmax(every, axis=0))), winners)
+            halo = halo_level("T", rows, header, ref, 25.0, law)
+            np.testing.assert_allclose(halo, np.max(every, axis=0), rtol=1e-9)
+        ref = replace(ref, bright_mag=np.array([-80.0, 10.0]))  # more than a float32
+        with self.assertRaisesRegex(
+            PipelineValueError, "^T: HALO of 1 rows not finite"
+        ):
+            halo_level("T", rows, header, ref, 25.0, files.law)
+
     def test_no_sextractor_source(self):
         files, rows = self.files, self.files.fitted()
         files.sx = files.sx[:0]
@@ -494,6 +527,35 @@ class TestCatalog(unittest.TestCase):
         psfcatalog.refresh_catalog(path, floor)
         self.assertEqual(verify_checksums(path), [])
         self.assertEqual(fits.getheader(path)["PHOTIERR"], floor)
+        with fits.open(path) as f:  # DATASUM alone
+            for hdu in f:
+                del hdu.header["CHECKSUM"]
+            f.writeto(path, checksum="datasum", overwrite=True)
+        psfcatalog.refresh_catalog(path, 0.01)
+        with fits.open(path) as f:
+            self.assertEqual([hdu.verify_datasum() for hdu in f], [1, 1])
+
+    def test_error_floor_that_is_no_floor(self):
+        """The rule of the setup, also without it."""
+        files = self.files
+        path = f"{files.base}.psf.sources.fits"
+        files.write(path, files.build())
+        with open(path, "rb") as f:
+            before = f.read()
+        for floor in (np.float32(0.01), np.int64(0)):  # numbers of numpy are numbers
+            np.testing.assert_allclose(
+                psfcatalog.magnitude_errors([100.0], floor),
+                np.hypot(0.0108574, floor),
+                1e-5,
+            )
+        for floor in (-0.01, np.nan, np.inf, None, True):
+            error = "photometric_error_floor must be a number >= 0"
+            with self.assertRaisesRegex(PipelineValueError, error):
+                files.build(floor=floor)
+            with self.assertRaisesRegex(PipelineValueError, f"sources.fits: {error}"):
+                psfcatalog.refresh_catalog(path, floor)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), before)
 
     def test_refresh_of_a_damaged_file(self):
         files = self.files

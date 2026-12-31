@@ -1,5 +1,6 @@
 import logging
 import math
+import numbers
 import warnings
 from functools import lru_cache
 
@@ -13,6 +14,7 @@ from scipy.stats import sem
 from vircampype.pipeline.errors import PipelineValueError
 
 __all__ = [
+    "check_error_floor",
     "illumination_correction_level",
     "get_zeropoint",
     "vega2ab",
@@ -27,6 +29,15 @@ __all__ = [
     "photometric_cards",
     "reference_bright_limit",
 ]
+
+
+def check_error_floor(floor: float) -> None:
+    """Stops if the photometric error floor (mag) is not a finite number >= 0."""
+    number = isinstance(floor, numbers.Real) and not isinstance(floor, bool)
+    if not (number and 0 <= floor < math.inf):
+        raise PipelineValueError(
+            f"photometric_error_floor must be a number >= 0 (got {floor!r})"
+        )
 
 
 def get_zeropoint(
