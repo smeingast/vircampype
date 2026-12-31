@@ -54,7 +54,8 @@ class TestPsfMix(StepCase):
         with self.assertRaisesRegex(PipelineValueError, "no CHECKSUM"):
             Pipeline.check_psf_mix(stub)
         fits.PrimaryHDU(header=header).writeto(path, checksum=True, overwrite=True)
-        Pipeline.check_psf_mix(stub)
+        with self.assertRaisesRegex(PipelineValueError, "psfmix.fits: needs one table"):
+            Pipeline.check_psf_mix(stub)
         os.remove(path)
         self.setup.build_stacks = True
         Pipeline.check_psf_mix(stub)

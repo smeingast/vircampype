@@ -468,7 +468,7 @@ def _tile_law(t: _Field) -> tuple[Wing, float]:
         raise PipelineValueError(
             f"wing law measured only out to {radius:g} px, not {R_TOTAL:g}"
         )
-    ok = np.isfinite(s) & (s > 0) & (RADII > R_NEAR) & (RADII < R_FAR)
+    ok = (RADII > R_NEAR) & (RADII < min(radius, R_FAR))
     return Wing(RADII[ok], s[ok]), radius
 
 

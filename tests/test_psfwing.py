@@ -16,6 +16,7 @@ from vircampype.pipeline.errors import PipelineFileNotFoundError, PipelineValueE
 from vircampype.tools import psfwing
 from vircampype.tools.psfinputs import psf_inputs
 from vircampype.tools.psfwing import (
+    R_NEAR,
     RADII,
     RNORM,
     Wing,
@@ -351,6 +352,18 @@ class TestMeasureWings(unittest.TestCase):
         for r_max, rtol in ((50, 0.012), (100, 0.05)):
             r = law.r[law.r < r_max]
             np.testing.assert_allclose(law(r), self.tile_law(r), rtol=rtol)
+
+    def test_law_ends_at_a_gap(self):
+        """A ring beyond one without signal is noise, also if it is positive."""
+        s = np.where(RADII > R_NEAR, RADII**-3.0, np.nan)
+        s[(RADII > 100) & (RADII < 120)] = -1e-9
+        with (
+            mock.patch.object(psfwing, "_measure_profiles"),
+            mock.patch.object(psfwing, "_stack_law", return_value=(s, None, None)),
+        ):
+            law, radius = psfwing._tile_law(None)
+        self.assertEqual(radius, 95)
+        self.assertTrue(80 < law.r[-1] < radius)
 
     def test_scales_and_laws_of_a_stack(self):
         hdus = measure_wings(self.inputs, self.path_2mass)

@@ -268,6 +268,27 @@ class TestKeptFile(Files):
         )
         damaged(bare, "no CHECKSUM or DATASUM in 11 HDUs")
 
+    def test_file_of_an_older_version(self):
+        """Undamaged, but without something that is needed now."""
+        for name, message in (
+            ("TILE_LAW", "needs one table TILE_LAW, has 0"),
+            ("SCALE", "needs one table SCALE, has 0"),
+            ("I_2", "wing laws of stacks"),
+            ("PSF_01_02", "without PSF_01_02"),
+            ("WEIGHT_02_01", "without WEIGHT_02_01"),
+        ):
+            with self.subTest(name):
+                self.write()
+                self.check()
+                with fits.open(self.mix, disable_image_compression=True) as f:
+                    del f[name]
+                    f[0].header["NHDU"] = len(f)
+                    f.writeto(self.mix, checksum=True, overwrite=True)
+                with self.assertRaisesRegex(
+                    PipelineValueError, f"T.psfmix.fits: {message}"
+                ):
+                    psfmix.verify_mix(self.mix, "T")
+
     def test_damaged_weight_is_named(self):
         """The weights are read window by window, long after the file was checked."""
         self.write()

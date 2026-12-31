@@ -194,8 +194,8 @@ def write_mix(
 
 
 def verify_mix(path: str, tile: str) -> None:
-    """Stops if the file is not of ``tile``, or not the one that was written (reads all
-    of it)."""
+    """Stops if the file is not of ``tile``, not the one that was written (reads all of
+    it), or was written without a table or weight that is needed now."""
     if not os.path.isfile(path):
         raise PipelineFileNotFoundError(f"{path}: no PSF mix file")
     try:
@@ -221,6 +221,11 @@ def verify_mix(path: str, tile: str) -> None:
         raise PipelineValueError(
             f"{path}: no CHECKSUM or DATASUM in {len(bare)} HDUs: {', '.join(bare[:5])}"
         )
+    with fits.open(path, disable_image_compression=True) as f:
+        names, scale = {h.name for h in f}, load_wings(f, path)[1]
+    keys = [f"{k}_{o:02d}_{d:02d}" for o, d in scale for k in ("PSF", "WEIGHT")]
+    if missing := [k for k in keys if k not in names]:
+        raise PipelineValueError(f"{path}: without {', '.join(missing[:5])}")
 
 
 def check_mix(path: str, path_tile: str, path_weight: str) -> None:
