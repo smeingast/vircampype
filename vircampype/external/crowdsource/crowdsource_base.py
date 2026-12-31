@@ -208,19 +208,19 @@ def peakfind(ims, models, isigs, dq, psfs, *,
     
     sigim, modelsigim = significance_image(ims, models, isigs, psfstamps, band_weights=band_weights, sz=psfsz)
 
-    # weighted combined images
-    w_invvar = [w * (isig**2) for w, isig in zip(band_weights, isigs)]
-    den = np.clip(np.sum(w_invvar, axis=0), 1e-30, np.inf)  
-    im_tot    = np.sum([wiv * im  for wiv, im  in zip(w_invvar, ims)],    axis=0) / den
-    model_tot = np.sum([wiv * mod for wiv, mod in zip(w_invvar, models)], axis=0) / den
-    
-    den_var = np.clip(np.sum([(w**2) * (isig**2) for w, isig in zip(band_weights, isigs)], axis=0),1e-30, np.inf) 
-    isig_tot = den / np.sqrt(den_var)
-    
-    # Weighted PSFstamp st each band’s PSF contributes proportional to that band's contribution to the combined image
     if len(ims) == 1:  # vircampype patch 3: nothing to average; masked pixels keep the weight 0
-        isig_tot, psf_tot = isigs[0], psfstamps[0]  # vircampype patch 3
-    else:  # vircampype patch 3
+        isig_tot, psf_tot, im_tot, model_tot = isigs[0], psfstamps[0], ims[0], models[0]  # vircampype patch 3
+    else:  # vircampype patch 3: the lines of upstream
+        # weighted combined images
+        w_invvar = [w * (isig**2) for w, isig in zip(band_weights, isigs)]
+        den = np.clip(np.sum(w_invvar, axis=0), 1e-30, np.inf)  
+        im_tot    = np.sum([wiv * im  for wiv, im  in zip(w_invvar, ims)],    axis=0) / den
+        model_tot = np.sum([wiv * mod for wiv, mod in zip(w_invvar, models)], axis=0) / den
+        
+        den_var = np.clip(np.sum([(w**2) * (isig**2) for w, isig in zip(band_weights, isigs)], axis=0),1e-30, np.inf) 
+        isig_tot = den / np.sqrt(den_var)
+        
+        # Weighted PSFstamp st each band’s PSF contributes proportional to that band's contribution to the combined image
         wavg = np.array([np.median(w * isig**2) for w, isig in zip(band_weights, isigs)], dtype=float)
         wavg /= wavg.sum()
         psf_tot = np.sum([wi * p for wi, p in zip(wavg, psfstamps)], axis=0)
@@ -882,10 +882,7 @@ def sky_im(im, weight=None, npix=20, order=1):
         usedpix[m] = 1
         count += 1
         if count > 100:
-            m = usedpix == 0
-            val[m] = np.median(im)
-            print('Sky estimation failed badly.')
-            break
+            raise ValueError(f"no bin of {npix:.0f} px has 20 good pixels for the sky")  # vircampype patch 7: upstream went on with the median of the image
     x = np.arange(im.shape[0])
     y = np.arange(im.shape[1])
     xc = (xg[:-1]+xg[1:])/2.
@@ -1103,6 +1100,7 @@ def fit_im(images, psfs, weights=None, dq=None, band_weights=None,
         if titer != lastiter:
             if len(xa) > maxstars:  # vircampype patch 4: before the matrix is allocated; upstream went on without detection
                 raise MaxStarsError(f"{len(xa)} sources before pruning in pass {titer+1}, more than {maxstars}")  # vircampype patch 4
+            iter_history[-1]["converged"] = len(xn) < fewstars  # vircampype patch 5
             if (titer == maxiter-1) or (
                 (titer >= miniter-1 and len(xn) < fewstars)):  # vircampype patch 4
                 lastiter = titer + 1

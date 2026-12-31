@@ -82,6 +82,12 @@ THRESHOLD = 5.0  # detection, sigma
 # more; with a detection threshold of 1.2 sigma 71,400 sources took 7.8 GB. 146 stamps
 # of 399 px (saturated stars) took 1.2 GB more than stamps of 299 px
 MAX_STARS = 80000
+# The same 13 GB for many large stamps (saturated stars). Per pixel of a stamp the fit
+# holds the PSF and two derivatives, their matrix columns (value and row) and a copy of
+# the matrix that the solver of scipy makes: 60 bytes. Measured just below this limit (919
+# stamps of 399 px): 11 GB
+STAMP_BYTES = 3 * (4 + 8 + 8)
+MAX_STAMP_BYTES = 9e9
 MAX_ITER = 10  # passes of crowdsource, one more for the final numbers
 SHARP_FACTOR = 0.35  # psfvalsharpcutfac of fit_im, applied to all pixels
 STAMP_FAINT, STAMP_BRIGHT, STAMP_SAT = 19, 59, STAMP_MAX  # px
@@ -346,7 +352,8 @@ def stamp_sizes(
 ) -> Iterator[list[np.ndarray]]:
     """
     Replace ``get_sizes`` of crowdsource_base during one fit; yields a list that holds the
-    sizes of the last call. The function is put back in any case, but the change acts on
+    sizes of the last call. crowdsource calls it before it allocates stamps and matrix, so
+    a window that needs too much memory for them stops here. The function is put back in any case, but the change acts on
     the whole process: never use it in threads.
 
     Parameters
@@ -372,6 +379,12 @@ def stamp_sizes(
                 k = np.argmin(d2)
                 if d2[k] < BLIST_RADIUS**2:
                     sz[k] = STAMP_SAT
+        if (need := STAMP_BYTES * int((sz.astype("i8") ** 2).sum())) > MAX_STAMP_BYTES:
+            raise PipelineError(
+                f"stamps and matrix of {len(sz)} sources, {(sz == STAMP_SAT).sum()} of "
+                f"them with {STAMP_SAT} px, need {need / 1e9:.1f} GB, more than "
+                f"{MAX_STAMP_BYTES / 1e9:g}"
+            )
         last[:] = [sz]
         return sz
 
@@ -550,24 +563,21 @@ def fit_window(
     large |= ndimage.binary_dilation(high, box)
     peak = (win.image - win.background) * w
     with stamp_sizes(peak, large, blist) as last:
-        try:
-            res = cb.fit_im(
-                win.image.copy(),
-                psf,
-                weights=w.copy(),
-                dq=dq,
-                psfderiv=True,
-                nskyx=0,
-                nskyy=0,
-                refit_psf=False,
-                blist=blist,
-                maxstars=MAX_STARS,
-                maxiter=MAX_ITER,
-                threshold=THRESHOLD,
-                psfvalsharpcutfac=SHARP_FACTOR,
-            )
-        except cb.MaxStarsError as e:
-            raise PipelineError(f"{win.where}: {e} (MAX_STARS of psffit)") from e
+        res = cb.fit_im(
+            win.image.copy(),
+            psf,
+            weights=w.copy(),
+            dq=dq,
+            psfderiv=True,
+            nskyx=0,
+            nskyy=0,
+            refit_psf=False,
+            blist=blist,
+            maxstars=MAX_STARS,
+            maxiter=MAX_ITER,
+            threshold=THRESHOLD,
+            psfvalsharpcutfac=SHARP_FACTOR,
+        )
     stars, sizes = res["stars"], last[0]
     if len(sizes) != len(stars):
         raise PipelineError(f"{win.where}: stamp sizes do not belong to the sources")
@@ -577,7 +587,7 @@ def fit_window(
         raise PipelineValueError(f"{win.where}: model or sky not finite")
     numbers = {
         "iterations": len(res["iter_history"]) + 1,
-        "at_limit": int(len(res["iter_history"]) >= MAX_ITER),
+        "at_limit": int(not res["iter_history"][-1]["converged"]),
     }
     return _catalog(b, win, stars, sizes, w, psf), model, sky, numbers
 

@@ -126,6 +126,19 @@ class TestPatches(unittest.TestCase):
         self.assertIn(star, self.peaks(weight, keepsat=True))
         self.assertNotIn(star, self.peaks(weight, keepsat=False))
 
+    def test_patch_3_sharpness_of_a_peak_with_a_masked_center(self):
+        """A flat peak passes the relaxed test, which holds only for a masked center."""
+        weight = np.ones((200, 200), "f4")
+        wide = GaussPSF(3 * SIGMA)
+        image = np.zeros((200, 200), "f4")
+        image[91:110, 91:110] = 1e4 * wide(100, 100, stampsz=19)
+        args = [image], [np.zeros_like(image)], [weight]
+        dq = np.full(weight.shape, cb.sharp_maskbit, "u4")
+        for masked in (False, True):
+            weight[100, 100] = not masked
+            x, y, *_ = cb.peakfind(*args, dq, [GaussPSF()], keepsat=True)
+            self.assertEqual((100, 100) in set(zip(x, y)), masked)
+
     def test_patch_3_psf_for_the_peaks(self):
         ones = np.ones((200, 200), "f4")
         psf = SimpleNamespace(detection=GaussPSF())
@@ -137,7 +150,42 @@ class TestPatches(unittest.TestCase):
             result = cb.fit_im(image, GaussPSF())
             with self.assertRaisesRegex(cb.MaxStarsError, "in pass 1, more than 9"):
                 cb.fit_im(image, GaussPSF(), maxstars=9)
-        self.assertEqual(set(result["iter_history"][0]), {"titer", "xn", "yn"})
+            many = cb.fit_im(image, GaussPSF(), fewstars=0, maxiter=5)["iter_history"]
+        history = result["iter_history"]
+        self.assertEqual(set(history[0]), {"titer", "xn", "yn", "converged"})
+        self.assertEqual([h["converged"] for h in history], [True] * 4)
+        self.assertEqual([h["converged"] for h in many], [False] * 5)
+
+    def test_patch_4_limit_crossed_in_a_later_pass(self):
+        """The companion 3 px from a star is a peak only when the star is subtracted."""
+        image, psf = np.random.default_rng(1).normal(size=(200, 200)), GaussPSF()
+        for x, y, flux in ((100, 100, 1e4), (100, 103, 3e3), (50, 50, 1e4)):
+            image[x - 9 : x + 10, y - 9 : y + 10] += flux * psf(x, y, stampsz=19)
+        image = image.astype("f4")
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = cb.fit_im(image, psf, threshold=20)
+            found = np.cumsum([len(h["xn"]) for h in result["iter_history"]])
+            self.assertEqual((found[0], found[-1], len(result["stars"])), (2, 3, 3))
+            last = 1 + int(np.argmax(found == 3))
+            self.assertEqual(
+                len(cb.fit_im(image, psf, threshold=20, maxstars=3)["stars"]), 3
+            )
+            with (
+                mock.patch.object(cb, "fit_once", wraps=cb.fit_once) as fit,
+                self.assertRaisesRegex(
+                    cb.MaxStarsError, f"3 sources .* in pass {last}, more than 2"
+                ),
+            ):
+                cb.fit_im(image, psf, threshold=20, maxstars=2)
+        self.assertEqual(fit.call_count, last - 1)
+
+    def test_patch_7_no_pixels_for_the_sky(self):
+        image, weight = np.full((100, 100), 5.0, "f4"), np.zeros((100, 100), "f4")
+        weight[20:40, 40] = 1  # 20 good pixels in one bin are enough
+        np.testing.assert_allclose(cb.sky_im(image, weight), image, rtol=1e-5)
+        weight[20, 40] = 0
+        with self.assertRaisesRegex(ValueError, "no bin of 20 px has 20 good pixels"):
+            cb.sky_im(image, weight)
 
     def test_patch_6_listed_star(self):
         """A star with a masked core comes from the list only, not from a peak on a masked

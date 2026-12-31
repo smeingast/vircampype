@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 from dataclasses import replace
+from functools import partial
 from unittest import mock
 
 import numpy as np
@@ -432,13 +433,46 @@ class TestTileFit(unittest.TestCase):
         win.satstars = np.array([[700.0, 900.0], [300.0, 800.0]])
         with mock.patch.object(psffit, "MAX_STARS", 3):
             self.assertEqual(len(psffit.fit_window(block, win, psf, 1.0)[0]), 1)
+        error = "^3 sources before pruning in pass 1, more than 2$"
         with (
             mock.patch.object(psffit, "MAX_STARS", 2),
-            self.assertRaisesRegex(
-                PipelineError, "T.fits, block 0000: 3 sources before .* more than 2"
-            ),
+            mock.patch.object(psffit.cb, "fit_once") as fit,
+            self.assertRaisesRegex(psffit.cb.MaxStarsError, error),
         ):
             psffit.fit_window(block, win, psf, 1.0)
+        fit.assert_not_called()
+
+    def test_more_memory_than_the_limit(self):
+        """Few sources with large stamps: an error before anything is allocated."""
+        block, win = self.window()
+        psf = window_psf(block, win)
+        self.star(win, psf)
+        win.satstars = np.array([[700.0, 900.0], [300.0, 800.0]])
+        need = 60 * (2 * 399**2 + 19**2)
+        with mock.patch.object(psffit, "MAX_STAMP_BYTES", need):
+            self.assertEqual(len(psffit.fit_window(block, win, psf, 1.0)[0]), 1)
+        error = "of 3 sources, 2 of them with 399 px, need 0.0 GB, more than 0.0"
+        with (
+            mock.patch.object(psffit, "MAX_STAMP_BYTES", need - 1),
+            mock.patch.object(psffit.cb, "build_psf_list") as stamps,
+            self.assertRaisesRegex(PipelineError, error),
+        ):
+            psffit.fit_window(block, win, psf, 1.0)
+        stamps.assert_not_called()
+
+    def test_block_at_the_limit_of_passes(self):
+        """Only if the last pass still found many new sources."""
+        block, win = self.window()
+        psf = window_psf(block, win)
+        self.star(win, psf)
+        for passes, at_limit in ((4, 0), (3, 0)):
+            with mock.patch.object(psffit, "MAX_ITER", passes):
+                numbers = psffit.fit_window(block, win, psf, 1.0)[3]
+            self.assertEqual(numbers, {"iterations": passes + 1, "at_limit": at_limit})
+        busy = psffit.cb.fit_im
+        with mock.patch.object(psffit.cb, "fit_im", partial(busy, fewstars=0)):
+            numbers = psffit.fit_window(block, win, psf, 1.0)[3]
+        self.assertEqual(numbers, {"iterations": 11, "at_limit": 1})
 
     def test_window_with_little_coverage(self):
         for share in (0.6, 0.4):
