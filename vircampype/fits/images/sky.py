@@ -4368,7 +4368,9 @@ class Tile(SkyImages):
             positions = psfcatalog.calibrate_positions(
                 fit.tile.name, cat, header, share, gaia
             )
-            floor = setup.photometric_error_floor
+            floor = psfcatalog.photometric_floor(
+                setup.psf_photometric_error_floor, inputs.band
+            )
             catalog = psfcatalog.build_catalog(
                 rows=cat,
                 sx=sx,

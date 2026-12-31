@@ -1715,7 +1715,8 @@ class Pipeline:
     def refresh_photometry(self):
         """Bring the photometric error model of a finished run up to date in place.
 
-        For a new ``photometric_error_floor`` (or PHOTZPER formula) only: for every
+        For a new ``photometric_error_floor``, ``psf_photometric_error_floor`` for the
+        PSF catalog, or PHOTZPER formula only: for every
         delivered product family (pawprints, stacks, tile, as built) the
         photometric cards are recomputed from the existing calibrated catalogs and
         written into the images; every card but PHOTZPER must keep its value. Then
@@ -1774,7 +1775,10 @@ class Pipeline:
         if self.setup.build_psf_photometry:
             from vircampype.tools.psfcatalog import refresh_catalog
 
-            refresh_catalog(path=self.setup.path_coadd_psf_sources, floor=floor)
+            refresh_catalog(
+                path=self.setup.path_coadd_psf_sources,
+                floor=self.setup.psf_photometric_error_floor,
+            )
 
         # Delete what is regenerated, then build it again (a failure leaves it missing)
         paths = [os.path.join(self.setup.folders["qc"], "qc_summary.ecsv")]

@@ -31,13 +31,11 @@ __all__ = [
 ]
 
 
-def check_error_floor(floor: float) -> None:
+def check_error_floor(floor: float, name: str = "photometric_error_floor") -> None:
     """Stops if the photometric error floor (mag) is not a finite number >= 0."""
     number = isinstance(floor, numbers.Real) and not isinstance(floor, bool)
     if not (number and 0 <= floor < math.inf):
-        raise PipelineValueError(
-            f"photometric_error_floor must be a number >= 0 (got {floor!r})"
-        )
+        raise PipelineValueError(f"{name} must be a number >= 0 (got {floor!r})")
 
 
 def get_zeropoint(

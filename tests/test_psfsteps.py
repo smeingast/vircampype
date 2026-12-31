@@ -98,6 +98,7 @@ class TestPsfCatalog(StepCase):
         fit.__enter__.return_value = fit
         fit.noise.return_value = (1.1, "blocks")
         calls.read_mix.return_value.wing_radius = 270.0
+        calls.psf_inputs.return_value.band = "H"
         calls.calibrate_positions.return_value = "positions"
 
         def write_images(k_sigma, blocks, path):
@@ -174,12 +175,12 @@ class TestPsfCatalog(StepCase):
         self.assertIs(kwargs["law"], calls.read_mix.return_value.tile_law)
         self.assertEqual(kwargs["positions"], "positions")
         self.assertEqual(kwargs["zp"], 24.9)
-        self.assertEqual(kwargs["floor"], setup.photometric_error_floor)
+        self.assertEqual(kwargs["floor"], 0.014)  # of H, not that of the SX list
         calls.write_catalog.assert_called_once_with(
             path=setup.path_coadd_psf_sources,
             catalog="catalog",
             inputs=inputs,
-            floor=setup.photometric_error_floor,
+            floor=0.014,
             limits=reference.limits,
             zero_point=(24.9, 0.001, 345),
             k_sigma=1.1,
@@ -197,6 +198,12 @@ class TestPsfCatalog(StepCase):
         calls.read_sources.assert_called_once_with(setup.path_coadd_sources)
         kwargs = calls.plot_neighbors.call_args[1]
         self.assertEqual(kwargs["calibrators"], "calibrators")
+
+    def test_error_floor_of_the_setup(self):
+        self.setup.psf_photometric_error_floor = 0.03
+        Tile.build_psf_catalog(self.tile)
+        for f in (self.calls.build_catalog, self.calls.write_catalog):
+            self.assertEqual(f.call_args[1]["floor"], 0.03)
 
     def test_no_plots(self):
         self.setup.qc_plots = False

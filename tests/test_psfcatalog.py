@@ -438,7 +438,7 @@ class TestCatalog(unittest.TestCase):
             self.assertEqual(f[0].header["PHOTIERR"], 0.01)
             h = f[1].header
             expected = {"REFMAGLO": 12.25, "REFMAGHI": 14.5, "PSFZP": 25.0}
-            expected |= {"PSFZPERR": 0.0012, "PSFERRV": 4}
+            expected |= {"PSFZPERR": 0.0012, "PSFERRV": 5}
             expected |= {"PSFFSCAL": 1.07}
             expected |= {"PSFNZP": 345, "PSFKSIG": 1.14, "PSFMIXID": "a" * 64}
             expected |= {
@@ -523,6 +523,22 @@ class TestCatalog(unittest.TestCase):
         with self.assertRaisesRegex(PipelineFileNotFoundError, "none.fits"):
             psfcatalog.refresh_catalog(f"{files.base}.none.fits", 0.01)
 
+    def test_floor_of_the_band(self):
+        """Without a value in the setup, in the step and in the refresh."""
+        floors = [psfcatalog.photometric_floor(None, b) for b in ("J", "H", "Ks")]
+        self.assertEqual(floors, [0.01, 0.014, 0.01])
+        self.assertEqual(psfcatalog.photometric_floor(0.0, "H"), 0.0)
+        files = self.files
+        path = f"{files.base}.psf.sources.fits"
+        files.write(path, files.build(floor=0.05), 0.05)
+        psfcatalog.refresh_catalog(path, None)
+        self.assertEqual(fits.getheader(path)["PHOTIERR"], 0.014)  # FILTER H
+        err = np.hypot(1.0857 * 1.07e-3, 0.014)
+        self.assertAlmostEqual(fits.getdata(path, 1)["MAGERR"][0], err, places=6)
+        fits.setval(path, "FILTER", value="Ks", ext=0)
+        psfcatalog.refresh_catalog(path, None)
+        self.assertEqual(fits.getheader(path)["PHOTIERR"], 0.01)
+
     def test_refresh_of_a_sealed_file(self):
         files, floor = self.files, 0.070049
         path = f"{files.base}.psf.sources.fits"
@@ -553,8 +569,8 @@ class TestCatalog(unittest.TestCase):
                 np.hypot(0.0108574, floor),
                 1e-5,
             )
-        for floor in (-0.01, np.nan, np.inf, None, True):
-            error = "photometric_error_floor must be a number >= 0"
+        for floor in (-0.01, np.nan, np.inf, True):
+            error = "psf_photometric_error_floor must be a number >= 0"
             with self.assertRaisesRegex(PipelineValueError, error):
                 files.build(floor=floor)
             with self.assertRaisesRegex(PipelineValueError, f"sources.fits: {error}"):

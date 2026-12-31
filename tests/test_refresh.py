@@ -274,6 +274,7 @@ class TestRefreshPhotometry(unittest.TestCase):
             path_coadd=f"{folder}tile.fits",
             path_coadd_psf_sources=f"{folder}tile.psf.sources.fits",
             photometric_error_floor=FLOOR_NEW,
+            psf_photometric_error_floor=0.03,
             qc_plots=True,
             folders={"qc": folder, "qc_astrometry": folder},
         )
@@ -337,7 +338,7 @@ class TestRefreshPhotometry(unittest.TestCase):
             Pipeline.refresh_photometry(pipeline)
         self.assertEqual([c[0] for c in calls.mock_calls], ["cards", "refresh"])
         calls.refresh.assert_called_once_with(
-            path=pipeline.setup.path_coadd_psf_sources, floor=FLOOR_NEW
+            path=pipeline.setup.path_coadd_psf_sources, floor=0.03
         )
 
     def test_unfinished_run_refused(self):

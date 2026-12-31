@@ -32,6 +32,7 @@ from vircampype.tools.psfinputs import (
     named_errors,
     pixel_scale,
     positive_card,
+    read_band,
     replacing,
 )
 from vircampype.tools.psfrows import (
@@ -60,11 +61,12 @@ __all__ = [
     "calibrate_positions",
     "halo_level",
     "magnitude_errors",
+    "photometric_floor",
     "quality_flag",
     "write_catalog",
 ]
 
-ERROR_MODEL = 4  # version, raised with every change of the errors or their scales
+ERROR_MODEL = 5  # version, raised with every change of the errors or their scales
 # Position errors against Gaia, see calibrate_positions. The defaults, for a tile with too
 # few stars, are the medians of four tiles in H and Ks with a seeing of 0.6 to 1.05 arcsec.
 POS_SCALE, POS_FLOOR = 1.03, (3.5, 4.4, 0.0)  # mas in RA cos(Dec), Dec; correlation
@@ -72,6 +74,9 @@ FLOOR_SIGMA = 2.0  # mas, largest formal error of the stars of the floor
 FLOOR_STARS, SCALE_STARS = 30, 200
 SCALE_FLOORS = 2.0  # smallest formal error of the stars of the scale, in floors
 POS_ITER = 20
+# mag, of MAGERR. H: scatter of bright isolated stars in two tiles of the same field,
+# 14.0 +- 0.2 mmag. J, Ks: not measured, the floor of the SX list
+PHOT_FLOOR = {"J": 0.01, "H": 0.014, "Ks": 0.01}
 MAG_SNR = 2.5 / np.log(10)
 FLAGS = "ABCDEHX"  # QFLG
 HALO_MAX = 1.0  # QFLG H from here: the halo is as bright as the noise of the sky
@@ -180,6 +185,12 @@ PSF_COLUMNS = (
 # ---------------------------------------------------------------------- errors
 
 
+def photometric_floor(floor: float | None, band: str) -> float:
+    """Photometric error floor (mag): that of the setup, or without one that of the
+    band."""
+    return PHOT_FLOOR[band] if floor is None else floor
+
+
 def magnitude_errors(snr: np.ndarray, floor: float) -> np.ndarray:
     """
     MAGERR as the catalog has it (float32, QFLG is its grade), NaN without a positive
@@ -194,7 +205,7 @@ def magnitude_errors(snr: np.ndarray, floor: float) -> np.ndarray:
         Photometric error floor (mag).
     """
     snr = np.asarray(snr, dtype=float)
-    check_error_floor(floor)
+    check_error_floor(floor, "psf_photometric_error_floor")
     err = np.full(len(snr), np.nan)
     ok = np.isfinite(snr) & (snr > 0)
     err[ok] = np.hypot(MAG_SNR / snr[ok], floor)
@@ -611,7 +622,7 @@ def write_catalog(
     log.info(f"Written: {path}")
 
 
-def refresh_catalog(path: str, floor: float) -> None:
+def refresh_catalog(path: str, floor: float | None) -> None:
     """
     Bring the error model of a finished catalog up to date for another photometric error
     floor: PHOTIERR, MAGERR and the grades of QFLG. All else stays. All comes from the
@@ -622,8 +633,8 @@ def refresh_catalog(path: str, floor: float) -> None:
     ----------
     path : str
         Catalog, replaced under the same name.
-    floor : float
-        Photometric error floor (mag).
+    floor : float | None
+        Photometric error floor (mag), None: that of the band, see ``photometric_floor``.
     """
     with (
         replacing(path) as tmp,
@@ -635,6 +646,7 @@ def refresh_catalog(path: str, floor: float) -> None:
         if other := set(data["QFLG"]) - set(FLAGS):
             raise PipelineValueError(f"QFLG {sorted(other)}, not one of {FLAGS}")
         usable = data["QFLG"] != "X"
+        floor = photometric_floor(floor, read_band(hdul[0].header, path))
         err = magnitude_errors(data["SNR"], floor)
         if bad := (usable & ~np.isfinite(err)).sum():
             raise PipelineValueError(f"{bad} usable rows without a positive SNR")

@@ -187,6 +187,9 @@ class Setup:
         10  # Number of nearest neighbors for photometric interpolation
     )
     photometric_error_floor: float = 0.01  # Minimum photometric error (mag)
+    # The same for the PSF photometry of the tile; None: the value of the band in
+    # tools/psfcatalog.py (PHOT_FLOOR)
+    psf_photometric_error_floor: float | None = None
     # Correlated-noise inflation of the published aperture-magnitude errors (public
     # catalog only): MAGERR = sqrt(kappa(D)^2 * MAGERR_APER^2 + floor^2) with
     # kappa(D)^2 = noise_scale^2 * kappa_resamp(D)^2 + beta * pi min(D, dmax)^2 / 4, where
@@ -490,6 +493,10 @@ class Setup:
             )
 
         check_error_floor(self.photometric_error_floor)
+        if self.psf_photometric_error_floor is not None:
+            check_error_floor(
+                self.psf_photometric_error_floor, "psf_photometric_error_floor"
+            )
 
         # PSF photometry fits the tile
         if self.build_psf_photometry and not self.build_tile:

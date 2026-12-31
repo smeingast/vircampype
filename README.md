@@ -145,7 +145,7 @@ python vircampype/pipeline/worker.py --check-refresh /path/to/copy/<name> --setu
 
 The pipeline status records the major.minor version that wrote it. A run started with another minor version (e.g. 3.3 when running 3.5) does not resume and does not accept `--reset progress`; start it fresh with `--reset all`.
 
-`--refresh-photometry` updates a finished run after a change of `photometric_error_floor` without reprocessing. It recomputes the photometric header cards from the existing calibrated catalogs (only `PHOTZPER` may change), builds the source lists (`PHOTIERR`, `MAGERR`, `QFLG`), the zero-point and Gaia QC plots and the QC summary again, and seals the products again. `PROCSOFT`/`PROCCOMM` then name the version that ran the refresh, and the original values are kept in `ORIGSOFT`/`ORIGCOMM`. No pixel data are written. The intermediate catalogs must still be present, so pawprint products cannot be refreshed after `archive`. `--check-refresh` compares the result with the copy and exits with 1 on any deviation.
+`--refresh-photometry` updates a finished run after a change of `photometric_error_floor` or `psf_photometric_error_floor` without reprocessing. It recomputes the photometric header cards from the existing calibrated catalogs (only `PHOTZPER` may change), builds the source lists (`PHOTIERR`, `MAGERR`, `QFLG`), the zero-point and Gaia QC plots and the QC summary again, and seals the products again. `PROCSOFT`/`PROCCOMM` then name the version that ran the refresh, and the original values are kept in `ORIGSOFT`/`ORIGCOMM`. No pixel data are written. The intermediate catalogs must still be present, so pawprint products cannot be refreshed after `archive`. `--check-refresh` compares the result with the copy and exits with 1 on any deviation.
 
 ### 4. Cluster batch processing (optional)
 
@@ -222,6 +222,7 @@ loaders warn and ignore them for compatibility with existing configurations.
 | `build_pawprints` | `false` | Build one single-exposure pawprint product per raw exposure (`products/pawprints/<name>_NN.pawprint.fits`, ESO SCIENCE.MEFIMAGE, with its weight map and source list) from the resampled pawprints. The pawprint catalogs, their photometric calibration (formerly `calibrate_pawprints`, now deprecated), statistics and classification run if and only if this is set. Enabling it on an existing run: reset the status from `pawprints` (`PipelineStatus.reset_from("pawprints")`), which also rebuilds the QC summary and re-runs the finalizer |
 | `build_tile` | `true` | Build the final co-added tile with its exposure map, catalogs, classification and source list |
 | `build_psf_photometry` | `false` | PSF photometry of the tile in addition to the SExtractor source list, which it does not change; needs `build_tile` (see [PSF photometry of the tile](#psf-photometry-of-the-tile)) |
+| `psf_photometric_error_floor` | none | Floor (mag) of `MAGERR` in the PSF catalog; without a value that of the band: 0.014 in H (measured), 0.01 in J and Ks (not measured) |
 | `n_jobs_psf` | `5` | Parallel processes of the PSF photometry (at most `n_jobs`); choose fewer in crowded fields, where each can take up to 13 GB |
 | `reference` | `2023A&A...673A..59M` | Publication written to the REFERENC keyword (ADS bibcode or `doi:...`); default: the vircampype pipeline paper (VISIONS II) |
 | `build_completeness` | `false` | Run completeness analysis on tile |
@@ -446,10 +447,12 @@ do not fall outwards stops the run with an error.
 fitted sources, and linear between the centers of the blocks. So it is right in crowded fields and nebulae too, where
 the noise differs from that of the rest of the tile (the threshold of the detection has one scale for the whole tile,
 `PSFKSIG`). `SNR` is the flux over its error times `PSFFSCAL`, a factor from repeated observations.
-`MAGERR` is `sqrt((1.0857 / SNR)^2 + floor^2)` with `photometric_error_floor`; `--refresh-photometry` updates
-it together with `QFLG`. It is a repeat error: it describes the scatter between observations of the same field. Against
-artificial stars brighter than H = 16 in clean sky, `MAGERR` is too small by a factor of 1.2 to 1.45. That
-factor is for `MAGERR` only. The factor `PSFFSCAL` was measured in H and is used unchanged for J and Ks. The position errors
+`MAGERR` is `sqrt((1.0857 / SNR)^2 + floor^2)` with `psf_photometric_error_floor`; `--refresh-photometry` updates
+it together with `QFLG`. It is a repeat error: it describes the scatter between observations of the same field. Factor and
+floor (0.014 mag) were measured in H, on isolated stars in two tiles of the same field. The scatter of such stars agrees with
+`MAGERR` to 3 % from 12 to 19 mag. Two limits: at the edge of a tile, where few exposures overlap, the scatter of bright stars
+is larger, and for J and Ks there were no repeated tiles. They use the factor of H, and as floor the 0.01 mag of the
+SX list, which is not measured for the PSF magnitudes and may be too small. The position errors
 come from the covariance of flux, x and y of the source, with the derivatives of its PSF. They are then multiplied by a
 scale, and a floor is added in quadrature. Scale and floor are measured on every tile with isolated stars against Gaia,
 whose own errors, with those of the proper motions, are taken out: the floor on bright stars, the scale on faint ones. A
