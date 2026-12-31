@@ -699,35 +699,41 @@ class TestEmpiricalResidualCorrection(unittest.TestCase):
             pm.correct_psf_residuals(hdr, coeffs[:, 1:-1, 1:-1], cat)
 
     def _write(self, folder: str, planes: list[np.ndarray], hdr, cat) -> dict[str, str]:
-        """Model file with one detector per entry of ``planes``, all with the same stars."""
+        """Model file with one detector per entry of ``planes``, all with the same stars
+        if ``cat`` is not a list."""
         files = {k: os.path.join(folder, f"T_01.stack.{k}") for k in ("psf", "cat")}
         models, stars = [fits.PrimaryHDU()], [fits.PrimaryHDU()]
-        for p in planes:
+        cats = cat if isinstance(cat, list) else [cat] * len(planes)
+        for p, c in zip(planes, cats, strict=True):
             models.append(model_hdu(p.astype("f4")))
             models[-1].header.update(hdr)
-            stars += [fits.BinTableHDU(), fits.BinTableHDU(cat)]
+            stars += [fits.BinTableHDU(), fits.BinTableHDU(c)]
         fits.HDUList(models).writeto(files["psf"], overwrite=True)
         fits.HDUList(stars).writeto(files["cat"], overwrite=True)
         return {"model": files["psf"], "stars": files["cat"]}
 
     def test_correct_stack_models(self):
-        """The second detector has a wide PSF."""
+        """The second detector has a wide PSF, the third too few stars."""
         hdr, coeffs, _, cat = self._synthetic_psf_and_stars()
         wide = self._synthetic_psf_and_stars(sigma=1.27)[1]
         with tempfile.TemporaryDirectory() as d:
-            files = self._write(d, [coeffs, wide], hdr, cat)
-            infos = [{"hdu": 1}, {"hdu": 2}]
+            stars = [cat, cat, cat[:199]]
+            files = self._write(d, [coeffs, wide, coeffs], hdr, stars)
+            infos = [{"hdu": 1}, {"hdu": 2}, {"hdu": 3}]
             with self.assertLogs(pm.log) as logs:
                 pm._correct_stack_models(files, infos)
             self.assertRegex(
-                " ".join(logs.output), r"psf\[2\]: .* not corrected: FWHM 3"
+                " ".join(logs.output),
+                r"psf\[2\]: .* not corrected: FWHM 3.*psf\[3\]: .*: 199 stars",
             )
             self.assertEqual(
                 sorted(os.listdir(d)), ["T_01.stack.cat", "T_01.stack.psf"]
             )
-            expected = (pm.correct_psf_residuals(hdr, coeffs, cat)[0], wide)
+            expected = (pm.correct_psf_residuals(hdr, coeffs, cat)[0], wide, coeffs)
             with fits.open(files["model"]) as f:
-                for hdu, info, planes, on in zip(f[1:], infos, expected, (True, False)):
+                for hdu, info, planes, on in zip(
+                    f[1:], infos, expected, (True, False, False), strict=True
+                ):
                     self.assertEqual(
                         (hdu.header["PSFCORR"], info["corrected"]), (on, on)
                     )
