@@ -527,14 +527,18 @@ class TestTileFit(unittest.TestCase):
         psffit._load(fit.tile)
         return fit
 
-    def test_broken_ring_is_one_source(self):
-        """Gaps of three columns, and the core below the sky."""
+    def test_partly_marked_ring_is_one_source(self):
+        """One marked pixel, and the core below the sky: no other source on the ring."""
         satmap = fits.getdata(self.tile.inputs.path_satmap)
-        i, j = round(SATSTAR[1]), round(SATSTAR[0])
-        satmap[:, j - 1 : j + 2] = 0
+        rows, columns = np.nonzero(satmap)
+        satmap[:] = 0
+        satmap[rows[0], columns[0]] = 1
         fit = self.records(satmap, "ring")
-        self.assertEqual(fit.tile.records.shape, (3, 1))
+        self.assertEqual(fit.tile.records.shape, (2, 1))
+        np.testing.assert_allclose(fit.tile.records[:, 0], SATSTAR, atol=0.6)
         block, win = fit.blocks[0], read_window(fit.blocks[0])
+        self.assertTrue(win.sat[rows, columns].all())
+        i, j = round(SATSTAR[1]), round(SATSTAR[0])
         core = np.s_[i - 1 : i + 2, j - 1 : j + 2]
         self.assertTrue((win.image[core] < 0).all() and win.sat[core].all())
         cat = psffit._fit_block(block, 1.0)[0]
@@ -547,26 +551,28 @@ class TestTileFit(unittest.TestCase):
         )
         self.assertAlmostEqual(row["FLUX"] / 1e7, 1, delta=0.05)
 
-    def test_mask_is_the_disk_of_a_record(self):
-        """Also of a star with its center outside the window, and at the edge of it."""
-        y, x = np.mgrid[:60, :60]
-        records = np.array([[-3.0, 30.5, 59.0], [20.0, 30.0, 59.0], [6.0, 5.2, 0.0]])
-        satmap = np.zeros((60, 60))
-        satmap[45:50, 10], satmap[45:50, 14] = 1, 1  # and a closed ring without a disk
-        satmap[45, 10:15] = satmap[49, 10:15] = 1
-        expected = np.zeros((60, 60), bool)
-        expected[45:50, 10:15] = True
-        for a, b, c in records.T:
-            expected |= np.hypot(x - a, y - b) <= c
-        expected = ndimage.binary_dilation(expected, np.ones((3, 3)))
-        np.testing.assert_array_equal(psffit._saturated(satmap, records), expected)
-        self.assertTrue(expected[20, 4])
-        self.assertFalse(expected[20, 5])
-        self.assertTrue(expected[58, 58])
-        alone = psffit._saturated(np.zeros((60, 60)), np.zeros((3, 0)))
-        self.assertFalse(alone.any())
+    def test_mask_does_not_depend_on_the_window(self):
+        """Pixels just outside a window count, those far away do not."""
+        shape = 2 * SIZE, 2 * SIZE
+        blocks = make_blocks(shape)
+        x0 = {b.x0 for b in blocks}
+        edges = sorted(x0 | {x + SIZE for x in x0})
+        rng = np.random.default_rng(1)
+        pixels = rng.integers(0, SIZE * 2, (2, 500))
+        near = np.array(
+            [(e + k, e + m) for e in edges for k in (-1, 0) for m in (-2, 1)]
+        )
+        near = near[(near >= 0).all(axis=1) & (near < 2 * SIZE).all(axis=1)]
+        pixels = np.hstack([pixels, near.T])
+        full = np.zeros(shape, bool)
+        full[tuple(pixels)] = True
+        full = ndimage.binary_dilation(full, np.ones((3, 3)))
+        for b in blocks:
+            window = np.s_[b.y0 : b.y0 + SIZE, b.x0 : b.x0 + SIZE]
+            np.testing.assert_array_equal(psffit._saturated(b, pixels), full[window])
+        self.assertFalse(psffit._saturated(blocks[0], np.zeros((2, 0), int)).any())
 
-    def test_saturate_does_not_mask(self):
+    def test_bright_pixels_alone_are_not_masked(self):
         """Good pixels may be above SATURATE of the tile."""
         satmap = np.zeros((SIZE, SIZE))
         win = read_window(self.records(satmap, "zero").blocks[0])
@@ -577,7 +583,7 @@ class TestTileFit(unittest.TestCase):
         satmap = np.zeros((SIZE, SIZE))
         satmap[599:602, 0:3] = 1
         fit = self.records(satmap, "edge")
-        self.assertEqual(fit.tile.records[:, 0].tolist(), [1, 600, np.sqrt(2)])
+        self.assertEqual(fit.tile.records[:, 0].tolist(), [1, 600])
         block, win = fit.blocks[0], read_window(fit.blocks[0])
         self.assertFalse(win.good[598:603, 0:4].any())
         psf, light = window_psf(block, win), np.zeros((SIZE + 400, SIZE + 400), "f4")
@@ -782,7 +788,7 @@ class TestTileFit(unittest.TestCase):
                 f.writeto(other, checksum=True)
             psfmix.read_mix(other, tile.path_tile)
         fit = self.in_process()
-        psffit._TILE[0] = replace(fit.tile, path_satmap=tile.path("none.fits"))
+        psffit._TILE[0] = replace(fit.tile, path_weight=tile.path("none.fits"))
         with self.assertRaisesRegex(PipelineFileNotFoundError, "none.fits"):
             read_window(fit.blocks[0])
 
@@ -828,10 +834,7 @@ class TestTileFit(unittest.TestCase):
             inputs = replace(tile.inputs, path_satmap=path)
             mix = psfmix.read_mix(tile.path_mix, tile.path_tile)
             args = (inputs, tile.path_background, mix, 1)
-            fit = TileFit(*args)
-            # one star in L shape: its disk would mask the first core too
-            fit.tile = replace(fit.tile, records=np.zeros((3, 0)))
-            with fit:
+            with TileFit(*args) as fit:
                 if expected:
                     k_sigma, blocks = fit.noise()
                     self.assertAlmostEqual(k_sigma, 1, delta=0.1)

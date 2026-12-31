@@ -429,14 +429,15 @@ use `SNR` to cut.
 Rows with `QFLG` X are published too; do not use their magnitudes. The SX list (bit 4 of `CFLG_REASON`) says which stars
 are saturated.
 
-**Saturated stars.** Saturated pixels of the tile that are closer than 8 px to each other belong to one star, so the
-pieces of a broken ring are one star. Its center is the mean of its pixels, and its radius the distance of the farthest
-one. The disk of this radius and all saturated pixels are masked, with a border of one pixel. The fit puts one source at
-the center, which can move by at most 3 px, and fits it to the light around the mask. Its row always has `QFLG` X.
-Neither 2MASS nor the SX list is used for this. The rule has limits: two saturated stars closer than 8 px are one source,
-a ring with gaps of 8 px on both sides is two, and other saturated pixels (persistence, bad columns, ghosts) get a source
-too if there is light around them. The model follows the measured wings of the PSF out to 149 px and goes smoothly to zero
-at 199 px. Spikes and ghosts are not in it. A tile whose wings do not fall outwards stops the run with an error.
+**Saturated stars.** A saturated star is a region of touching pixels that are saturated in the map or brighter than half
+of `SATURATE` of the tile, with at least one saturated pixel and with holes filled. So a ring that is saturated only in
+part is one star, together with its core that reads low. The region is masked, with a border of one pixel. The fit puts
+one source at the center of the region (arms along spikes do not count), lets it move by at most 3 px, and fits it to
+the light around the mask. Its row always has `QFLG` X. Neither 2MASS nor the SX list is used for this. The rule has
+limits: two saturated stars whose regions touch are one source, a ghost that touches the region of a very bright star
+moves its center, and other saturated pixels (persistence, bad columns, ghosts) get a source too if there is light
+around them. The model follows the measured wings of the PSF out to 149 px and goes smoothly to zero at 199 px. Spikes
+and ghosts are not in it. A tile whose wings do not fall outwards stops the run with an error.
 
 **Errors.** `MAGERR` is `sqrt((1.0857 / SNR)^2 + floor^2)` with `photometric_error_floor`; `--refresh-photometry` updates
 it together with `QFLG`. It is a repeat error: it describes the scatter between observations of the same field. Against

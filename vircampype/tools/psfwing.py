@@ -40,8 +40,6 @@ from astropy.table import Table
 from astropy.wcs import WCS, FITSFixedWarning
 from scipy import ndimage
 from scipy.interpolate import PchipInterpolator
-from scipy.sparse import coo_array
-from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
 from vircampype.fits.tables.sources import MasterPhotometry2Mass
@@ -83,10 +81,10 @@ N_UNSAT = 600  # unsaturated stars used at most
 R_TOTAL = 30.0  # px; the laws of the stacks agree there
 R_LIGHT = (6.4, 11.9)  # median radii of the rings used for single detectors (px)
 MIN_STARS = 15  # per detector, else dev = 0
-# Saturated pixels closer than this belong to one star (px). Measured on four tile maps (H
-# and Ks, three levels of the map): of 3,611 groups, 6 are a part of a star and 3 are two
-# stars; the numbers are the same from 7 to 10 px
-SAT_LINK = 8.0
+# Pixels above this x SATURATE are a part of a saturated star if they touch a saturated
+# one. Measured on four tiles (H and Ks, three levels of the map) against 3,618 stars: 4
+# regions with two stars, 8 stars with two regions; about the same from 0.3 to 0.7
+SAT_LEVEL = 0.5
 
 
 @dataclass(frozen=True)
@@ -140,44 +138,68 @@ class Wing:
         return float((2 * np.pi * r * self(r) * 0.02).sum())
 
 
-def saturated_records(satmap: np.ndarray) -> Table:
+def _center(region: np.ndarray) -> tuple[float, float]:
+    """Row and column of the center of a region without holes: the mean of the pixels at
+    least half as deep inside it as the deepest one. An arm along a spike is thinner than
+    the core and does not count."""
+    depth = ndimage.distance_transform_edt(np.pad(region, 1))[1:-1, 1:-1]
+    rows, columns = np.nonzero(depth >= depth.max() / 2)
+    return float(rows.mean()), float(columns.mean())
+
+
+def saturated_records(
+    satmap: np.ndarray, image: np.ndarray, saturate: float
+) -> tuple[Table, np.ndarray]:
     """
-    Saturated stars: groups of saturated pixels that are closer than SAT_LINK to each
-    other, so that the pieces of a broken ring are one star.
+    Saturated stars of a tile: the regions of touching pixels that are marked in the
+    saturation map or brighter than SAT_LEVEL x SATURATE and have a marked pixel, with
+    holes filled. The ring of a bright star is often marked only in part, and the pixels
+    inside it read low.
 
     Parameters
     ----------
     satmap : ndarray
         Saturation map of the tile, above 0 where a pixel is saturated.
+    image : ndarray
+        The tile.
+    saturate : float
+        SATURATE of the tile.
 
     Returns
     -------
-    Table
-        One row per group, its number is the ID of the star: x, y, the mean of the pixels,
-        and R, the largest distance of one of them from there (px).
+    tuple[Table, ndarray]
+        One row per region, its number is the ID of the star: center x, y and number NPIX
+        of the pixels. Then the pixels of all regions: row, column, number (3, n).
     """
-    sat = satmap > 0
-    touching, n = ndimage.label(sat, np.ones((3, 3)))
-    # the pixels where two groups are closest are at their edges
-    edge = np.argwhere(sat & ~ndimage.binary_erosion(sat))
-    a, b = touching[tuple(edge.T)][
-        cKDTree(edge).query_pairs(np.nextafter(SAT_LINK, 0), output_type="ndarray").T
-    ]
-    links = coo_array((np.ones(len(a)), (a - 1, b - 1)), shape=(n, n))
-    n, group = connected_components(links, directed=False)
-    ys, xs = np.nonzero(sat)
-    of = group[touching[ys, xs] - 1]
-    npix = np.bincount(of, minlength=n)
-    x, y = (np.bincount(of, q, minlength=n) / npix for q in (xs, ys))
-    r = np.zeros(n)
-    np.maximum.at(r, of, np.hypot(xs - x[of], ys - y[of]))
-    return Table({"x": x, "y": y, "R": r})
+    box = np.ones((3, 3), bool)
+    marked = satmap > 0
+    bright = np.isfinite(image) & (image > SAT_LEVEL * saturate)
+    groups, _ = ndimage.label(marked | bright, box)
+    slices, filled = ndimage.find_objects(groups), np.zeros(marked.shape, bool)
+    for k in np.unique(groups[marked]):
+        sl = slices[k - 1]
+        filled[sl] |= ndimage.binary_fill_holes(groups[sl] == k)
+    # again: a region can lie in the hole of another one; same array to save memory
+    regions, n = groups, ndimage.label(filled, box, output=groups)
+    centers = np.empty((n, 2))
+    for k, sl in enumerate(ndimage.find_objects(regions)):
+        centers[k] = np.add(_center(regions[sl] == k + 1), [s.start for s in sl])
+    pixels = np.array(np.nonzero(regions))
+    pixels = np.vstack([pixels, regions[tuple(pixels)] - 1])
+    records = Table({"x": centers[:, 1], "y": centers[:, 0]})
+    records["NPIX"] = np.bincount(pixels[2], minlength=n)
+    return records, pixels
 
 
 def _add_magnitudes(
-    records: Table, header: fits.Header, path_2mass: str, column: str
+    records: Table,
+    pixels: np.ndarray,
+    header: fits.Header,
+    path_2mass: str,
+    column: str,
 ) -> None:
-    """MAG: ``column`` of the brightest 2MASS star closer than SAT_LINK, else NaN."""
+    """MAG: ``column`` of the brightest 2MASS star on the pixels of a record or next to
+    them, else NaN."""
     with named_errors(path_2mass):
         ref = fits.getdata(path_2mass, 1)
         ra, dec, mag = (
@@ -187,14 +209,16 @@ def _add_magnitudes(
             raise ValueError("star without a position")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", FITSFixedWarning)
-        xy = np.array(WCS(header).all_world2pix(ra, dec, 0))
-    ok = np.isfinite(xy).all(axis=0) & np.isfinite(mag)  # NaN far away from the tile
-    xy, mag = xy[:, ok], mag[ok]
-    near = cKDTree(xy.T).query_ball_point(
-        np.c_[records["x"], records["y"]], np.nextafter(SAT_LINK, 0)
-    )
-    records["MAG"] = [mag[k].min(initial=np.inf) for k in near]
-    records["MAG"][np.isinf(records["MAG"])] = np.nan
+        x, y = WCS(header).all_world2pix(ra, dec, 0)
+    ok = np.isfinite(x) & np.isfinite(y) & np.isfinite(mag)  # NaN far from the tile
+    x, y, mag = np.rint(x[ok]), np.rint(y[ok]), mag[ok]
+    best = np.full(len(records), np.inf)
+    if len(best):
+        # pixels at most 1 from that of the star in x and y
+        near = cKDTree(np.c_[x, y]).query_ball_point(pixels[1::-1].T, 1, p=np.inf)
+        for k, stars in zip(pixels[2], near):
+            best[k] = mag[stars].min(initial=best[k])
+    records["MAG"] = np.where(np.isfinite(best), best, np.nan)
 
 
 def _read_field(inputs: PsfInputs, path_2mass: str) -> _Field:
@@ -204,7 +228,6 @@ def _read_field(inputs: PsfInputs, path_2mass: str) -> _Field:
         )
     column = MasterPhotometry2Mass.translate_passband(inputs.band)
     satmap = read_pixels(inputs.path_satmap)
-    records = saturated_records(satmap)
     with named_errors(inputs.path_catalog), fits.open(inputs.path_catalog) as f:
         cat = f[2].data
         x, y = catalog_positions(cat)
@@ -213,9 +236,11 @@ def _read_field(inputs: PsfInputs, path_2mass: str) -> _Field:
         )
     with named_errors(inputs.path_tile):
         header = fits.getheader(inputs.path_tile)
-    _add_magnitudes(records, header, path_2mass, column)
+    image = read_pixels(inputs.path_tile).astype("f4")
+    records, pixels = saturated_records(satmap, image, inputs.saturate)
+    _add_magnitudes(records, pixels, header, path_2mass, column)
     return _Field(
-        image=read_pixels(inputs.path_tile).astype("f4"),
+        image=image,
         weight=read_pixels(inputs.path_weight).astype("f4"),
         satmap=satmap,
         saturate=inputs.saturate,
@@ -312,21 +337,21 @@ def _measure_profiles(t: _Field) -> dict[str, np.ndarray]:
             n += 1
         if n == N_UNSAT:
             break
-    for xx, yy, m, core in zip(sx, sy, mag, np.asarray(t.sat["R"], dtype=float)):
+    for xx, yy, m, npix in zip(sx, sy, mag, np.asarray(t.sat["NPIX"], dtype=float)):
         if not m < 11.5:
             continue
-        own = 14 + core
+        own = 14 + np.sqrt(npix)
         if isolated(xx, yy, m + 2, 260, 5):
             p = _profile(t, tree, xx, yy, HALF_NEAR, own, 0.02)
             if p is not None:
-                rows.append((1, xx, yy, m, core, *p))
+                rows.append((1, xx, yy, m, npix, *p))
         if m < 7.5 and isolated(xx, yy, m + 1.5, 420, 5):
             p = _profile(t, tree, xx, yy, HALF_FAR, own, 0.3)
             if p is not None:
-                rows.append((2, xx, yy, m, core, *p))
+                rows.append((2, xx, yy, m, npix, *p))
     if not {0, 1} <= {r[0] for r in rows}:
         raise PipelineValueError("wing law: no unsaturated or no saturated star usable")
-    keys = ("sample", "x", "y", "mag", "R", "profile", "f6", "n6")
+    keys = ("sample", "x", "y", "mag", "npix", "profile", "f6", "n6")
     return {k: np.array([r[i] for r in rows]) for i, k in enumerate(keys)}
 
 
@@ -375,7 +400,9 @@ def _iterate_law(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     prof, sample, mag = d["profile"], d["sample"], d["mag"]
     # rings that a saturated star can be used in: outside its masked core
-    usable = np.where(sample[:, None] > 0, RADII[None, :] > 5 + d["R"][:, None], True)
+    usable = np.where(
+        sample[:, None] > 0, RADII[None, :] > 5 + np.sqrt(d["npix"])[:, None], True
+    )
     # start: the brightest stars scaled by their 2MASS magnitude
     far = sample == 2
     f0 = 10 ** (-0.4 * (mag[far] - 25.0))[:, None]

@@ -16,7 +16,6 @@ numpy axis x; this is turned around only where it is called and where its table 
 import contextlib
 import io
 import logging
-import math
 import os
 import time
 import traceback
@@ -159,7 +158,6 @@ class _Tile:
     name: str
     path_tile: str
     path_weight: str
-    path_satmap: str
     path_background: str
     path_mix: str
     shape: tuple[int, int]
@@ -167,7 +165,8 @@ class _Tile:
     fwhm: float  # px
     catalog: np.ndarray  # x, y of the full catalog (2, n)
     flux_max: np.ndarray  # its FLUX_MAX
-    records: np.ndarray  # x, y, R of the saturated stars (3, n), see saturated_records
+    records: np.ndarray  # x, y of the saturated stars (2, n), see saturated_records
+    pixels: np.ndarray  # row, column of all their pixels (2, n)
 
 
 @dataclass
@@ -206,29 +205,14 @@ def _init_worker(tile: _Tile) -> None:
     _load(tile)
 
 
-def _saturated(satmap: np.ndarray, records: np.ndarray) -> np.ndarray:
-    """
-    Mask of the saturated stars: the saturated pixels and the disk of every star, with
-    holes filled, grown by one pixel. Inside the ring of the brightest stars pixels read
-    low or negative and are not marked; the disk covers them, also if the ring is broken.
-
-    Parameters
-    ----------
-    satmap : ndarray
-        Saturation map of the window.
-    records : ndarray
-        x, y, R of the stars (3, n) in pixels of the window; a star outside counts too.
-    """
-    sat = satmap > 0
-    ny, nx = sat.shape
-    x, y, r = records
-    near = (x + r >= 0) & (x - r <= nx - 1) & (y + r >= 0) & (y - r <= ny - 1)
-    for a, b, c in zip(x[near], y[near], r[near]):
-        rows = slice(max(0, math.ceil(b - c)), min(ny, math.floor(b + c) + 1))
-        columns = slice(max(0, math.ceil(a - c)), min(nx, math.floor(a + c) + 1))
-        gy, gx = np.ogrid[rows, columns]
-        sat[rows, columns] |= (gx - a) ** 2 + (gy - b) ** 2 <= c**2
-    return ndimage.binary_dilation(ndimage.binary_fill_holes(sat), np.ones((3, 3)))
+def _saturated(b: Block, pixels: np.ndarray) -> np.ndarray:
+    """Mask of the saturated stars in a window: their pixels (row, column on the tile),
+    grown by one pixel, also from outside the window."""
+    rows, columns = pixels - np.array([[b.y0 - 1], [b.x0 - 1]])
+    here = (rows >= 0) & (rows < SIZE + 2) & (columns >= 0) & (columns < SIZE + 2)
+    sat = np.zeros((SIZE + 2, SIZE + 2), bool)
+    sat[rows[here], columns[here]] = True
+    return ndimage.binary_dilation(sat, np.ones((3, 3)))[1:-1, 1:-1]
 
 
 def read_window(b: Block) -> Window:
@@ -236,16 +220,15 @@ def read_window(b: Block) -> Window:
     tile = _TILE[0]
     where = f"{tile.path_tile}, block {b.number:04d}"
     sl = np.s_[b.y0 : b.y0 + SIZE, b.x0 : b.x0 + SIZE]
-    paths = (tile.path_tile, tile.path_weight, tile.path_satmap)
-    image, weight, satmap = (read_pixels(p, 0, sl).astype("f4") for p in paths)
+    paths = (tile.path_tile, tile.path_weight)
+    image, weight = (read_pixels(p, 0, sl).astype("f4") for p in paths)
     m, q = model_cutout(tile.path_background, image.shape, b.x0, b.y0, tile.shape)
     if not np.isfinite(m).all():
         raise PipelineValueError(f"{where}: background not finite")
     sigma = detection_arrays(image, weight, m, q, tile.sigfac)[1].astype("f4")
     if not np.isfinite(sigma[np.isfinite(image) & (weight > 0)]).all():
         raise PipelineValueError(f"{where}: noise not finite")
-    records = tile.records - np.array([[b.x0], [b.y0], [0]])
-    sat = _saturated(satmap, records)
+    sat = _saturated(b, tile.pixels)
     good = np.isfinite(image) & np.isfinite(sigma) & (sigma < SIGMA_BAD)
     good &= (weight > 0) & ~sat
     if (sigma[good] <= 0).any():
@@ -257,7 +240,7 @@ def read_window(b: Block) -> Window:
         return np.array([x[ok], y[ok]]), ok
 
     catalog, ok = inside(tile.catalog)
-    start, on = inside(tile.records[:2])
+    start, on = inside(tile.records)
     return Window(
         where=where,
         image=np.where(np.isfinite(image), image, 0).astype("f4"),
@@ -589,7 +572,7 @@ def _fit_block(
     psf = window_psf(b, win)
     cat, model, sky, numbers = fit_window(b, win, psf, k_sigma)
     xy, star = np.array([cat["X_TILE"], cat["Y_TILE"]]), np.asarray(cat["SATSTAR"])
-    xy[:, star >= 0] = _TILE[0].records[:2, star[star >= 0]]
+    xy[:, star >= 0] = _TILE[0].records[:, star[star >= 0]]
     cat = cat[b.in_core(*xy)]
     x, y, flux = (np.asarray(cat[c], float) for c in ("X_TILE", "Y_TILE", "FLUX"))
     residual = win.image - sky - model
@@ -701,12 +684,12 @@ class TileFit:
         with named_errors(inputs.path_tile):
             scale = pixel_scale(fits.getheader(inputs.path_tile, 0))
             self.blocks = make_blocks(inputs.shape)
-        records = saturated_records(read_pixels(inputs.path_satmap))
+        maps = (read_pixels(p) for p in (inputs.path_satmap, inputs.path_tile))
+        records, pixels = saturated_records(*maps, inputs.saturate)
         self.tile = _Tile(
             name=os.path.basename(inputs.path_tile).removesuffix(".fits"),
             path_tile=inputs.path_tile,
             path_weight=inputs.path_weight,
-            path_satmap=inputs.path_satmap,
             path_background=path_background,
             path_mix=mix.path,
             shape=inputs.shape,
@@ -714,7 +697,8 @@ class TileFit:
             fwhm=positive_card(background, "FWHMPIX", path_background),
             catalog=xy,
             flux_max=flux_max,
-            records=np.array([records[c] for c in ("x", "y", "R")]),
+            records=np.array([records["x"], records["y"]]),
+            pixels=pixels[:2],
         )
         self.match_px = MATCH_RADIUS / scale
         self.n_workers = n_workers
@@ -873,7 +857,7 @@ class TileFit:
             f"another pixel, up to {away.max(initial=0):.1f} px away"
         )
         where = ", ".join(
-            f"({x:.0f}, {y:.0f})" for x, y in self.tile.records[:2, lost].T
+            f"({x:.0f}, {y:.0f})" for x, y in self.tile.records[:, lost].T
         )
         log.info(
             f"{(star >= 0).sum()} saturated stars; {len(lost)} without a row, because their "

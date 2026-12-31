@@ -151,7 +151,7 @@ class TestStackLaw(unittest.TestCase):
         profile = flux[:, None] * law(RADII) + sky[:, None]
         profile[sample < 2] = np.where(RADII < 155, profile[sample < 2], np.nan)
         n6 = np.full(sample.size, 113)
-        d = dict(sample=sample, R=np.where(sample > 0, 10.0, 0), profile=profile)
+        d = dict(sample=sample, npix=np.where(sample > 0, 100, 0), profile=profile)
         d |= dict(mag=25 - 2.5 * np.log10(flux), f6=flux + n6 * sky, n6=n6)
         s, found, c = psfwing._stack_law(d)
         r = (RADII > 3.5) & (RADII < 90)
@@ -162,53 +162,79 @@ class TestStackLaw(unittest.TestCase):
 
 class TestSaturatedRecords(unittest.TestCase):
     @staticmethod
-    def records(*rows: str) -> list[tuple[float, float, float]]:
-        """x, y, R from a map with a letter X on saturated pixels."""
-        satmap = np.array([[c == "X" for c in row] for row in rows], "u1")
-        t = saturated_records(satmap)
-        return sorted(zip(*(t[c].round(6).tolist() for c in ("x", "y", "R"))))
+    def records(*rows: str) -> tuple[list[tuple[float, float]], list[str]]:
+        """Centers x, y, and a map with the number of the record on its pixels. X in the
+        input is a marked pixel, + one above and - one below half of SATURATE."""
+        chars = np.array([list(row) for row in rows])
+        image = np.select([chars == "+", chars == "-"], [51.0, 49.0], -500.0)
+        image[chars == "n"] = np.nan
+        t, pixels = saturated_records(chars == "X", image, 100.0)
+        out = np.full(chars.shape, " ")
+        out[pixels[0], pixels[1]] = pixels[2].astype(str)
+        assert np.bincount(pixels[2], minlength=len(t)).tolist() == t["NPIX"].tolist()
+        centers = list(zip(t["x"].round(3).tolist(), t["y"].round(3).tolist()))
+        return centers, ["".join(row) for row in out]
 
-    def test_broken_ring_is_one_star(self):
-        rows = (
-            "  XX   ",
-            " X   X ",
-            "X     X",
-            "       ",
-            "X      ",
-            " X   X ",
-            "  X X  ",
+    def test_ring_that_is_marked_in_part(self):
+        """One marked pixel; the core reads low and is part of the star."""
+        centers, regions = self.records(
+            "         ",
+            "  -+++-  ",
+            " -++ ++- ",
+            " -+   X- ",
+            " -++ ++- ",
+            "  -+++-  ",
         )
-        ((x, y, r),) = self.records(*rows)
-        np.testing.assert_allclose([x, y], 3, atol=0.6)
-        self.assertTrue(3 <= r <= 4)
+        self.assertEqual(centers, [(4, 3)])
+        self.assertEqual(
+            regions,
+            [
+                "         ",
+                "   000   ",
+                "  00000  ",
+                "  00000  ",
+                "  00000  ",
+                "   000   ",
+            ],
+        )
 
-    def test_distance_of_two_groups(self):
-        for gap, expected in (
-            (7, [(4.5, 0.5, 4.528)]),  # closer than 8 px: one star
-            (8, [(0.5, 0.5, 0.707), (9.5, 0.5, 0.707)]),
-            (9, [(0.5, 0.5, 0.707), (10.5, 0.5, 0.707)]),
-        ):
-            with self.subTest(gap):
-                row = "XX" + (gap - 1) * " " + "XX"
-                np.testing.assert_allclose(self.records(row, row), expected, atol=1e-3)
+    def test_pieces_of_a_ring_and_islands(self):
+        """Pieces that touch over a corner are one region, and marked pixels in the hole
+        of a region belong to it."""
+        centers, regions = self.records(
+            "  XX+  ",
+            " X   + ",
+            "X  X  +",
+            "+     X",
+            "X     +",
+            " X   X ",
+            "  X++  ",
+        )
+        self.assertEqual((centers, sum("0" in r for r in regions)), ([(3, 3)], 7))
+        self.assertEqual("".join(regions).count("0"), 37)
 
-    def test_two_arcs_far_apart(self):
-        """Known limit: a ring with gaps of 8 px or more on both sides is two stars."""
-        ring = np.abs(np.hypot(*np.mgrid[-9:10, -9:10]) - 8) < 0.7
-        ring[:, 4:14] = False  # the nearest pixels of the arcs are 11 px apart
-        rows = ["".join("X" if v else " " for v in row) for row in ring]
-        found = self.records(*rows)
-        self.assertEqual(len(found), 2)
-        self.assertEqual([y for _, y, _ in found], [9, 9])
+    def test_two_stars(self):
+        """Two while their bright regions do not touch, whatever the distance."""
+        rows = ("X+ +X", "++ ++")
+        self.assertEqual(self.records(*rows)[0], [(0.5, 0.5), (3.5, 0.5)])
+        rows = ("X+++X", "++-++")
+        self.assertEqual(len(self.records(*rows)[0]), 1)  # known limit
 
-    def test_chain_and_corner(self):
-        """A link goes on from group to group; one pixel in the corner of the map."""
-        row = "X" + (5 * " " + "X") * 4
-        self.assertEqual(self.records(row), [(12, 0, 12)])
-        self.assertEqual(self.records("   ", "  X"), [(2, 1, 0)])
+    def test_only_with_a_marked_pixel(self):
+        """Bright stars that are not saturated, and pixels without data."""
+        centers, regions = self.records("++ nXn", "++ n-n")
+        self.assertEqual((centers, regions), ([(4, 0)], ["    0 ", "      "]))
+        self.assertEqual(self.records("+++", "+ +")[0], [])
+        self.assertEqual(self.records("X  ", "   ", "  X")[0], [(0, 0), (2, 2)])
 
-    def test_no_saturated_pixel(self):
-        self.assertEqual(self.records("   ", "   "), [])
+    def test_center_without_the_arm(self):
+        disk = np.hypot(*np.mgrid[-12:13, -12:13]) <= 12
+        area = np.zeros((60, 120), bool)
+        area[20:45, 10:35] = disk
+        area[31:34, 34:90] = True  # an arm along a spike
+        rows = ["".join("X" if v else " " for v in row) for row in area]
+        ((x, y),) = self.records(*rows)[0]
+        np.testing.assert_allclose([x, y], [22, 32], atol=0.5)
 
 
 class TestMeasureWings(unittest.TestCase):
@@ -287,9 +313,26 @@ class TestMeasureWings(unittest.TestCase):
         np.testing.assert_allclose(t["y"][order], self.y[-10:], atol=0.5)
         # one of them has two 2MASS stars: the brighter one
         np.testing.assert_allclose(t["MAG"][order], self.mag)
-        ys, xs = np.nonzero(self.satmap)
-        d = np.hypot(xs[:, None] - t["x"], ys[:, None] - t["y"])
-        self.assertTrue((d <= np.array(t["R"]) + 1e-9).any(axis=1).all())
+        self.assertGreaterEqual(t["NPIX"].sum(), self.satmap.sum())
+
+    def test_magnitude_of_a_star_on_a_region(self):
+        """The brightest star on the pixels or next to them, whatever its distance from
+        the center."""
+        satmap = np.zeros(SHAPE)
+        satmap[500, 600:650] = satmap[700, 600] = 1
+        records, pixels = saturated_records(satmap, satmap, 100.0)
+        header = fits.getheader(self.path_tile)
+        x = np.array([650.4, 610.0, 651.6, 600.0, 640.0])
+        y = np.array([501.4, 499.0, 500.0, 702.0, 502.0])
+        ra, dec = WCS(header).all_pix2world(x, y, 0)
+        table = Table({"RAJ2000": ra, "DEJ2000": dec, "Hmag": [8.0, 9, 5, 6, 4]})
+        path = os.path.join(self.folder, "region.fits")
+        table.write(path, overwrite=True)
+        psfwing._add_magnitudes(records, pixels, header, path, "Hmag")
+        np.testing.assert_array_equal(records["MAG"], [8, np.nan])
+        none, no_pixels = saturated_records(satmap * 0, satmap, 100.0)
+        psfwing._add_magnitudes(none, no_pixels, header, path, "Hmag")
+        self.assertEqual((len(none), none.colnames), (0, ["x", "y", "NPIX", "MAG"]))
 
     def test_star_without_a_magnitude(self):
         """Its record stays, and its light keeps the stars around it out of the law."""
@@ -308,12 +351,12 @@ class TestMeasureWings(unittest.TestCase):
         found = psfwing._measure_profiles(everything)
         self.assertTrue((np.hypot(found["x"] - x, found["y"] - y) < 250).any())
 
-    def test_core_radius_of_the_profiles(self):
+    def test_pixels_of_the_profiles(self):
         field = psfwing._read_field(self.inputs, self.path_2mass)
         d = psfwing._measure_profiles(field)
-        for x, sample, r in zip(d["x"], d["sample"], d["R"]):
-            record = field.sat["R"][field.sat["x"] == x]
-            self.assertEqual(r, record[0] if sample else 0)
+        for x, sample, npix in zip(d["x"], d["sample"], d["npix"]):
+            record = field.sat["NPIX"][field.sat["x"] == x]
+            self.assertEqual(npix, record[0] if sample else 0)
 
     def test_other_band(self):
         with self.assertRaisesRegex(PipelineValueError, "band Y is not one of"):
