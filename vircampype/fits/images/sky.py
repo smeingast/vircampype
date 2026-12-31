@@ -4356,7 +4356,6 @@ class Tile(SkyImages):
         fit = TileFit(
             inputs=inputs,
             path_background=setup.path_coadd_background,
-            path_2mass=master.paths_full[0],
             mix=mix,
             n_workers=setup.n_jobs_psf,
         )

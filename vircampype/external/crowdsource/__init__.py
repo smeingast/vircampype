@@ -6,7 +6,7 @@ psf.py and galconv.py. They are kept as upstream wrote them, do not reformat the
 
 Changes, all in crowdsource_base.py and each marked with a ``vircampype`` comment:
 
-- Patch 1 (``fit_im``, lines 1306-1308): the S/N that decides which sources are removed
+- Patch 1 (``fit_im``, lines 1309-1311): the S/N that decides which sources are removed
   between iterations uses the flux error of the unit PSF. Upstream computed it from the
   PSF times flux, so the number of removed sources depended on the image units.
 - Patch 2 (``build_sparse_matrix``, lines 479-480): sources found in the current
@@ -18,23 +18,28 @@ Changes, all in crowdsource_base.py and each marked with a ``vircampype`` commen
   and it raised zero weights to 1e-15, so masked pixels did not count as masked. The
   lines of upstream for more bands are the same, one level deeper. A PSF with the
   attribute ``detection`` brings the PSF with which peaks are found.
-- Patch 4 (``fit_im``, lines 971 and 1101-1105): more than ``maxstars`` sources before
-  pruning raise ``MaxStarsError`` before their matrix is allocated. Upstream fitted them,
-  stopped looking for more and did not report it.
-- Patch 5 (``fit_im``, lines 1071 and 1103): the history of the iterations does not keep the
+- Patch 5 (``fit_im``, lines 1064 and 1093): the history of the iterations does not keep the
   two significance images of every pass, but whether the pass found few new sources.
-- Patch 6 (``fit_im``, lines 1064 and 1085-1088): no peak on a masked pixel in the first
-  pass either, and a star of ``blist`` replaces the peaks within 5 px. Upstream took all
-  peaks on masked pixels as sources, several per saturated star, and left out the star of
-  the list if one of them was near.
+- Patch 6 (``fit_im``, line 1057): no peak on a masked pixel in the first pass either.
+  Upstream took all of them as sources, several per saturated star.
 - Patch 7 (``sky_im``, line 885): an image without 20 good pixels in any bin of the sky is
   an error. Upstream printed a line and took the median of the image, masked pixels
   included.
 - Patch 8 (``sky_im``, lines 888-889): the sky of a bin belongs to the center of its
   pixels. Upstream placed it half a pixel farther.
-- Patch 9 (``fit_im``, lines 1158-1160): model and sky model of a region without a source
+- Patch 9 (``fit_im``, lines 1149-1151): model and sky model of a region without a source
   are 0. Upstream kept those of the last pass that had one.
-- Imports (lines 22 and 1600): psf and galconv are imported from this package.
+- Patch 10 (``fit_im``, lines 972, 1028, 1077-1087, 1105, 1230-1235, 1301-1306,
+  1326-1327, 1349 and 1376; ``get_sizes``, lines 902 and 927-928): every star of ``blist`` is one source that
+  keeps its row in the list (``listed``, -1 for a peak; also a column of the result). It
+  has the largest stamp, stays within ``maxmove`` px of its position in the list, wins
+  against a source within 1 px, and is removed only if its flux is not positive; if this
+  happens in the last pass, that pass is done again. Upstream knew it by its position
+  (5 px), and kept every source with a flux above 1e5 in units of the image.
+- Imports (lines 22 and 1599): psf and galconv are imported from this package.
+
+There is no patch 4 any more: it stopped the fit above ``maxstars``, but the memory limit
+of ``psffit.stamp_sizes`` comes first and counts the stamps too.
 
 After an update of upstream, check again what vircampype replaces inside it:
 ``get_sizes``, exchanged during a fit in ``psffit.stamp_sizes``.
@@ -48,7 +53,7 @@ UPSTREAM = "e648ee9b7a5d80701788efdbe88a58de8af72910"
 CSCOMMIT = f"{UPSTREAM[:7]}+9 patches"  # header card of the products
 SHA256 = {
     "LICENSE": "c0548f0412ee2ca4aeb5fa4e56a798b76c93d5be09118e3c35baac696d414885",
-    "crowdsource_base.py": "6b8ac4d6245f60f670035a30bee5f028ef5e5161ea70b890948dbd3097ebbab8",
+    "crowdsource_base.py": "8640426d4c082e61b86798824b0a87f24e0193dc45465d337bc6200ac24ea139",
     "galconv.py": "c5404af327780247a082dd763be4143e5d60096a4eaf4b1301acc70533d1f580",
     "psf.py": "dc1cedc6fafb480aaf2249318bef5d1cc5fac4eead7c764260bc099ca82a3b26",
 }

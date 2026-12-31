@@ -22,7 +22,7 @@ from vircampype.tools.psfwing import (
     Wing,
     load_wings,
     measure_wings,
-    saturated_stars,
+    saturated_records,
 )
 
 NY, NX = SHAPE = 1920, 2560
@@ -151,13 +151,64 @@ class TestStackLaw(unittest.TestCase):
         profile = flux[:, None] * law(RADII) + sky[:, None]
         profile[sample < 2] = np.where(RADII < 155, profile[sample < 2], np.nan)
         n6 = np.full(sample.size, 113)
-        d = dict(sample=sample, npix=np.where(sample > 0, 100, 0), profile=profile)
+        d = dict(sample=sample, R=np.where(sample > 0, 10.0, 0), profile=profile)
         d |= dict(mag=25 - 2.5 * np.log10(flux), f6=flux + n6 * sky, n6=n6)
         s, found, c = psfwing._stack_law(d)
         r = (RADII > 3.5) & (RADII < 90)
         np.testing.assert_allclose(s[r], law(RADII[r]), rtol=0.01)
         np.testing.assert_allclose(found, flux, rtol=0.01)
         np.testing.assert_allclose(c, sky, atol=0.1)
+
+
+class TestSaturatedRecords(unittest.TestCase):
+    @staticmethod
+    def records(*rows: str) -> list[tuple[float, float, float]]:
+        """x, y, R from a map with a letter X on saturated pixels."""
+        satmap = np.array([[c == "X" for c in row] for row in rows], "u1")
+        t = saturated_records(satmap)
+        return sorted(zip(*(t[c].round(6).tolist() for c in ("x", "y", "R"))))
+
+    def test_broken_ring_is_one_star(self):
+        rows = (
+            "  XX   ",
+            " X   X ",
+            "X     X",
+            "       ",
+            "X      ",
+            " X   X ",
+            "  X X  ",
+        )
+        ((x, y, r),) = self.records(*rows)
+        np.testing.assert_allclose([x, y], 3, atol=0.6)
+        self.assertTrue(3 <= r <= 4)
+
+    def test_distance_of_two_groups(self):
+        for gap, expected in (
+            (7, [(4.5, 0.5, 4.528)]),  # closer than 8 px: one star
+            (8, [(0.5, 0.5, 0.707), (9.5, 0.5, 0.707)]),
+            (9, [(0.5, 0.5, 0.707), (10.5, 0.5, 0.707)]),
+        ):
+            with self.subTest(gap):
+                row = "XX" + (gap - 1) * " " + "XX"
+                np.testing.assert_allclose(self.records(row, row), expected, atol=1e-3)
+
+    def test_two_arcs_far_apart(self):
+        """Known limit: a ring with gaps of 8 px or more on both sides is two stars."""
+        ring = np.abs(np.hypot(*np.mgrid[-9:10, -9:10]) - 8) < 0.7
+        ring[:, 4:14] = False  # the nearest pixels of the arcs are 11 px apart
+        rows = ["".join("X" if v else " " for v in row) for row in ring]
+        found = self.records(*rows)
+        self.assertEqual(len(found), 2)
+        self.assertEqual([y for _, y, _ in found], [9, 9])
+
+    def test_chain_and_corner(self):
+        """A link goes on from group to group; one pixel in the corner of the map."""
+        row = "X" + (5 * " " + "X") * 4
+        self.assertEqual(self.records(row), [(12, 0, 12)])
+        self.assertEqual(self.records("   ", "  X"), [(2, 1, 0)])
+
+    def test_no_saturated_pixel(self):
+        self.assertEqual(self.records("   ", "   "), [])
 
 
 class TestMeasureWings(unittest.TestCase):
@@ -228,104 +279,41 @@ class TestMeasureWings(unittest.TestCase):
             hdul.writeto(cls.path_stack.replace(".fits", suffix))
         cls.inputs = psf_inputs(cls.path_tile, [cls.path_stack])
 
-    def test_saturated_stars(self):
-        header = fits.getheader(self.path_tile)
-        xy = np.array([self.x, self.y])
-        t = saturated_stars(self.satmap, header, self.path_2mass, "Hmag", xy)
+    def test_records_and_magnitudes(self):
+        t = psfwing._read_field(self.inputs, self.path_2mass).sat
         self.assertEqual(len(t), 10)
         order = np.lexsort((t["x"], np.rint(t["y"] / 400)))
         np.testing.assert_allclose(t["x"][order], self.x[-10:], atol=0.5)
         np.testing.assert_allclose(t["y"][order], self.y[-10:], atol=0.5)
         # one of them has two 2MASS stars: the brighter one
         np.testing.assert_allclose(t["MAG"][order], self.mag)
-        self.assertEqual(t["npix"].sum(), self.satmap.sum())
+        ys, xs = np.nonzero(self.satmap)
+        d = np.hypot(xs[:, None] - t["x"], ys[:, None] - t["y"])
+        self.assertTrue((d <= np.array(t["R"]) + 1e-9).any(axis=1).all())
 
-    def stars(self, rows, reference, catalog=((-500.0, 0.0),)) -> Table:
-        """Stars of a map with a letter X on saturated pixels, for 2MASS stars at x, y
-        (0-based, from the first pixel of the map) with a magnitude, and sources of the
-        tile catalog at x, y."""
-        satmap = np.zeros(SHAPE, "u1")
-        part = np.array([[c == "X" for c in row] for row in rows])
-        satmap[1000 : 1000 + part.shape[0], 800 : 800 + part.shape[1]] = part
-        x, y, mag = np.array(reference, float).T
-        header = fits.getheader(self.path_tile)
-        ra, dec = WCS(header).all_pix2world(x + 800, y + 1000, 0)
-        path = os.path.join(self.folder, "stars.fits")
-        table = Table({"RAJ2000": ra, "DEJ2000": dec, "Hmag": mag})
-        table.write(path, overwrite=True)
-        xy = np.array(catalog).T + np.array([[800], [1000]])
-        t = saturated_stars(satmap, header, path, "Hmag", xy)
-        t["x"], t["y"] = t["x"] - 800, t["y"] - 1000
-        return t
+    def test_star_without_a_magnitude(self):
+        """Its record stays, and its light keeps the stars around it out of the law."""
 
-    def test_broken_ring_is_one_star(self):
-        rows = (
-            "  XX   ",
-            " X   X ",
-            "X     X",
-            "       ",
-            "X      ",
-            " X   X ",
-            "  X X  ",
-        )
-        # a faint neighbor is nearer to one of the pieces; a star that moved since 2MASS
-        neighbor = (6.0, 8.0, 16.0)
-        for reference, mag in (
-            ([(4.0, 3.0, 8.5), neighbor], 8.5),
-            ([(23.0, 3.0, 8.5)], np.nan),
-        ):
-            t = self.stars(rows, reference)
-            self.assertEqual((len(t), t["npix"][0]), (1, 11))
-            np.testing.assert_allclose([t["x"][0], t["y"][0]], 3, atol=0.6)
-            np.testing.assert_equal(t["MAG"][0], mag)
+        def without(hdul):
+            hdul[1].data["DEJ2000"][-3] += 30 / 3600  # not near any record
 
-    def test_center_without_arm_and_ghost(self):
-        disk = np.hypot(*np.mgrid[-12:13, -12:13]) <= 12
-        disk &= np.hypot(*np.mgrid[-12:13, -12:13]) > 5  # the core is not marked
-        area = np.zeros((80, 160), bool)
-        area[20:45, 10:35] = disk
-        area[31:34, 34:90] = True  # an arm along a spike
-        area[60:70, 110:150] = True  # a ghost
-        rows = ["".join("X" if v else " " for v in row) for row in area]
-        t = self.stars(rows, [(25.0, 30.0, 2.0), (120.0, 40.0, 15.0)])
-        # the ghost does not count as a part of the star
-        self.assertEqual((len(t), t["npix"][0]), (1, area[:50].sum()))
-        np.testing.assert_allclose([t["x"][0], t["y"][0]], [22, 32], atol=0.5)
+        path = self.changed_file(self.path_2mass, without)
+        field = psfwing._read_field(self.inputs, path)
+        self.assertEqual((len(field.sat), np.isnan(field.sat["MAG"]).sum()), (10, 1))
+        x, y = (field.sat[c][np.isnan(field.sat["MAG"])][0] for c in ("x", "y"))
+        found = psfwing._measure_profiles(field)
+        near = np.hypot(found["x"] - x, found["y"] - y) < 250
+        self.assertFalse(near.any())
+        everything = psfwing._read_field(self.inputs, self.path_2mass)
+        found = psfwing._measure_profiles(everything)
+        self.assertTrue((np.hypot(found["x"] - x, found["y"] - y) < 250).any())
 
-    def test_two_saturated_neighbors_stay_two(self):
-        rows = ("XX          XX", "XX          XX")
-        t = self.stars(rows, [(0.5, 0.5, 9.0), (12.5, 0.5, 9.8)])
-        np.testing.assert_allclose(np.sort(t["x"]), [0.5, 12.5])
-        np.testing.assert_allclose(np.sort(t["MAG"]), [9.0, 9.8])
-
-    def test_group_far_from_its_2mass_star(self):
-        """A star of its own if the tile catalog has a source on it, else nothing. The
-        2MASS star does not need a group."""
-        rows = ("XX" + 60 * " " + "XX", "XX" + 60 * " " + "XX")
-        near, far, reference = [0.5, 0.5], [62.5, 0.5], [(0.0, 0.0, 5.0)]
-        for catalog, x, mag in (
-            ([near], [0.5], [5.0]),
-            ([near, (62.5, 4.0)], [0.5], [5.0]),  # a source next to it
-            ([near, far], [0.5, 62.5], [5.0, np.nan]),
-        ):
-            t = self.stars(rows, reference, catalog)
-            np.testing.assert_allclose(t["x"], x)
-            np.testing.assert_equal(np.array(t["MAG"]), mag)
-            self.assertEqual(set(t["npix"]), {4})
-        self.assertEqual(len(self.stars(("X",), [(40.0, 0.0, 5.0)])), 0)
-
-    def test_close_pair_with_one_2mass_star(self):
-        rows = ("XX     XX", "XX     XX")
-        star, sources = [(2.0, 0.5, 9.0)], [(0.5, 0.5), (7.5, 0.5)]
-        t = self.stars(rows, star, sources)
-        np.testing.assert_allclose(np.sort(t["x"]), [0.5, 7.5])
-        self.assertTrue(np.isnan(t["MAG"]).all())
-        # pieces of a ring: not every one has a source
-        t = self.stars(rows, star, sources[:1])
-        self.assertEqual((len(t), t["npix"][0], t["MAG"][0]), (1, 8, 9.0))
-
-    def test_no_saturated_pixel(self):
-        self.assertEqual(len(self.stars((" ",), [(0, 0, 9.0)])), 0)
+    def test_core_radius_of_the_profiles(self):
+        field = psfwing._read_field(self.inputs, self.path_2mass)
+        d = psfwing._measure_profiles(field)
+        for x, sample, r in zip(d["x"], d["sample"], d["R"]):
+            record = field.sat["R"][field.sat["x"] == x]
+            self.assertEqual(r, record[0] if sample else 0)
 
     def test_other_band(self):
         with self.assertRaisesRegex(PipelineValueError, "band Y is not one of"):
@@ -494,12 +482,39 @@ class TestMeasureWings(unittest.TestCase):
                 self.assertRaisesRegex(PipelineValueError, message),
             ):
                 measure_wings(replace(self.inputs, **changes), self.path_2mass)
-        header, xy = fits.getheader(self.path_tile), np.array([self.x, self.y])
-        with self.assertRaisesRegex(PipelineFileNotFoundError, "none.fits"):
-            path = os.path.join(self.folder, "none.fits")
-            saturated_stars(self.satmap, header, path, "Hmag", xy)
-        with self.assertRaisesRegex(PipelineValueError, "T_2mass.fits: .*Jmag"):
-            saturated_stars(self.satmap, header, self.path_2mass, "Jmag", xy)
+        for path, message in (
+            (os.path.join(self.folder, "none.fits"), "none.fits"),
+            (
+                self.changed_file(
+                    self.path_2mass, lambda f: f[1].columns.del_col("Hmag")
+                ),
+                "Hmag",
+            ),
+        ):
+            with (
+                self.subTest(message),
+                self.assertRaisesRegex(
+                    (PipelineFileNotFoundError, PipelineValueError),
+                    f"{path}: .*{message}",
+                ),
+            ):
+                psfwing._read_field(self.inputs, path)
+
+    def test_positions_that_are_not_finite(self):
+        def bad_source(hdul):
+            hdul[2].data["YWIN_IMAGE"][3] = np.nan
+
+        def bad_star(hdul):
+            hdul[1].data["RAJ2000"][3] = np.nan
+
+        catalog = self.changed_file(self.inputs.path_catalog, bad_source)
+        with self.assertRaisesRegex(
+            PipelineValueError, f"{catalog}: 1 sources without a position"
+        ):
+            psfwing._read_field(replace(self.inputs, path_catalog=catalog), "")
+        path = self.changed_file(self.path_2mass, bad_star)
+        with self.assertRaisesRegex(PipelineValueError, f"{path}: star without a pos"):
+            psfwing._read_field(self.inputs, path)
 
 
 if __name__ == "__main__":

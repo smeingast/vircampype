@@ -16,6 +16,7 @@ numpy axis x; this is turned around only where it is called and where its table 
 import contextlib
 import io
 import logging
+import math
 import os
 import time
 import traceback
@@ -37,11 +38,11 @@ from scipy.spatial import cKDTree
 
 from vircampype.external.crowdsource import crowdsource_base as cb
 from vircampype.fits.tables.sextractor import _sample_statistics_grid
-from vircampype.fits.tables.sources import MasterPhotometry2Mass
 from vircampype.pipeline.errors import PipelineError, PipelineValueError
 from vircampype.tools.detection import detection_arrays, model_cutout, read_background
 from vircampype.tools.psfinputs import (
     PsfInputs,
+    catalog_positions,
     named_errors,
     pixel_scale,
     positive_card,
@@ -57,7 +58,7 @@ from vircampype.tools.psfmix import (
     check_mix,
     read_mix,
 )
-from vircampype.tools.psfwing import RNORM, saturated_stars
+from vircampype.tools.psfwing import RNORM, saturated_records
 
 log = logging.getLogger(__name__)
 
@@ -79,23 +80,18 @@ MARGIN = STAMP_MAX // 2 + 1  # px; every star whose model reaches the core is fi
 SIZE = CORE + 2 * MARGIN  # window (px)
 
 THRESHOLD = 5.0  # detection, sigma
-# Sources of a window before pruning, for at most 13 GB per process. Measured in windows
-# with 1,000 to 45,200 sources: peak memory = 1.0 GB + 0.13 MB per source, up to 0.5 GB
-# more; with a detection threshold of 1.2 sigma 71,400 sources took 7.8 GB. 146 stamps
-# of 399 px (saturated stars) took 1.2 GB more than stamps of 299 px
-MAX_STARS = 80000
-# The same 13 GB for many large stamps (saturated stars). Per pixel of a stamp the fit
-# holds the PSF and two derivatives, their matrix columns (value and row) and a copy of
-# the matrix that the solver of scipy makes: 60 bytes. Measured just below this limit (919
-# stamps of 399 px): 11 GB
-STAMP_BYTES = 3 * (4 + 8 + 8)
-MAX_STAMP_BYTES = 9e9
+# Estimate of the peak memory of a process: a base, a term per source and one per pixel of
+# the stamps. Not below any measured peak: windows with 1,000 to 45,200 sources with small
+# stamps took 1.0 GB + 0.13 MB per source, up to 0.5 GB more; 2,600 sources and 18 stamps
+# of 399 px 2.3 GB; 32,000 and 146 7.0 GB; 919 stamps of 399 px 11.0 GB
+BYTES_BASE, BYTES_SOURCE, BYTES_PIXEL = 1.8e9, 0.11e6, 68
+MAX_BYTES = 13e9
 MAX_ITER = 10  # passes of crowdsource, one more for the final numbers
 SHARP_FACTOR = 0.35  # psfvalsharpcutfac of fit_im, applied to all pixels
 STAMP_FAINT, STAMP_BRIGHT, STAMP_SAT = 19, 59, STAMP_MAX  # px
+SAT_MOVE = 3.0  # px, a saturated star stays this close to the center of its pixels
 PEAK_BRIGHT = 100.0  # significance of the peak pixel above which a star is bright
-DEBLEND_RADIUS = 12.0  # px around saturated pixels where peaks are not split
-BLIST_RADIUS = 5.0  # px, the rule of crowdsource itself in get_sizes
+DEBLEND_RADIUS = 12.0  # px around the masks of saturated stars, peaks are not split
 SUPPORT_MIN = 0.8  # share of the PSF on usable pixels of a VALID source
 SHAPES = ("FWHM", "ELLIPTICITY")  # px, 1 - b/a; see source_shapes
 SHAPE_WEIGHT = 1.5  # sigma of the weight of the moments / sigma of the tile PSF
@@ -141,7 +137,7 @@ class Block:
 def make_blocks(shape: tuple[int, int]) -> list[Block]:
     ny, nx = shape
     if min(ny, nx) < SIZE:
-        raise PipelineValueError(f"Tile of {shape} px is smaller than one window")
+        raise PipelineValueError(f"{nx} x {ny} px, needs {SIZE} px or more in x and y")
     out, columns = [], range(0, nx, CORE)
     step = max(100, len(columns))  # keeps the numbers unique on wide tiles
     for r, cy in enumerate(range(0, ny, CORE)):
@@ -167,12 +163,11 @@ class _Tile:
     path_background: str
     path_mix: str
     shape: tuple[int, int]
-    saturate: float
     sigfac: float  # noise = sigfac / sqrt(weight), from the background product
     fwhm: float  # px
     catalog: np.ndarray  # x, y of the full catalog (2, n)
     flux_max: np.ndarray  # its FLUX_MAX
-    satstars: np.ndarray  # x, y of the saturated stars (2, n)
+    records: np.ndarray  # x, y, R of the saturated stars (3, n), see saturated_records
 
 
 @dataclass
@@ -185,11 +180,11 @@ class Window:
     sigma: np.ndarray
     weight: np.ndarray
     good: np.ndarray  # pixels that enter the fit
-    sat: np.ndarray  # saturated pixels, not grown
-    satgrown: np.ndarray  # saturated pixels that get weight 0
+    sat: np.ndarray  # pixels of saturated stars, see _saturated
     catalog: np.ndarray  # x, y in the window (2, n)
     flux_max: np.ndarray
-    satstars: np.ndarray  # x, y in the window (2, n)
+    satstars: np.ndarray  # numbers of the saturated stars with their center here
+    start: np.ndarray  # x, y of these in the window (2, n)
 
     def isig(self, k_sigma: float = 1.0) -> np.ndarray:
         """1 / noise as crowdsource wants it, 0 on masked pixels."""
@@ -211,33 +206,29 @@ def _init_worker(tile: _Tile) -> None:
     _load(tile)
 
 
-def _masks(
-    image: np.ndarray,
-    weight: np.ndarray,
-    satmap: np.ndarray,
-    sigma: np.ndarray,
-    saturate: float,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """(good, saturated, saturated and grown by one pixel). Only the saturation map says
-    what is saturated: SATURATE of a tile is the lowest of its inputs, and good stars
-    have pixels above it."""
-    box = np.ones((3, 3), bool)
-    finite = np.isfinite(image)
+def _saturated(satmap: np.ndarray, records: np.ndarray) -> np.ndarray:
+    """
+    Mask of the saturated stars: the saturated pixels and the disk of every star, with
+    holes filled, grown by one pixel. Inside the ring of the brightest stars pixels read
+    low or negative and are not marked; the disk covers them, also if the ring is broken.
+
+    Parameters
+    ----------
+    satmap : ndarray
+        Saturation map of the window.
+    records : ndarray
+        x, y, R of the stars (3, n) in pixels of the window; a star outside counts too.
+    """
     sat = satmap > 0
-    grown = ndimage.binary_dilation(sat, box)
-    # The map of the brightest stars is a ring: the pixels inside read low or negative and
-    # are not marked. Close the ring. It can have gaps in the map, so pixels above
-    # SATURATE count as ring here. Where a ring encloses such a hole, all its pixels are
-    # masked; nowhere else does SATURATE mask anything.
-    ring = grown | (finite & (image > saturate))
-    holes = ndimage.binary_fill_holes(ring) & ~ring
-    rings, _ = ndimage.label(ring, box)
-    around = np.unique(rings[ndimage.binary_dilation(holes, box) & ring])
-    core = holes | (np.isin(rings, around) & ~grown)
-    grown |= core
-    sat |= core
-    usable = finite & np.isfinite(sigma) & (sigma < SIGMA_BAD) & (weight > 0)
-    return usable & ~grown, sat, grown
+    ny, nx = sat.shape
+    x, y, r = records
+    near = (x + r >= 0) & (x - r <= nx - 1) & (y + r >= 0) & (y - r <= ny - 1)
+    for a, b, c in zip(x[near], y[near], r[near]):
+        rows = slice(max(0, math.ceil(b - c)), min(ny, math.floor(b + c) + 1))
+        columns = slice(max(0, math.ceil(a - c)), min(nx, math.floor(a + c) + 1))
+        gy, gx = np.ogrid[rows, columns]
+        sat[rows, columns] |= (gx - a) ** 2 + (gy - b) ** 2 <= c**2
+    return ndimage.binary_dilation(ndimage.binary_fill_holes(sat), np.ones((3, 3)))
 
 
 def read_window(b: Block) -> Window:
@@ -253,7 +244,10 @@ def read_window(b: Block) -> Window:
     sigma = detection_arrays(image, weight, m, q, tile.sigfac)[1].astype("f4")
     if not np.isfinite(sigma[np.isfinite(image) & (weight > 0)]).all():
         raise PipelineValueError(f"{where}: noise not finite")
-    good, sat, grown = _masks(image, weight, satmap, sigma, tile.saturate)
+    records = tile.records - np.array([[b.x0], [b.y0], [0]])
+    sat = _saturated(satmap, records)
+    good = np.isfinite(image) & np.isfinite(sigma) & (sigma < SIGMA_BAD)
+    good &= (weight > 0) & ~sat
     if (sigma[good] <= 0).any():
         raise PipelineValueError(f"{where}: noise <= 0 on good pixels")
 
@@ -263,6 +257,7 @@ def read_window(b: Block) -> Window:
         return np.array([x[ok], y[ok]]), ok
 
     catalog, ok = inside(tile.catalog)
+    start, on = inside(tile.records[:2])
     return Window(
         where=where,
         image=np.where(np.isfinite(image), image, 0).astype("f4"),
@@ -271,10 +266,10 @@ def read_window(b: Block) -> Window:
         weight=weight,
         good=good,
         sat=sat,
-        satgrown=grown,
         catalog=catalog,
         flux_max=tile.flux_max[ok],
-        satstars=inside(tile.satstars)[0],
+        satstars=np.flatnonzero(on),
+        start=start,
     )
 
 
@@ -302,7 +297,7 @@ def window_psf(b: Block, win: Window) -> StackPSF:
 
 def _blank_sky(win: Window, fwhm: float) -> np.ndarray:
     """Pixels away from the sources of the full catalog (2.5 FWHM + 4 px per magnitude
-    above a 20 sigma peak, at most 60 px) and 60 px from saturated pixels."""
+    above a 20 sigma peak, at most 60 px) and 60 px from saturated stars."""
     (x, y), shape = win.catalog, win.image.shape
     ix = np.clip(np.rint(x).astype(int), 0, shape[1] - 1)
     iy = np.clip(np.rint(y).astype(int), 0, shape[0] - 1)
@@ -349,9 +344,7 @@ def noise_width(b: Block) -> tuple[bool, float | None]:
 
 
 @contextlib.contextmanager
-def stamp_sizes(
-    peak: np.ndarray, large: np.ndarray, blist: list | None
-) -> Iterator[list[np.ndarray]]:
+def stamp_sizes(peak: np.ndarray) -> Iterator[list[np.ndarray]]:
     """
     Replace ``get_sizes`` of crowdsource_base during one fit; yields a list that holds the
     sizes of the last call. crowdsource calls it before it allocates stamps and matrix, so
@@ -362,30 +355,22 @@ def stamp_sizes(
     ----------
     peak : ndarray
         Significance of every pixel of image - background; sets the stamp size.
-    large : ndarray
-        Pixels where a source gets the largest stamp.
-    blist : list, optional
-        Positions of the saturated stars as for ``fit_im``.
     """
     last: list[np.ndarray] = []
     orig = cb.get_sizes
 
-    def get_sizes(x, y, imbs, weight=None, blist=blist, **_):
+    def get_sizes(x, y, imbs, listed: np.ndarray, **_):
         i, j = np.round(x).astype("i4"), np.round(y).astype("i4")
         sz = np.full(len(x), STAMP_FAINT, dtype="i4")
         sz[peak[i, j] > PEAK_BRIGHT] = STAMP_BRIGHT
-        sz[large[i, j]] = STAMP_SAT
-        if blist is not None and len(x):
-            for xb, yb in zip(blist[0], blist[1]):
-                d2 = (x - xb) ** 2 + (y - yb) ** 2
-                k = np.argmin(d2)
-                if d2[k] < BLIST_RADIUS**2:
-                    sz[k] = STAMP_SAT
-        if (need := STAMP_BYTES * int((sz.astype("i8") ** 2).sum())) > MAX_STAMP_BYTES:
+        sz[listed] = STAMP_SAT
+        need = BYTES_BASE + BYTES_SOURCE * len(sz)
+        need += BYTES_PIXEL * float((sz.astype("i8") ** 2).sum())
+        if need > MAX_BYTES:
             raise PipelineError(
-                f"stamps and matrix of {len(sz)} sources, {(sz == STAMP_SAT).sum()} of "
-                f"them with {STAMP_SAT} px, need {need / 1e9:.1f} GB, more than "
-                f"{MAX_STAMP_BYTES / 1e9:g}"
+                f"{len(sz)} sources, {listed.sum()} of them saturated stars with stamps of "
+                f"{STAMP_SAT} px, need about {need / 1e9:.1f} GB, more than "
+                f"{MAX_BYTES / 1e9:g}"
             )
         last[:] = [sz]
         return sz
@@ -515,10 +500,13 @@ def _catalog(
         raise PipelineValueError(f"{win.where}: flux of a source not finite")
     t = Table({"X_TILE": cy + b.x0, "Y_TILE": cx + b.y0})
     t["BLOCK"] = np.full(len(t), b.number, dtype="i4")
+    # number of the saturated star, -1 for all other sources
+    t["SATSTAR"] = np.append(win.satstars, -1)[stars["listed"]].astype("i4")
     i = np.clip(np.rint(cx).astype(int), 0, SIZE - 1)
     j = np.clip(np.rint(cy).astype(int), 0, SIZE - 1)
     with np.errstate(invalid="ignore"):
         t["VALID"] = ok & (flux > 0) & (w[i, j] > 0) & (support >= SUPPORT_MIN)
+        t["VALID"] &= t["SATSTAR"] < 0
     t["FLUX"], t["DFLUX"] = flux, dflux
     t["SNR"] = np.where(ok, flux / dflux, 0.0)
     for name, of in (("DX", "dy"), ("DY", "dx")):
@@ -556,15 +544,10 @@ def fit_window(
         dq[near] = cb.nodeblend_maskbit
     dq |= np.uint32(cb.sharp_maskbit)
     blist = None
-    if win.satstars.shape[1]:  # rows, columns, magnitudes (not used by crowdsource)
-        blist = [win.satstars[1], win.satstars[0], np.zeros(win.satstars.shape[1])]
-    # stars on or next to a masked saturated pixel or a good pixel above SATURATE
-    box = np.ones((3, 3), bool)
-    high = win.good & (win.image > _TILE[0].saturate)
-    large = ndimage.binary_dilation(win.satgrown, box)
-    large |= ndimage.binary_dilation(high, box)
+    if len(win.satstars):  # rows, columns
+        blist = [win.start[1], win.start[0]]
     peak = (win.image - win.background) * w
-    with stamp_sizes(peak, large, blist) as last:
+    with stamp_sizes(peak) as last:
         res = cb.fit_im(
             win.image.copy(),
             psf,
@@ -575,7 +558,8 @@ def fit_window(
             nskyy=0,
             refit_psf=False,
             blist=blist,
-            maxstars=MAX_STARS,
+            maxstars=np.inf,  # see stamp_sizes
+            maxmove=SAT_MOVE,
             maxiter=MAX_ITER,
             threshold=THRESHOLD,
             psfvalsharpcutfac=SHARP_FACTOR,
@@ -597,11 +581,15 @@ def fit_window(
 def _fit_block(
     b: Block, k_sigma: float
 ) -> tuple[Table, np.ndarray, np.ndarray, dict[str, int]]:
-    """The fit of a window, cut to the core of its block."""
+    """The fit of a window, cut to the core of its block. A saturated star belongs to the
+    block of the center of its pixels, wherever the fit puts it: the fits of two blocks
+    can move it across their common edge."""
     win = read_window(b)
     psf = window_psf(b, win)
     cat, model, sky, numbers = fit_window(b, win, psf, k_sigma)
-    cat = cat[b.in_core(cat["X_TILE"], cat["Y_TILE"])]
+    xy, star = np.array([cat["X_TILE"], cat["Y_TILE"]]), np.asarray(cat["SATSTAR"])
+    xy[:, star >= 0] = _TILE[0].records[:2, star[star >= 0]]
+    cat = cat[b.in_core(*xy)]
     x, y, flux = (np.asarray(cat[c], float) for c in ("X_TILE", "Y_TILE", "FLUX"))
     residual = win.image - sky - model
     shapes = _fitted_shapes(residual, win.good, x - b.x0, y - b.y0, flux, psf)
@@ -684,45 +672,35 @@ class TileFit:
         Tile, weight, saturation map and full catalog.
     path_background : str
         Detection background of the tile.
-    path_2mass : str
-        2MASS master of the tile, see ``psfwing.saturated_stars``.
     mix : PsfMix
         Everything of the stacks (``read_mix``); the kept file is checked here.
     n_workers : int
-        Number of processes. Each takes 1 GB + 0.13 MB per source of a window, and
-        about 8 MB more per saturated star.
+        Number of processes. Each takes 1 to 1.8 GB + 0.13 MB per source of a window,
+        and about 11 MB more per saturated star.
     """
 
     def __init__(
         self,
         inputs: PsfInputs,
         path_background: str,
-        path_2mass: str,
         mix: PsfMix,
         n_workers: int,
     ):
         check_mix(mix.path, inputs.path_tile, inputs.path_weight)
-        if mix.wing_radius < TAPER[0]:
+        if (last := mix.tile_law.r[-1]) < TAPER[1]:
             log.warning(
-                f"{mix.path}: PSF wings measured out to {mix.wing_radius:g} px, "
-                f"extrapolated beyond in the stamps of bright stars"
+                f"{mix.path}: PSF wings measured out to {last:.0f} px, extrapolated to "
+                f"{TAPER[1]:g} px in the stamps of saturated stars"
             )
         background = read_background(path_background, parent_shape=inputs.shape)[0]
         with named_errors(inputs.path_catalog), fits.open(inputs.path_catalog) as f:
             cat = f[2].data
-            xy = [np.asarray(cat[k], float) - 1 for k in ("XWIN_IMAGE", "YWIN_IMAGE")]
-            xy = np.array(xy)
+            xy = catalog_positions(cat)
             flux_max = np.asarray(cat["FLUX_MAX"], "f4")
         with named_errors(inputs.path_tile):
-            header = fits.getheader(inputs.path_tile, 0)
-            scale = pixel_scale(header)
-        satstars = saturated_stars(
-            read_pixels(inputs.path_satmap),
-            header,
-            path_2mass,
-            MasterPhotometry2Mass.translate_passband(inputs.band),
-            xy,
-        )
+            scale = pixel_scale(fits.getheader(inputs.path_tile, 0))
+            self.blocks = make_blocks(inputs.shape)
+        records = saturated_records(read_pixels(inputs.path_satmap))
         self.tile = _Tile(
             name=os.path.basename(inputs.path_tile).removesuffix(".fits"),
             path_tile=inputs.path_tile,
@@ -731,15 +709,13 @@ class TileFit:
             path_background=path_background,
             path_mix=mix.path,
             shape=inputs.shape,
-            saturate=inputs.saturate,
             sigfac=background["SIGFAC"],
             fwhm=positive_card(background, "FWHMPIX", path_background),
             catalog=xy,
             flux_max=flux_max,
-            satstars=np.array([satstars["x"], satstars["y"]]),
+            records=np.array([records[c] for c in ("x", "y", "R")]),
         )
         self.match_px = MATCH_RADIUS / scale
-        self.blocks = make_blocks(inputs.shape)
         self.n_workers = n_workers
         self._stack = contextlib.ExitStack()
         self._pool: ProcessPoolExecutor | None = None
@@ -865,7 +841,10 @@ class TileFit:
         for c in ("MJD", "EXPTIME"):
             covered &= np.isfinite(cat[c]) & (cat[c] > 0)
         cat["VALID"] &= covered
-        double = _double_rows(cat, self.match_px)
+        # a saturated star has only the row of its own block
+        double, star = np.zeros(len(cat), bool), np.asarray(cat["SATSTAR"])
+        double[star < 0] = _double_rows(cat[star < 0], self.match_px)
+        lost = np.setdiff1d(np.arange(self.tile.records.shape[1]), star)
         cat = cat[~double]
         hdus = [fits.PrimaryHDU(model), fits.ImageHDU(sky, name="SKY")]
         with replacing(path_images) as tmp:
@@ -881,6 +860,13 @@ class TileFit:
             f"at most {most} iterations, {total['at_limit']} "
             f"blocks at the limit; {(away > 0).sum()} valid sources with the PSF of "
             f"another pixel, up to {away.max(initial=0):.1f} px away"
+        )
+        where = ", ".join(
+            f"({x:.0f}, {y:.0f})" for x, y in self.tile.records[:2, lost].T
+        )
+        log.info(
+            f"{(star >= 0).sum()} saturated stars; {len(lost)} without a row, because their "
+            f"flux is not positive or their block has no good pixels: {where or 'none'}"
         )
         return cat
 

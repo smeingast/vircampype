@@ -351,8 +351,9 @@ With `build_psf_photometry: true` the tile gets a second source list, made by fi
 time ([crowdsource](https://github.com/schlafly/crowdsource), a fixed version with a few small changes is part of the
 package). The products of SExtractor (SX) stay as they are. The fit runs in `n_jobs_psf` processes. Each takes 1-2 GB,
 and more in crowded fields: 7 GB for a window (1424 x 1424 px) with 32,000 sources and 146 of the largest stamps, those
-of saturated stars. A window with more than 80,000 sources, or with more than about 900 of the largest stamps, could need
-13 GB and stops the run with an error that names it.
+of saturated stars. The memory of a window is estimated from its sources and their stamps before the fit. An estimate
+above 13 GB, for example for 90,000 sources or 1,100 saturated stars, stops the run with an error that names the block.
+A tile must have 1424 px or more in x and in y.
 
 | File | Content |
 |---|---|
@@ -395,7 +396,7 @@ to a row.
 
 | `QFLG` | Meaning |
 |---|---|
-| X | no usable measurement: no positive flux, a masked or saturated center, less than 80 % of the PSF on good pixels, or no epoch or exposure time |
+| X | no usable measurement: a saturated star, no positive flux, a masked center, less than 80 % of the PSF on good pixels, or no epoch or exposure time |
 | H | in the halo of a bright star: `HALO` is 1 or more |
 | E | extended, or not like the PSF: `SPREAD_MODEL` is above 0.01. These are galaxies, but also knots of nebulae and pieces of spikes |
 | A, B, C, D | `MAGERR` below 0.10857, 0.15510, 0.21714, or above (S/N 10, 7, 5), as in the SX list |
@@ -428,14 +429,14 @@ use `SNR` to cut.
 Rows with `QFLG` X are published too; do not use their magnitudes. The SX list (bit 4 of `CFLG_REASON`) says which stars
 are saturated.
 
-**Saturated stars.** The fit puts one source at each saturated star. Its center is that of the group of saturated pixels
-in the saturation map of the tile, with holes filled; from there it is fitted to the light around the masked pixels. The
-pieces of a broken ring belong to one star: each piece goes to the 2MASS star that gives it the most light. 2MASS is
-used for nothing else here, because stars can have moved since then. Saturated pixels more than 30 px from their 2MASS
-star are a star of their own if SX has a source on them; if not (persistence, bad columns, ghosts), they are only
-masked. Close stars that are one in 2MASS stay separate if SX has a source on each of their groups. The model follows
-the measured wings of the PSF out to 149 px and goes smoothly to zero at 199 px. Spikes and ghosts are not in it. A tile
-whose wings do not fall outwards stops the run with an error.
+**Saturated stars.** Saturated pixels of the tile that are closer than 8 px to each other belong to one star, so the
+pieces of a broken ring are one star. Its center is the mean of its pixels, and its radius the distance of the farthest
+one. The disk of this radius and all saturated pixels are masked, with a border of one pixel. The fit puts one source at
+the center, which can move by at most 3 px, and fits it to the light around the mask. Its row always has `QFLG` X.
+Neither 2MASS nor the SX list is used for this. The rule has limits: two saturated stars closer than 8 px are one source,
+a ring with gaps of 8 px on both sides is two, and other saturated pixels (persistence, bad columns, ghosts) get a source
+too if there is light around them. The model follows the measured wings of the PSF out to 149 px and goes smoothly to zero
+at 199 px. Spikes and ghosts are not in it. A tile whose wings do not fall outwards stops the run with an error.
 
 **Errors.** `MAGERR` is `sqrt((1.0857 / SNR)^2 + floor^2)` with `photometric_error_floor`; `--refresh-photometry` updates
 it together with `QFLG`. It is a repeat error: it describes the scatter between observations of the same field. Against

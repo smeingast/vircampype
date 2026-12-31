@@ -152,7 +152,6 @@ class TestPsfCatalog(StepCase):
         calls.TileFit.assert_called_once_with(
             inputs=inputs,
             path_background=setup.path_coadd_background,
-            path_2mass="2mass.fits",
             mix=calls.read_mix.return_value,
             n_workers=2,
         )

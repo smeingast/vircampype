@@ -898,8 +898,8 @@ def sky_im(im, weight=None, npix=20, order=1):
     return bg
 
 
-def get_sizes(x, y, imbs, weight=None, blist=None, blistsz=299,
-              cutofflist=None):
+def get_sizes(x, y, imbs, weight=None, listed=None, blistsz=299,
+              cutofflist=None):  # vircampype patch 10: listed (bool per source) instead of blist
     if cutofflist is None:
         cutofflist = [
             (-np.inf, 19), (1000, 59), (20000, 149)]
@@ -923,13 +923,9 @@ def get_sizes(x, y, imbs, weight=None, blist=None, blistsz=299,
         print('Too many bright sources, using smaller PSF stamp size...')
         sz[peakbright > cutofflist[-2][0]] = cutofflist[-2][1]
 
-    # sources near listed sources get very big PSF
-    if blist is not None and len(x) > 0:
-        for xb, yb in zip(blist[0], blist[1]):
-            dist2 = (x-xb)**2 + (y-yb)**2
-            indclose = np.argmin(dist2)
-            if dist2[indclose] < 5**2:
-                sz[indclose] = blistsz
+    # listed sources get very big PSF
+    if listed is not None:  # vircampype patch 10: upstream took the source nearest to a listed position
+        sz[listed] = blistsz  # vircampype patch 10
     return sz
 
 
@@ -968,16 +964,12 @@ def refit_psf_from_stamps(psf, x, y, xcen, ycen, stamps, name=None,
     return psf, xnew, ynew
 
 
-class MaxStarsError(RuntimeError):  # vircampype patch 4
-    """More sources than ``maxstars`` before pruning."""
-
-
 def fit_im(images, psfs, weights=None, dq=None, band_weights=None,
                 psfderiv=True, nskyx=0, nskyy=0, refit_psf=False,
                 verbose=False, miniter=4, maxiter=10, blist=None,
                 maxstars=40000, ntilex=1, ntiley=1, fewstars=100, threshold=5,
                 ccd=None, plot=False, titer_thresh=2, blendthreshu=2,
-                psfvalsharpcutfac=0.7, psfsharpsat=0.7):
+                psfvalsharpcutfac=0.7, psfsharpsat=0.7, maxmove=3.0):  # vircampype patch 10: maxmove
     """
     Handles both:
       - Single-band inputs (im, psf, weight)
@@ -1033,6 +1025,7 @@ def fit_im(images, psfs, weights=None, dq=None, band_weights=None,
     xa = np.zeros(0, dtype='f4')
     ya = np.zeros(0, dtype='f4')
     passno = np.zeros(0, dtype='i4')
+    listed = np.zeros(0, dtype='i4')  # vircampype patch 10: row in blist of every source, -1 for a peak
     guessflux, guesssky = None, None
     titer, lastiter = -1, -1
     skypar = {}  # per-tile sky parameters
@@ -1081,28 +1074,26 @@ def fit_im(images, psfs, weights=None, dq=None, band_weights=None,
                 xn, yn = (c[keep] for c in (xn, yn))
 
             # Add bright-star list if provided
+            newlisted = np.full(len(xn), -1, dtype='i4')  # vircampype patch 10
             if (titer == 0) and (blist is not None):
-                xnb, ynb = add_bright_stars([], [], blist, images[0])  # vircampype patch 6: a listed star replaces the peaks within 5 px, upstream left it out
-                if len(xn) > 0 and len(xnb) > 0:  # vircampype patch 6
-                    keep = neighbor_dist(xn, yn, xnb, ynb) > 5  # vircampype patch 6
-                    xn, yn = (c[keep] for c in (xn, yn))  # vircampype patch 6
-                xn = np.concatenate([xn, xnb]).astype('f4')
-                yn = np.concatenate([yn, ynb]).astype('f4')
+                xn = np.concatenate([xn, blist[0]]).astype('f4')  # vircampype patch 10: all of them; upstream left out those within 5 px of a peak
+                yn = np.concatenate([yn, blist[1]]).astype('f4')  # vircampype patch 10
+                newlisted = np.concatenate([newlisted, np.arange(len(blist[0]), dtype='i4')])  # vircampype patch 10
 
             # Append new detections
             xa = np.concatenate([xa, xn]).astype('f4')
             ya = np.concatenate([ya, yn]).astype('f4')
             passno = np.concatenate([passno, np.zeros(len(xn), dtype='i4') + titer])
+            listed = np.concatenate([listed, newlisted])  # vircampype patch 10
         else:
             xn, yn = np.zeros(0, dtype='f4'), np.zeros(0, dtype='f4')
 
         # Stopping criterion
         if titer != lastiter:
-            if len(xa) > maxstars:  # vircampype patch 4: before the matrix is allocated; upstream went on without detection
-                raise MaxStarsError(f"{len(xa)} sources before pruning in pass {titer+1}, more than {maxstars}")  # vircampype patch 4
             iter_history[-1]["converged"] = len(xn) < fewstars  # vircampype patch 5
             if (titer == maxiter-1) or (
-                (titer >= miniter-1 and len(xn) < fewstars)):  # vircampype patch 4
+                (titer >= miniter-1 and len(xn) < fewstars)) or (
+                len(xa) > maxstars):
                 lastiter = titer + 1
 
         # Prepare PSFs, fluxes, and skys
@@ -1111,7 +1102,7 @@ def fit_im(images, psfs, weights=None, dq=None, band_weights=None,
             resid = images[b] - hskys[b] - mskys[b]
             # we probably don't want the sizes to change very much.  hsky certainly
             # will change a bit from iteration to iteration, though.
-            sz = get_sizes(xa, ya, resid, weight=weights[b], blist=blist)
+            sz = get_sizes(xa, ya, resid, weight=weights[b], listed=listed >= 0)  # vircampype patch 10
             sz_b.append(sz)
             minsz_b.append(np.min(sz) if len(sz) else 19)
 
@@ -1236,6 +1227,12 @@ def fit_im(images, psfs, weights=None, dq=None, band_weights=None,
 
         # Final iteration: compute stats
         if titer == lastiter:
+            gone = (listed >= 0) & ~np.any(flux[:B*N].reshape(B, N) > 0, axis=0)  # vircampype patch 10
+            if np.any(gone):  # vircampype patch 10: without these, the last pass again
+                xa, ya, passno, listed = (c[~gone] for c in (xa, ya, passno, listed))  # vircampype patch 10
+                guessflux = flux[:B*N].reshape(B, N)[:, ~gone].ravel()  # vircampype patch 10
+                lastiter += 1  # vircampype patch 10
+                continue  # vircampype patch 10
             stats = compute_stats(xa-np.round(xa), ya-np.round(ya), stamps, flux)
             if dq is not None:
                 stats['flags'] = extract_im(xa, ya, dq).astype('i4')
@@ -1301,16 +1298,17 @@ def fit_im(images, psfs, weights=None, dq=None, band_weights=None,
             xcen[m] /= (dcen[m] + 1e-20); ycen[m] /= (dcen[m] + 1e-20)
         xa = np.clip(xa + xcen, -0.499, shape[0]-0.501)
         ya = np.clip(ya + ycen, -0.499, shape[1]-0.501)
+        on = listed >= 0  # vircampype patch 10
+        if np.any(on):  # vircampype patch 10: a listed star stays within maxmove px of its position in the list
+            xb, yb = (np.asarray(blist[k], dtype='f8')[listed[on]] for k in (0, 1))  # vircampype patch 10
+            shrink = maxmove / np.maximum(np.hypot(xa[on]-xb, ya[on]-yb), maxmove)  # vircampype patch 10
+            xa[on] = xb + (xa[on]-xb)*shrink  # vircampype patch 10
+            ya[on] = yb + (ya[on]-yb)*shrink  # vircampype patch 10
 
         # Flux uncertainty and pruning
         # vircampype patch 1: stamps[4] = flux * PSF, multiply by |flux| to get the flux error of the unit PSF
         fluxunc_b = np.sum(stamps[4]**2 * stamps[3]**2, axis=(2, 3))  # vircampype patch 1
         fluxunc_b = np.abs(flux[:B*N].reshape(B, N)) * (fluxunc_b + (fluxunc_b == 0)*1e-20)**(-0.5)  # vircampype patch 1
-        # for very bright stars, fluxunc_b is unreliable because the entire
-        # (small) stamp is saturated.
-        # these stars all have very bright inferred fluxes
-        # i.e., 50k saturates, so we can cut there.
-        
         guessflux_b = np.vstack([flux[b*N:(b+1)*N] for b in range(B)])
         B, N = guessflux_b.shape
 
@@ -1324,9 +1322,9 @@ def fit_im(images, psfs, weights=None, dq=None, band_weights=None,
         snr_b = guessflux_b / (fluxunc_b + 1e-20)
         snr_joint = np.sqrt(np.sum(np.clip(snr_b, 0, np.inf)**2, axis=0))          # |SNR| by construction
         bright_joint = snr_joint > threshold*3/5.
-        bright_satur = np.any(guessflux_b > 1e5, axis=0)
-        brightenough = bright_joint | bright_satur
-        isolatedenough = cull_near(xa, ya, snr_joint)
+        # the stamp of a listed star can be masked, its S/N means nothing
+        brightenough = np.where(on, np.any(guessflux_b > 0, axis=0), bright_joint)  # vircampype patch 10: upstream kept every source with a flux above 1e5, which depends on the image units
+        isolatedenough = cull_near(xa, ya, np.where(on, np.inf, snr_joint))  # vircampype patch 10
         # print("removed close:", np.sum(~isolatedenough), "removed faint:", np.sum(~brightenough & isolatedenough))
             
         keep = brightenough & isolatedenough
@@ -1348,6 +1346,7 @@ def fit_im(images, psfs, weights=None, dq=None, band_weights=None,
         
         xa, ya = xa[keep], ya[keep]
         passno = passno[keep]
+        listed = listed[keep]  # vircampype patch 10
         guessflux_b = guessflux_b[:, keep]
         guessflux = guessflux_b.ravel(order='C')
 
@@ -1374,7 +1373,7 @@ def fit_im(images, psfs, weights=None, dq=None, band_weights=None,
     stars = OrderedDict(
         [('x', xa.astype('f8')), ('y', ya.astype('f8'))] +
         [(f'flux_b{b}', flux_b[b].astype('f4')) for b in range(B)] +
-        [('passno', passno)] +
+        [('passno', passno), ('listed', listed)] +  # vircampype patch 10: listed
         [(f, stats[f]) for f in stats]
     )
 

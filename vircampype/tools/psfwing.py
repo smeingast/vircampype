@@ -40,6 +40,8 @@ from astropy.table import Table
 from astropy.wcs import WCS, FITSFixedWarning
 from scipy import ndimage
 from scipy.interpolate import PchipInterpolator
+from scipy.sparse import coo_array
+from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
 from vircampype.fits.tables.sources import MasterPhotometry2Mass
@@ -48,6 +50,7 @@ from vircampype.tools.psfinputs import (
     BANDS,
     PsfInputs,
     StackHdu,
+    catalog_positions,
     named_errors,
     read_pixels,
 )
@@ -59,7 +62,7 @@ __all__ = [
     "Wing",
     "load_wings",
     "measure_wings",
-    "saturated_stars",
+    "saturated_records",
 ]
 
 RNORM = 6.0  # radius of the unit flux (px)
@@ -80,12 +83,10 @@ N_UNSAT = 600  # unsaturated stars used at most
 R_TOTAL = 30.0  # px; the laws of the stacks agree there
 R_LIGHT = (6.4, 11.9)  # median radii of the rings used for single detectors (px)
 MIN_STARS = 15  # per detector, else dev = 0
-R_2MASS = 9.0  # 2MASS star of a saturated star, pieces of its core (px)
-# Saturated pixels farther from their 2MASS star are not that star (px). Measured: stars
-# that moved are up to 23 px away; persistence, bad columns and stars that 2MASS does not
-# have come from 47 px on, ghosts of the brightest star from 26 px on
-R_OWNER = 30.0
-R_CATALOG = 1.5  # source of the tile catalog on such pixels (px), or no star
+# Saturated pixels closer than this belong to one star (px). Measured on four tile maps (H
+# and Ks, three levels of the map): of 3,611 groups, 6 are a part of a star and 3 are two
+# stars; the numbers are the same from 7 to 10 px
+SAT_LINK = 8.0
 
 
 @dataclass(frozen=True)
@@ -101,7 +102,7 @@ class _Field:
     flux_max: np.ndarray
     flags: np.ndarray
     ellipticity: np.ndarray
-    sat: Table  # see saturated_stars
+    sat: Table  # saturated_records with MAG
 
 
 class Wing:
@@ -139,110 +140,61 @@ class Wing:
         return float((2 * np.pi * r * self(r) * 0.02).sum())
 
 
-def _center(x: np.ndarray, y: np.ndarray) -> tuple[float, float]:
-    """Center of a group of pixels: holes filled, then the mean of the pixels at least
-    half as deep inside the group as the deepest one. An arm along a spike or a ghost is
-    thinner than the core and does not count."""
-    x0, y0 = x.min(), y.min()
-    group = np.zeros((y.max() - y0 + 1, x.max() - x0 + 1), bool)
-    group[y - y0, x - x0] = True
-    depth = np.pad(ndimage.binary_fill_holes(group), 1)
-    depth = ndimage.distance_transform_edt(depth)[1:-1, 1:-1]
-    rows, columns = np.nonzero(depth >= depth.max() / 2)
-    return float(columns.mean() + x0), float(rows.mean() + y0)
-
-
-def saturated_stars(
-    satmap: np.ndarray,
-    header: fits.Header,
-    path_2mass: str,
-    column: str,
-    xy: np.ndarray,
-) -> Table:
+def saturated_records(satmap: np.ndarray) -> Table:
     """
-    Saturated stars, from the connected groups of saturated pixels.
-
-    A group belongs to the 2MASS star that gives it the most light, with a halo that falls
-    as r^-3: the pieces of a broken ring, and ghosts, go to their star. The center is that
-    of the pixels: of the group nearest to the 2MASS star and all others of the star
-    within 9 px of it. It is not the 2MASS position, stars can have moved by more than
-    20 px since then.
-
-    A group more than 30 px from its 2MASS star is a star of its own if a source of the
-    tile catalog is on it: 2MASS misses stars in the light of a very bright one. All
-    others are persistence, bad columns or ghosts and give no source. If a star has
-    several groups and there is a source on each of them, they are close stars that 2MASS
-    sees as one, and stay separate; the pieces of a ring do not all have a source.
+    Saturated stars: groups of saturated pixels that are closer than SAT_LINK to each
+    other, so that the pieces of a broken ring are one star.
 
     Parameters
     ----------
     satmap : ndarray
         Saturation map of the tile, above 0 where a pixel is saturated.
-    header : astropy.io.fits.Header
-        Header of the tile with its WCS.
-    path_2mass : str
-        2MASS master of the tile.
-    column : str
-        Magnitude in the band of the tile.
-    xy : ndarray
-        Positions x, y of the tile catalog (2, n).
 
     Returns
     -------
     Table
-        Center x, y, number npix of the saturated pixels it was measured on, and MAG, the
-        2MASS magnitude (NaN if the 2MASS star is more than 9 px from the center or is
-        more than one star).
+        One row per group, its number is the ID of the star: x, y, the mean of the pixels,
+        and R, the largest distance of one of them from there (px).
     """
+    sat = satmap > 0
+    touching, n = ndimage.label(sat, np.ones((3, 3)))
+    # the pixels where two groups are closest are at their edges
+    edge = np.argwhere(sat & ~ndimage.binary_erosion(sat))
+    a, b = touching[tuple(edge.T)][
+        cKDTree(edge).query_pairs(np.nextafter(SAT_LINK, 0), output_type="ndarray").T
+    ]
+    links = coo_array((np.ones(len(a)), (a - 1, b - 1)), shape=(n, n))
+    n, group = connected_components(links, directed=False)
+    ys, xs = np.nonzero(sat)
+    of = group[touching[ys, xs] - 1]
+    npix = np.bincount(of, minlength=n)
+    x, y = (np.bincount(of, q, minlength=n) / npix for q in (xs, ys))
+    r = np.zeros(n)
+    np.maximum.at(r, of, np.hypot(xs - x[of], ys - y[of]))
+    return Table({"x": x, "y": y, "R": r})
+
+
+def _add_magnitudes(
+    records: Table, header: fits.Header, path_2mass: str, column: str
+) -> None:
+    """MAG: ``column`` of the brightest 2MASS star closer than SAT_LINK, else NaN."""
     with named_errors(path_2mass):
         ref = fits.getdata(path_2mass, 1)
-        ra, dec, mag = (ref[c] for c in ("RAJ2000", "DEJ2000", column))
-        mag = np.asarray(mag, dtype=float)
+        ra, dec, mag = (
+            np.asarray(ref[c], float) for c in ("RAJ2000", "DEJ2000", column)
+        )
+        if not (np.isfinite(ra) & np.isfinite(dec)).all():
+            raise ValueError("star without a position")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", FITSFixedWarning)
-        rx, ry = WCS(header).all_world2pix(ra, dec, 0)
-    ok = np.isfinite(rx) & np.isfinite(ry) & np.isfinite(mag)
-    rx, ry, mag = rx[ok], ry[ok], mag[ok]
-    sat = satmap > 0
-    if sat.any() and not len(mag):
-        raise PipelineValueError(f"{path_2mass}: no star with a {column}")
-    groups, n = ndimage.label(sat, structure=np.ones((3, 3)))
-    ys, xs = np.nonzero(sat)
-    of = groups[ys, xs] - 1
-    npix = np.bincount(of, minlength=n)
-    gx, gy = (np.bincount(of, q, minlength=n) / npix for q in (xs, ys))
-    flux, star = 10 ** (-0.4 * mag), np.zeros(n, int)
-    for k in range(n):
-        r2 = np.maximum((rx - gx[k]) ** 2 + (ry - gy[k]) ** 2, 1)
-        star[k] = np.argmax(flux * r2**-1.5)
-    distance = np.full(n, np.inf)
-    np.minimum.at(distance, of, np.hypot(xs - rx[star[of]], ys - ry[star[of]]))
-    far = distance > R_OWNER
-    pixel = cKDTree(np.c_[xs, ys]).query(xy.T, distance_upper_bound=R_CATALOG)[1]
-    in_catalog = np.isin(np.arange(n), of[pixel[pixel < len(of)]])
-    # a far group is its own star, without a magnitude, or none
-    star[far] = len(mag) + np.flatnonzero(far)
-    # every piece of a star has a source: more than one star
-    pieces = np.bincount(star, minlength=len(mag) + n)
-    sources = np.bincount(star[in_catalog], minlength=len(mag) + n)
-    pair = ((pieces > 1) & (pieces == sources))[star]
-    star[pair] = len(mag) + np.flatnonzero(pair)
-    rx, ry, mag = np.r_[rx, gx], np.r_[ry, gy], np.r_[mag, np.full(n, np.nan)]
-    use = (in_catalog | ~far)[of]
-    xs, ys, of = xs[use], ys[use], of[use]
-    rows, owner = [], star[of]
-    order = np.argsort(owner, kind="stable")
-    for q in (
-        np.split(order, np.flatnonzero(np.diff(owner[order])) + 1) if len(of) else []
-    ):
-        x, y, s = xs[q], ys[q], owner[q[0]]
-        first = of[q] == of[q][np.argmin((x - rx[s]) ** 2 + (y - ry[s]) ** 2)]
-        near = cKDTree(np.c_[x, y][first]).query(np.c_[x, y])[0] <= R_2MASS
-        cx, cy = _center(x[near], y[near])
-        same = np.hypot(cx - rx[s], cy - ry[s]) <= R_2MASS
-        rows.append((cx, cy, near.sum(), mag[s] if same else np.nan))
-    names, dtype = ("x", "y", "npix", "MAG"), (float, float, int, float)
-    return Table(rows=rows or None, names=names, dtype=dtype)
+        xy = np.array(WCS(header).all_world2pix(ra, dec, 0))
+    ok = np.isfinite(xy).all(axis=0) & np.isfinite(mag)  # NaN far away from the tile
+    xy, mag = xy[:, ok], mag[ok]
+    near = cKDTree(xy.T).query_ball_point(
+        np.c_[records["x"], records["y"]], np.nextafter(SAT_LINK, 0)
+    )
+    records["MAG"] = [mag[k].min(initial=np.inf) for k in near]
+    records["MAG"][np.isinf(records["MAG"])] = np.nan
 
 
 def _read_field(inputs: PsfInputs, path_2mass: str) -> _Field:
@@ -252,14 +204,16 @@ def _read_field(inputs: PsfInputs, path_2mass: str) -> _Field:
         )
     column = MasterPhotometry2Mass.translate_passband(inputs.band)
     satmap = read_pixels(inputs.path_satmap)
+    records = saturated_records(satmap)
     with named_errors(inputs.path_catalog), fits.open(inputs.path_catalog) as f:
         cat = f[2].data
-        x, y = (np.asarray(cat[k], float) - 1 for k in ("XWIN_IMAGE", "YWIN_IMAGE"))
+        x, y = catalog_positions(cat)
         flux_max, flags, ellipticity = (
             np.array(cat[k]) for k in ("FLUX_MAX", "FLAGS", "ELLIPTICITY")
         )
     with named_errors(inputs.path_tile):
         header = fits.getheader(inputs.path_tile)
+    _add_magnitudes(records, header, path_2mass, column)
     return _Field(
         image=read_pixels(inputs.path_tile).astype("f4"),
         weight=read_pixels(inputs.path_weight).astype("f4"),
@@ -270,7 +224,7 @@ def _read_field(inputs: PsfInputs, path_2mass: str) -> _Field:
         flux_max=flux_max,
         flags=flags,
         ellipticity=ellipticity,
-        sat=saturated_stars(satmap, header, path_2mass, column, np.array([x, y])),
+        sat=records,
     )
 
 
@@ -335,8 +289,9 @@ def _measure_profiles(t: _Field) -> dict[str, np.ndarray]:
     rows: list[tuple] = []
 
     def isolated(xx: float, yy: float, faint: float, radius: float, own: float) -> bool:
+        """No saturated star brighter than ``faint``, or of unknown magnitude, near."""
         d = np.hypot(sx - xx, sy - yy)
-        return not ((d < radius) & (d > own) & (mag < faint)).any()
+        return not ((d < radius) & (d > own) & ~(mag >= faint)).any()
 
     good = np.isin(t.flags, [0, 2]) & (fmax > 0.2 * t.saturate)
     good &= (fmax < 0.75 * t.saturate) & (t.ellipticity < 0.15)
@@ -357,21 +312,21 @@ def _measure_profiles(t: _Field) -> dict[str, np.ndarray]:
             n += 1
         if n == N_UNSAT:
             break
-    for xx, yy, m, npix in zip(sx, sy, mag, np.asarray(t.sat["npix"], dtype=float)):
+    for xx, yy, m, core in zip(sx, sy, mag, np.asarray(t.sat["R"], dtype=float)):
         if not m < 11.5:
             continue
-        own = 14 + np.sqrt(npix)
+        own = 14 + core
         if isolated(xx, yy, m + 2, 260, 5):
             p = _profile(t, tree, xx, yy, HALF_NEAR, own, 0.02)
             if p is not None:
-                rows.append((1, xx, yy, m, npix, *p))
+                rows.append((1, xx, yy, m, core, *p))
         if m < 7.5 and isolated(xx, yy, m + 1.5, 420, 5):
             p = _profile(t, tree, xx, yy, HALF_FAR, own, 0.3)
             if p is not None:
-                rows.append((2, xx, yy, m, npix, *p))
+                rows.append((2, xx, yy, m, core, *p))
     if not {0, 1} <= {r[0] for r in rows}:
         raise PipelineValueError("wing law: no unsaturated or no saturated star usable")
-    keys = ("sample", "x", "y", "mag", "npix", "profile", "f6", "n6")
+    keys = ("sample", "x", "y", "mag", "R", "profile", "f6", "n6")
     return {k: np.array([r[i] for r in rows]) for i, k in enumerate(keys)}
 
 
@@ -420,9 +375,7 @@ def _iterate_law(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     prof, sample, mag = d["profile"], d["sample"], d["mag"]
     # rings that a saturated star can be used in: outside its masked core
-    usable = np.where(
-        sample[:, None] > 0, RADII[None, :] > 5 + np.sqrt(d["npix"])[:, None], True
-    )
+    usable = np.where(sample[:, None] > 0, RADII[None, :] > 5 + d["R"][:, None], True)
     # start: the brightest stars scaled by their 2MASS magnitude
     far = sample == 2
     f0 = 10 ** (-0.4 * (mag[far] - 25.0))[:, None]

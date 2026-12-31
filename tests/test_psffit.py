@@ -2,6 +2,7 @@
 
 import os
 import pickle
+import re
 import tempfile
 import time
 import unittest
@@ -12,7 +13,7 @@ from unittest import mock
 import numpy as np
 from astropy.io import fits
 from astropy.table import Table
-from astropy.wcs import WCS
+from scipy import ndimage
 
 from vircampype.external.crowdsource import crowdsource_base as cb
 from vircampype.pipeline.errors import (
@@ -116,10 +117,6 @@ class SmallTile:
         fits.HDUList(hdus).writeto(self.inputs.path_catalog)
         self.tables = tables
         write_mix(self.path_mix, self.inputs, folder, tables)
-        ra, dec = WCS(header).all_pix2world(*SATSTAR, 0)
-        self.path_2mass = self.path("T_2mass.fits")
-        cat = Table({"RAJ2000": [ra], "DEJ2000": [dec], "Hmag": [7.5]})
-        cat.write(self.path_2mass)
 
     def strip(self, x: float, y: float, flux: float) -> None:
         """A star, and data only in the first 20 columns of tile and stack."""
@@ -154,9 +151,7 @@ class SmallTile:
 
     def fit(self, n_workers: int = 1) -> TileFit:
         mix = psfmix.read_mix(self.path_mix, self.path_tile)
-        return TileFit(
-            self.inputs, self.path_background, self.path_2mass, mix, n_workers
-        )
+        return TileFit(self.inputs, self.path_background, mix, n_workers)
 
 
 class TestBlocks(unittest.TestCase):
@@ -193,7 +188,9 @@ class TestBlocks(unittest.TestCase):
         self.assertEqual(numbers, list(range(3 * 120)))  # unique on a wide tile
 
     def test_tile_smaller_than_a_window(self):
-        with self.assertRaisesRegex(PipelineValueError, "smaller than one window"):
+        with self.assertRaisesRegex(
+            PipelineValueError, "^3000 x 1423 px, needs 1424 px"
+        ):
             make_blocks((SIZE - 1, 3000))
 
 
@@ -257,10 +254,11 @@ class TestTileFit(unittest.TestCase):
         win = read_window(block)
         self.assertFalse(win.good[900:930, 200:260].any())
         i, j = round(SATSTAR[1]), round(SATSTAR[0])
-        self.assertTrue(win.sat[i, j])  # the hollow core
-        self.assertFalse(win.good[i - 2 : i + 3, j - 2 : j + 3].any())
+        self.assertTrue(win.sat[i - 2 : i + 3, j - 2 : j + 3].all())  # hollow core
+        self.assertFalse((win.good & win.sat).any())
         self.assertGreater(win.good.mean(), 0.998)
-        np.testing.assert_allclose(win.satstars[:, 0], SATSTAR, atol=0.5)
+        self.assertEqual(win.satstars.tolist(), [0])
+        np.testing.assert_allclose(win.start[:, 0], SATSTAR, atol=0.5)
         np.testing.assert_allclose(win.sigma[win.good], NOISE, rtol=0.15)
 
     def test_fit_of_a_tile(self):
@@ -325,7 +323,10 @@ class TestTileFit(unittest.TestCase):
         star = cat[np.argmin(d)]
         self.assertLess(d.min(), 0.3)
         self.assertEqual(star["STAMPSZ"], 399)
-        self.assertFalse(star["VALID"])  # its center is masked
+        self.assertFalse(star["VALID"])
+        self.assertEqual(star["SATSTAR"], 0)
+        self.assertEqual(set(cat["SATSTAR"]), {-1, 0})
+        self.assertEqual((cat["STAMPSZ"] == 399).sum(), 1)
         self.assertAlmostEqual(star["FLUX"] / 1e7, 1, delta=0.05)
 
     def test_coverage(self):
@@ -347,6 +348,7 @@ class TestTileFit(unittest.TestCase):
         def rows(x, block):
             cat = Table({"X_TILE": x, "Y_TILE": np.full(len(x), 100.0)})
             cat["BLOCK"], cat["VALID"], cat["PSF_FALLBACK"] = block.number, True, 0.0
+            cat["SATSTAR"] = -1
             for c in ("DFLUX", "DX", "DY"):
                 cat[c] = 1.0
             numbers = {"iterations": 5, "at_limit": 0}
@@ -452,8 +454,8 @@ class TestTileFit(unittest.TestCase):
         win = read_window(block)
         win.image = win.background.copy()
         win.good = win.weight > 0
-        win.sat, win.satgrown = np.zeros((2, *win.good.shape), bool)
-        win.satstars = np.zeros((2, 0))
+        win.sat = np.zeros(win.good.shape, bool)
+        win.satstars, win.start = np.zeros(0, int), np.zeros((2, 0))
         return block, win
 
     def test_window_without_a_star(self):
@@ -475,56 +477,155 @@ class TestTileFit(unittest.TestCase):
         win.image[571:630, 271:330] += flux * psf(600.2, 300.3, stampsz=59)
         return flux
 
-    def test_broken_ring_is_one_source(self):
-        """Also with a hot pixel 40 px away that no other star of 2MASS is near."""
-        tile, i, j = self.tile, round(SATSTAR[1]), round(SATSTAR[0])
-        satmap = fits.getdata(tile.inputs.path_satmap)
-        satmap[:, j] = 0  # two arcs
-        satmap[i + 40, j] = 1
-        path = tile.path("ring.satmap.fits")
-        fits.writeto(path, satmap, fits.getheader(tile.path_tile))
-        inputs = replace(tile.inputs, path_satmap=path)
+    def records(self, satmap: np.ndarray, name: str) -> TileFit:
+        """The worker state for the tile with another saturation map."""
+        tile, path = self.tile, self.tile.path(f"{name}.satmap.fits")
+        fits.writeto(path, satmap.astype("u1"), fits.getheader(tile.path_tile))
         mix = psfmix.read_mix(tile.path_mix, tile.path_tile)
-        fit = TileFit(inputs, tile.path_background, tile.path_2mass, mix, 1)
-        self.assertEqual(fit.tile.satstars.shape, (2, 1))
+        inputs = replace(tile.inputs, path_satmap=path)
+        fit = TileFit(inputs, tile.path_background, mix, 1)
         psffit._load(fit.tile)
+        return fit
+
+    def test_broken_ring_is_one_source(self):
+        """Gaps of three columns, and the core below the sky."""
+        satmap = fits.getdata(self.tile.inputs.path_satmap)
+        i, j = round(SATSTAR[1]), round(SATSTAR[0])
+        satmap[:, j - 1 : j + 2] = 0
+        fit = self.records(satmap, "ring")
+        self.assertEqual(fit.tile.records.shape, (3, 1))
         block, win = fit.blocks[0], read_window(fit.blocks[0])
-        cat = psffit.fit_window(block, win, window_psf(block, win), 1.0)[0]
+        core = np.s_[i - 1 : i + 2, j - 1 : j + 2]
+        self.assertTrue((win.image[core] < 0).all() and win.sat[core].all())
+        cat = psffit._fit_block(block, 1.0)[0]
         d = np.hypot(cat["X_TILE"] - SATSTAR[0], cat["Y_TILE"] - SATSTAR[1])
         self.assertEqual((d < 20).sum(), 1)
+        row = cat[np.argmin(d)]
         self.assertLess(d.min(), 0.3)
-        self.assertAlmostEqual(cat["FLUX"][np.argmin(d)] / 1e7, 1, delta=0.05)
+        self.assertEqual(
+            (row["SATSTAR"], row["VALID"], row["STAMPSZ"]), (0, False, 399)
+        )
+        self.assertAlmostEqual(row["FLUX"] / 1e7, 1, delta=0.05)
 
-    def test_more_sources_than_the_limit(self):
-        """Also if only one of them is left after pruning."""
+    def test_mask_is_the_disk_of_a_record(self):
+        """Also of a star with its center outside the window, and at the edge of it."""
+        y, x = np.mgrid[:60, :60]
+        records = np.array([[-3.0, 30.5, 59.0], [20.0, 30.0, 59.0], [6.0, 5.2, 0.0]])
+        satmap = np.zeros((60, 60))
+        satmap[45:50, 10], satmap[45:50, 14] = 1, 1  # and a closed ring without a disk
+        satmap[45, 10:15] = satmap[49, 10:15] = 1
+        expected = np.zeros((60, 60), bool)
+        expected[45:50, 10:15] = True
+        for a, b, c in records.T:
+            expected |= np.hypot(x - a, y - b) <= c
+        expected = ndimage.binary_dilation(expected, np.ones((3, 3)))
+        np.testing.assert_array_equal(psffit._saturated(satmap, records), expected)
+        self.assertTrue(expected[20, 4])
+        self.assertFalse(expected[20, 5])
+        self.assertTrue(expected[58, 58])
+        alone = psffit._saturated(np.zeros((60, 60)), np.zeros((3, 0)))
+        self.assertFalse(alone.any())
+
+    def test_saturate_does_not_mask(self):
+        """Good pixels may be above SATURATE of the tile."""
+        satmap = np.zeros((SIZE, SIZE))
+        win = read_window(self.records(satmap, "zero").blocks[0])
+        self.assertFalse(win.sat.any())
+        self.assertTrue((win.image[win.good] >= SATURATE).any())
+
+    def test_record_at_the_edge_of_the_tile(self):
+        satmap = np.zeros((SIZE, SIZE))
+        satmap[599:602, 0:3] = 1
+        fit = self.records(satmap, "edge")
+        self.assertEqual(fit.tile.records[:, 0].tolist(), [1, 600, np.sqrt(2)])
+        block, win = fit.blocks[0], read_window(fit.blocks[0])
+        self.assertFalse(win.good[598:603, 0:4].any())
+        psf, light = window_psf(block, win), np.zeros((SIZE + 400, SIZE + 400), "f4")
+        light[601:1000, 2:401] = 1e6 * psf(600.4, 1.3, stampsz=399)
+        win.image += light[200:-200, 200:-200]
+        with mock.patch.object(psffit, "read_window", return_value=win):
+            cat = psffit._fit_block(block, 1.0)[0]
+        (row,) = cat[cat["SATSTAR"] == 0]
+        self.assertFalse(row["VALID"])
+        self.assertAlmostEqual(row["X_TILE"], 1.3, delta=0.1)
+        self.assertAlmostEqual(row["Y_TILE"], 600.4, delta=0.1)
+        self.assertAlmostEqual(row["FLUX"] / 1e6, 1, delta=0.05)
+
+    def test_record_that_the_fits_move_across_the_edge_of_two_blocks(self):
+        """One row, of the block with the center of its pixels, whatever the two fits do;
+        a star that is not saturated has one of the block where it is, or of both."""
+        satmap = np.zeros((SIZE, SIZE))
+        satmap[100, 1022:1025] = 1  # center at 1023, in block 0
+        fit = self.records(satmap, "seam")
+        blocks = fit.blocks[:2]
+        self.assertEqual([b.cx0 for b in blocks], [0, 1024])
+
+        def rows(x, star):
+            """What fit_window returns, a source at ``x`` in block 0 and in block 1."""
+            found = []
+            for b, at in zip(blocks, x):
+                cat = full[:1].copy()
+                cat["X_TILE"], cat["Y_TILE"], cat["BLOCK"] = at, 100.0, b.number
+                cat["SATSTAR"], cat["VALID"] = star, star < 0
+                found.append((cat, *np.zeros((2, SIZE, SIZE), "f4"), dict(numbers)))
+            with mock.patch.object(psffit, "fit_window", side_effect=found):
+                result = [(b.number, psffit._fit_block(b, 1.0)) for b in blocks]
+            with mock.patch.object(fit, "run", return_value=iter(result)):
+                cat = fit.fit(1.0, blocks, self.tile.path("seam.images.fits"))
+            return list(zip(cat["BLOCK"].tolist(), cat["X_TILE"].tolist()))
+
         block, win = self.window()
         psf = window_psf(block, win)
         self.star(win, psf)
-        # two saturated stars of the list where there is nothing: pruned in the first pass
-        win.satstars = np.array([[700.0, 900.0], [300.0, 800.0]])
-        with mock.patch.object(psffit, "MAX_STARS", 3):
-            self.assertEqual(len(psffit.fit_window(block, win, psf, 1.0)[0]), 1)
-        error = "^3 sources before pruning in pass 1, more than 2$"
-        with (
-            mock.patch.object(psffit, "MAX_STARS", 2),
-            mock.patch.object(psffit.cb, "fit_once") as fit,
-            self.assertRaisesRegex(psffit.cb.MaxStarsError, error),
+        full, *_, numbers = psffit.fit_window(block, win, psf, 1.0)
+        psffit._load(fit.tile)
+        for x in (
+            (1023.7, 1023.3),
+            (1023.3, 1023.7),
+            (1025.0, 1026.0),
+            (1021.0, 1022.0),
         ):
-            psffit.fit_window(block, win, psf, 1.0)
-        fit.assert_not_called()
+            with self.subTest(x=x):
+                self.assertEqual(rows(x, 0), [(0, x[0])])
+        # a normal star that both blocks put into the other one is lost
+        self.assertEqual(rows((1023.7, 1023.3), -1), [])
+        self.assertEqual(rows((1023.3, 1023.7), -1), [(0, 1023.3)])  # one of two
+
+    def test_log_of_the_records_without_a_row(self):
+        """Saturated pixels without any light around them."""
+        satmap = np.zeros((SIZE, SIZE))
+        satmap[300:303, 500:503] = satmap[800, 90] = 1
+        fit = self.records(satmap, "lost")
+        block, win = fit.blocks[0], read_window(fit.blocks[0])
+        win.image = win.background.copy()
+        win.image[290:313, 490:513] -= 20  # a hole
+        win.image[797:804, 87:94] += 20
+        with mock.patch.object(psffit, "read_window", return_value=win):
+            result = psffit._fit_block(block, 1.0)
+        self.assertEqual(result[0]["SATSTAR"].max(), 1)
+        self.assertNotIn(0, result[0]["SATSTAR"])
+        with (
+            mock.patch.object(fit, "run", return_value=iter([(0, result)])),
+            self.assertLogs("vircampype.tools.psffit", "INFO") as logs,
+        ):
+            fit.fit(1.0, [block], self.tile.path("lost.images.fits"))
+        self.assertIn("1 saturated stars; 1 without a row", logs.output[-1])
+        self.assertIn("(501, 301)", logs.output[-1])
 
     def test_more_memory_than_the_limit(self):
-        """Few sources with large stamps: an error before anything is allocated."""
+        """An error before anything is allocated, also if only one source is left after
+        pruning. Many sources and large stamps count together."""
         block, win = self.window()
         psf = window_psf(block, win)
         self.star(win, psf)
-        win.satstars = np.array([[700.0, 900.0], [300.0, 800.0]])
-        need = 60 * (2 * 399**2 + 19**2)
-        with mock.patch.object(psffit, "MAX_STAMP_BYTES", need):
-            self.assertEqual(len(psffit.fit_window(block, win, psf, 1.0)[0]), 1)
-        error = "of 3 sources, 2 of them with 399 px, need 0.0 GB, more than 0.0"
+        # two saturated stars where there is nothing
+        win.satstars, win.start = np.arange(2), np.array([[700, 900], [300, 800.0]])
+        need = 1.8e9 + 68 * (2 * 399**2 + 19**2) + 3 * 0.11e6
+        with mock.patch.object(psffit, "MAX_BYTES", need):
+            psffit.fit_window(block, win, psf, 1.0)
+        error = "^3 sources, 2 of them saturated stars with stamps of 399 px, need about 1.8 GB"
         with (
-            mock.patch.object(psffit, "MAX_STAMP_BYTES", need - 1),
+            mock.patch.object(psffit, "MAX_BYTES", need - 1),
             mock.patch.object(psffit.cb, "build_psf_list") as stamps,
             self.assertRaisesRegex(PipelineError, error),
         ):
@@ -577,26 +678,32 @@ class TestTileFit(unittest.TestCase):
         self.assertAlmostEqual(row["FLUX"] / star, 1, delta=0.03)
 
     def test_wings_measured_to_a_smaller_radius(self):
-        """Also in a kept file that is used again: a warning, below 30 px an error."""
+        """Also in a kept file that is used again: a warning if a stamp of 399 px needs
+        more than the table of the tile has, below 30 px an error."""
         tile, path = self.tile, self.tile.path("short.psfmix.fits")
-        for radius in (150.0, 120.0, 27.0):
+        logger = "vircampype.tools.psffit"
+        for last, radius in ((202.0, 215.0), (180.0, 190.0), (20.0, 27.0)):
+            r = np.geomspace(4, last, 20)
+            law = Table({"R": r, "S": 2e-4 * (r / 6) ** -3})
             with fits.open(tile.path_mix) as f:
                 f["SCALE"].header["PSFWINGR"] = radius
+                f["TILE_LAW"].data = fits.BinTableHDU(law).data
                 f.writeto(path, checksum=True, overwrite=True)
             if radius < 30:
                 with self.assertRaisesRegex(PipelineValueError, "short.* to 27 px"):
                     psfmix.read_mix(path, tile.path_tile)
                 continue
+            args = tile.inputs, tile.path_background
             mix = psfmix.read_mix(path, tile.path_tile)
-            args = (tile.inputs, tile.path_background, tile.path_2mass, mix, 1)
-            logger = "vircampype.tools.psffit"
-            if radius < 150:
+            if last < 199:
                 with self.assertLogs(logger, "WARNING") as logs:
-                    TileFit(*args)
-                self.assertRegex(logs.output[0], "short.* to 120 px, extrapolated")
+                    TileFit(*args, mix, 1)
+                self.assertRegex(
+                    logs.output[0], "short.* to 180 px, extrapolated to 199"
+                )
             else:
                 with self.assertNoLogs(logger, "WARNING"):
-                    TileFit(*args)
+                    TileFit(*args, mix, 1)
 
     def test_inputs_are_named(self):
         tile = self.tile
@@ -606,7 +713,16 @@ class TestTileFit(unittest.TestCase):
             f[0].header["FWHMPIX"] = 0.0
             f.writeto(path)
         with self.assertRaisesRegex(PipelineValueError, "bad.background.fits: FWHMPIX"):
-            TileFit(tile.inputs, path, tile.path_2mass, mix, 1)
+            TileFit(tile.inputs, path, mix, 1)
+        path = tile.path("bad.full.fits.tab")
+        with fits.open(tile.inputs.path_catalog) as f:
+            f[2].data["XWIN_IMAGE"][5] = np.nan
+            f.writeto(path)
+        inputs = replace(tile.inputs, path_catalog=path)
+        with self.assertRaisesRegex(
+            PipelineValueError, "bad.full.fits.tab: 1 sources without a position"
+        ):
+            TileFit(inputs, tile.path_background, mix, 1)
         with self.assertRaisesRegex(PipelineValueError, "PSFWINGR"):
             other = tile.path("bad.psfmix.fits")
             with fits.open(tile.path_mix) as f:
@@ -659,8 +775,11 @@ class TestTileFit(unittest.TestCase):
             fits.writeto(path, satmap, fits.getheader(tile.path_tile))
             inputs = replace(tile.inputs, path_satmap=path)
             mix = psfmix.read_mix(tile.path_mix, tile.path_tile)
-            args = (inputs, tile.path_background, tile.path_2mass, mix, 1)
-            with TileFit(*args) as fit:
+            args = (inputs, tile.path_background, mix, 1)
+            fit = TileFit(*args)
+            # one star in L shape: its disk would mask the first core too
+            fit.tile = replace(fit.tile, records=np.zeros((3, 0)))
+            with fit:
                 if expected:
                     k_sigma, blocks = fit.noise()
                     self.assertAlmostEqual(k_sigma, 1, delta=0.1)
@@ -736,22 +855,48 @@ class TestShapes(unittest.TestCase):
 class TestStampSizes(unittest.TestCase):
     def test_function_is_restored_after_an_error(self):
         before = cb.get_sizes
-        peak, large = np.zeros((40, 40)), np.zeros((40, 40), bool)
         with self.assertRaises(ZeroDivisionError):
-            with psffit.stamp_sizes(peak, large, None):
+            with psffit.stamp_sizes(np.zeros((40, 40))):
                 self.assertIsNot(cb.get_sizes, before)
                 raise ZeroDivisionError
         self.assertIs(cb.get_sizes, before)
 
+    def test_estimate_of_the_memory(self):
+        """Not below a measured peak (GB); many small and many large stamps together."""
+
+        def estimate(small: int, large: int) -> float:
+            n = small + large
+            with (
+                mock.patch.object(psffit, "MAX_BYTES", 0),
+                psffit.stamp_sizes(np.zeros((9, 9))),
+                self.assertRaisesRegex(PipelineError, "need about") as caught,
+            ):
+                cb.get_sizes(
+                    np.zeros(n), np.zeros(n), None, listed=np.arange(n) < large
+                )
+            return float(re.search(r"about ([\d.]+) GB", str(caught.exception))[1])
+
+        for small, large, measured in (
+            (1000, 0, 1.6),
+            (2600, 18, 2.3),
+            (45_200, 0, 7.4),
+            (71_400, 0, 7.8),
+            (32_000, 146, 7.0),
+            (0, 919, 11.0),
+        ):
+            with self.subTest(small=small, large=large):
+                self.assertGreaterEqual(estimate(small, large), measured)
+        self.assertLess(estimate(80_000, 0), psffit.MAX_BYTES / 1e9)
+        self.assertLess(estimate(0, 919), psffit.MAX_BYTES / 1e9)
+        self.assertGreater(estimate(79_239, 761), 19)
+
     def test_stamp_sizes(self):
-        peak, large = np.zeros((60, 60)), np.zeros((60, 60), bool)
-        peak[10, 20], large[30, 30] = 101, True
+        peak = np.zeros((60, 60))
+        peak[10, 20], peak[30, 30] = 101, 1e6
         x, y = np.array([10.2, 20.0, 30.0, 50.0]), np.array([19.8, 10.0, 30.0, 50.0])
-        blist = [np.array([53.0, 24.9]), np.array([54.0, 10.0]), np.zeros(2)]
-        with psffit.stamp_sizes(peak, large, blist) as last:
-            sizes = cb.get_sizes(x, y, None)
-        # 5 px from the listed star is too far, 4.9 px is not
-        self.assertEqual(sizes.tolist(), [59, 399, 399, 19])
+        with psffit.stamp_sizes(peak) as last:
+            sizes = cb.get_sizes(x, y, None, listed=np.array([0, 0, 0, 1], bool))
+        self.assertEqual(sizes.tolist(), [59, 19, 59, 399])
         self.assertIs(last[0], sizes)
 
 

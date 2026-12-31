@@ -144,40 +144,15 @@ class TestPatches(unittest.TestCase):
         psf = SimpleNamespace(detection=GaussPSF())
         self.assertEqual(self.peaks(ones, psf), self.peaks(ones))
 
-    def test_patches_4_and_5_limit_and_history(self):
+    def test_patch_5_history(self):
         image = scene().astype("f4")
         with contextlib.redirect_stdout(io.StringIO()):
             result = cb.fit_im(image, GaussPSF())
-            with self.assertRaisesRegex(cb.MaxStarsError, "in pass 1, more than 9"):
-                cb.fit_im(image, GaussPSF(), maxstars=9)
             many = cb.fit_im(image, GaussPSF(), fewstars=0, maxiter=5)["iter_history"]
         history = result["iter_history"]
         self.assertEqual(set(history[0]), {"titer", "xn", "yn", "converged"})
         self.assertEqual([h["converged"] for h in history], [True] * 4)
         self.assertEqual([h["converged"] for h in many], [False] * 5)
-
-    def test_patch_4_limit_crossed_in_a_later_pass(self):
-        """The companion 3 px from a star is a peak only when the star is subtracted."""
-        image, psf = np.random.default_rng(1).normal(size=(200, 200)), GaussPSF()
-        for x, y, flux in ((100, 100, 1e4), (100, 103, 3e3), (50, 50, 1e4)):
-            image[x - 9 : x + 10, y - 9 : y + 10] += flux * psf(x, y, stampsz=19)
-        image = image.astype("f4")
-        with contextlib.redirect_stdout(io.StringIO()):
-            result = cb.fit_im(image, psf, threshold=20)
-            found = np.cumsum([len(h["xn"]) for h in result["iter_history"]])
-            self.assertEqual((found[0], found[-1], len(result["stars"])), (2, 3, 3))
-            last = 1 + int(np.argmax(found == 3))
-            self.assertEqual(
-                len(cb.fit_im(image, psf, threshold=20, maxstars=3)["stars"]), 3
-            )
-            with (
-                mock.patch.object(cb, "fit_once", wraps=cb.fit_once) as fit,
-                self.assertRaisesRegex(
-                    cb.MaxStarsError, f"3 sources .* in pass {last}, more than 2"
-                ),
-            ):
-                cb.fit_im(image, psf, threshold=20, maxstars=2)
-        self.assertEqual(fit.call_count, last - 1)
 
     def test_patch_7_no_pixels_for_the_sky(self):
         image, weight = np.full((100, 100), 5.0, "f4"), np.zeros((100, 100), "f4")
@@ -187,50 +162,109 @@ class TestPatches(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no bin of 20 px has 20 good pixels"):
             cb.sky_im(image, weight)
 
-    def test_patch_6_listed_star(self):
-        """A star with a masked core comes from the list only, not from a peak on a masked
-        pixel, and is fitted at its center."""
+    def masked_star(self, start, scale=1.0, core=10, **kwargs) -> tuple:
+        """(result, center of the star): a star of 1e6 with a masked core that reads low,
+        between three normal ones, listed at ``start``; all in units of ``scale``."""
         psf, center = GaussPSF(4.0), (93.3, 87.6)  # along the first axis, the second
         image = np.random.default_rng(1).normal(size=(200, 200))
-        stamp = np.s_[93 - 74 : 93 + 75, 88 - 74 : 88 + 75]
-        image[stamp] += 1e6 * psf(*center, stampsz=149)
+        for (x, y), flux in ((center, 1e6), ((30, 40), 3e3), ((150, 30), 3e3)):
+            i, j = np.arange(200) - x, np.arange(200) - y
+            r2 = i[:, None] ** 2 + j[None, :] ** 2
+            image += flux * np.exp(-r2 / 2 / 16) / (2 * np.pi * 16)
         r = np.hypot(*(np.mgrid[:200, :200] - np.array(center)[:, None, None]))
-        weight = (r > 10).astype("f4")
+        weight = (r > core).astype("f4")
         image[r < 9] = -500
-        listed = [np.array([95.0]), np.array([86.5]), np.zeros(1)]
+        listed = [np.array([start[0]]), np.array([start[1]])]
         with contextlib.redirect_stdout(io.StringIO()):
-            result = cb.fit_im(image.astype("f4"), psf, weight, blist=listed)
-        self.assertEqual([len(h["xn"]) for h in result["iter_history"]], [0] * 4)
+            result = cb.fit_im(
+                (image * scale).astype("f4"),
+                psf,
+                (weight / scale).astype("f4"),
+                blist=listed,
+                **kwargs,
+            )
+        return result, center
+
+    def test_patches_6_and_10_listed_star(self):
+        """A star with a masked core comes from the list only, not from a peak on a masked
+        pixel, and is fitted at its center."""
+        result, center = self.masked_star((95.0, 86.5))
+        new = [len(h["xn"]) for h in result["iter_history"]]
+        self.assertEqual(new, [2, 0, 0, 0])
         stars = result["stars"]
-        d = np.hypot(stars["x"] - center[0], stars["y"] - center[1])
-        self.assertEqual((d < 12).sum(), 1)
-        star = stars[np.argmin(d)]
-        self.assertLess(d.min(), 0.05)
+        self.assertEqual(sorted(stars["listed"]), [-1, -1, 0])
+        (star,) = stars[stars["listed"] == 0]
+        self.assertLess(np.hypot(star["x"] - center[0], star["y"] - center[1]), 0.05)
         self.assertAlmostEqual(star["flux"] / 1e6, 1, delta=0.03)
 
-    def test_patch_6_listed_star_replaces_a_good_peak(self):
-        """A peak on good pixels within 5 px of a listed star is not a second source."""
+    def test_patch_10_listed_star_does_not_go_far(self):
+        start = np.array([97.3, 90.6])  # 5 px from the star
+        for limit in (3.0, 1.0):
+            result, center = self.masked_star(start, maxmove=limit)
+            (star,) = result["stars"][result["stars"]["listed"] == 0]
+            moved = np.array([star["x"], star["y"]]) - start
+            self.assertAlmostEqual(np.hypot(*moved), limit, places=4)
+            expected = (np.array(center) - start) * limit / 5
+            np.testing.assert_allclose(moved, expected, atol=0.1)
+
+    def test_patch_10_listed_star_does_not_depend_on_image_units(self):
+        """All of its 19 px stamp is masked, so it has no S/N."""
+        one, small = (
+            self.masked_star((95.0, 86.5), s, core=14)[0]["stars"] for s in (1, 0.005)
+        )
+        np.testing.assert_array_equal(one["listed"], small["listed"])
+        self.assertIn(0, small["listed"])
+        np.testing.assert_allclose(small["flux"] / 0.005, one["flux"], rtol=1e-3)
+
+    def test_patch_10_no_positive_flux_in_the_last_pass(self):
+        """The star goes, and the pass is done again: no negative light in the model."""
+        original, calls = cb.fit_once, []
+
+        def fit_once(ims, x, y, *args, **kwargs):
+            calls.append(len(x))
+            (flux, *rest), model, sky = original(ims, x, y, *args, **kwargs)
+            if len(calls) == 5:
+                flux[-1] = -1e6  # the star of the list comes last
+            return (flux, *rest), model, sky
+
+        with mock.patch.object(cb, "fit_once", fit_once):
+            result, center = self.masked_star((95.0, 86.5))
+        self.assertEqual(calls, [3] * 5 + [2])
+        self.assertEqual(result["stars"]["listed"].tolist(), [-1, -1])
+        light = result["model"][0] - result["sky"][0]
+        self.assertEqual(light[round(center[0]), round(center[1])], 0)
+        self.assertGreater(light.max(), 10)
+
+    def test_patch_10_listed_star_is_known_by_its_row(self):
+        """Not by its position: the peak 3 px from a listed star is another source. A
+        listed star wins against any source within 1 px, and its flux must be positive."""
         image = np.random.default_rng(1).normal(size=(200, 200))
-        psf = GaussPSF()
-        for x, y in ((100, 100), (100, 107)):
-            image[x - 9 : x + 10, y - 9 : y + 10] += 1e4 * psf(x, y, stampsz=19)
-        listed = [np.array([99.25]), np.array([99.5]), np.zeros(1)]
+        image[50 - 9 : 50 + 10, 50 - 9 : 50 + 10] += 1e4 * GaussPSF()(
+            50, 50, stampsz=19
+        )
+        image[150, 150] = -100
+        listed = [np.array([100.4, 150.0, 50.0]), np.array([100.3, 150.0, 53.0])]
+        image[96:105, 96:105] += 5  # faint light at the first of the list
+        sizes = []
+
+        def get_sizes(x, y, imbs, listed, **_):
+            sizes.append((x.tolist(), listed.tolist()))
+            return np.where(listed, 59, 19)
+
         with (
             contextlib.redirect_stdout(io.StringIO()),
-            mock.patch.object(cb, "get_sizes", wraps=cb.get_sizes) as sizes,
+            mock.patch.object(cb, "get_sizes", get_sizes),
+            mock.patch.object(cb, "cull_near", wraps=cb.cull_near) as cull,
         ):
-            result = cb.fit_im(image.astype("f4"), psf, blist=listed)
-        peaks = result["iter_history"][0]
-        self.assertIn((100, 100), set(zip(peaks["xn"], peaks["yn"])))
-        x, y = sizes.call_args_list[0].args[:2]  # sources of the first pass
-        near = np.hypot(x - 100, y - 100) < 12
-        self.assertEqual(
-            sorted(zip(x[near].tolist(), y[near].tolist())), [(99.25, 99.5), (100, 107)]
-        )
-        stars = result["stars"]
-        d = np.hypot(stars["x"] - 100, stars["y"] - 100)
-        self.assertEqual((d < 5).sum(), 1)
-        self.assertLess(d.min(), 0.05)
+            stars = cb.fit_im(image.astype("f4"), GaussPSF(), blist=listed)["stars"]
+        x, on = sizes[0]
+        self.assertEqual(x[-3:], np.float32(listed[0]).tolist())
+        self.assertEqual(on, [False] * (len(x) - 3) + [True] * 3)
+        self.assertEqual(np.isinf(cull.call_args_list[0].args[2]).tolist(), on)
+        self.assertIn(0, stars["listed"])
+        self.assertNotIn(1, stars["listed"])  # a hole
+        near = np.hypot(stars["x"] - 50, stars["y"] - 50) < 1
+        self.assertEqual(stars["listed"][near].tolist(), [-1])
 
     def test_patch_8_sky_of_a_gradient(self):
         """Bins of 20 px, of 25 px and of both 20 and 21 px."""
@@ -245,7 +279,7 @@ class TestPatches(unittest.TestCase):
         """A listed star where there is a hole: it goes, and its model with it."""
         image = np.random.default_rng(1).normal(size=(200, 200))
         image[95:106, 95:106] -= 100
-        listed = [np.array([100.0]), np.array([100.0]), np.zeros(1)]
+        listed = [np.array([100.0]), np.array([100.0])]
         with contextlib.redirect_stdout(io.StringIO()):
             result = cb.fit_im(
                 image.astype("f4"), GaussPSF(), blist=listed, threshold=20
