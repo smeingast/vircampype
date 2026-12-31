@@ -236,14 +236,28 @@ class TestModelEvaluation(unittest.TestCase):
         # plane k is the constant k + 1: model = sum_k (k + 1) * term_k
         planes = np.stack([np.full((5, 5), k + 1.0) for k in range(6)])
         h = model_hdu(planes)
-        stamp = pm.psf_model_at(h.header, planes, 150.0, 120.0)  # xp = 1, yp = 1
-        self.assertAlmostEqual(stamp[0, 0], sum(range(1, 7)))
-        stamp = pm.psf_model_at(h.header, planes, 250.0, 40.0)  # xp = 2, yp = 0
-        self.assertAlmostEqual(stamp[0, 0], 1 + 2 * 2 + 3 * 4)
-        stamp = pm.psf_model_at(h.header, planes, 50.0, 200.0)  # xp = 0, yp = 2
-        self.assertAlmostEqual(stamp[0, 0], 1 + 4 * 2 + 6 * 4)
+        stamp = pm.psf_model_at(h.header, planes, 100.0, 80.0)  # xp = yp = 0.5
+        self.assertAlmostEqual(
+            stamp[0, 0], 1 + 0.5 * 2 + 0.25 * 3 + 0.5 * 4 + 0.25 * 5 + 0.25 * 6
+        )
+        stamp = pm.psf_model_at(h.header, planes, 75.0, 40.0)  # xp = 0.25, yp = 0
+        self.assertAlmostEqual(stamp[0, 0], 1 + 0.25 * 2 + 0.0625 * 3)
+        stamp = pm.psf_model_at(h.header, planes, 50.0, 20.0)  # xp = 0, yp = -0.25
+        self.assertAlmostEqual(stamp[0, 0], 1 - 0.25 * 4 + 0.0625 * 6)
         with self.assertRaises(PipelineValueError):
             pm.psf_model_at(h.header, planes[:5], 1.0, 1.0)
+
+    def test_no_extrapolation(self):
+        """The PSF stars are at x = 0-100, y = 0-80."""
+        rng = np.random.default_rng(3)
+        planes = rng.normal(size=(6, 9, 9))
+        h = model_hdu(planes).header
+        for (x, y), nearest in (
+            ((170.0, 30.0), (100.0, 30.0)),
+            ((-20.0, 95.0), (0.0, 80.0)),
+        ):
+            stamps = (pm.psf_model_at(h, planes, *q) for q in ((x, y), nearest))
+            np.testing.assert_array_equal(*stamps)
 
     def test_many_positions_in_one_call(self):
         rng = np.random.default_rng(4)
