@@ -351,8 +351,9 @@ With `build_psf_photometry: true` the tile gets a second source list, made by fi
 time ([crowdsource](https://github.com/schlafly/crowdsource), a fixed version with a few small changes is part of the
 package). The products of SExtractor (SX) stay as they are. The fit runs in `n_jobs_psf` processes. Each takes 1-2 GB,
 and more in crowded fields: 7 GB for a window (1424 x 1424 px) with 32,000 sources and 146 of the largest stamps, those
-of saturated stars. A window with more than 80,000 sources, or with more than about 900 of the largest stamps, could need
-13 GB and stops the run with an error that names it.
+of saturated stars. A window with more than 80,000 sources, or with more than about 900 of the largest stamps, stops the
+run with an error that names it. Each of these two limits is an estimate for about 13 GB per process, not a guarantee: a
+window close to both needs more.
 
 | File | Content |
 |---|---|

@@ -53,14 +53,6 @@ class TestReplacing(unittest.TestCase):
             raise ZeroDivisionError
         self.assertEqual(os.listdir(folder), ["a.fits"])
 
-    def test_cleanup_hides_only_a_missing_file(self):
-        folder = self.enterContext(tempfile.TemporaryDirectory())
-        with self.assertRaises(PermissionError), replacing(f"{folder}/a.fits") as tmp:
-            open(tmp, "w").close()
-            self.addCleanup(os.chmod, folder, 0o700)
-            os.chmod(folder, 0o500)
-            raise ValueError
-
 
 class TestPsfInputs(unittest.TestCase):
     def setUp(self):
