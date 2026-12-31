@@ -1040,9 +1040,11 @@ def plot_astrometry(
     pull = diff / np.sqrt(errors**2 + errors_gaia**2 + (errors_pm * years) ** 2)
 
     # the same sources in the SX list
-    sx = sources[np.asarray(fitted["SX_ROW"])[row]]
-    both = (np.asarray(catalog["SX_MATCH"])[row] == 1) & np.asarray(sx["CLEAN"])
-    there = SkyCoord(sx["RA"][both], sx["DEC"][both], unit="deg")
+    both = np.flatnonzero(np.asarray(catalog["SX_MATCH"])[row] == 1)
+    sx = sources[np.asarray(fitted["SX_ROW"])[row[both]]]
+    clean = np.asarray(sx["CLEAN"], bool)
+    both, sx = both[clean], sx[clean]
+    there = SkyCoord(sx["RA"], sx["DEC"], unit="deg")
     here = SkyCoord(ra[row[both]], dec[row[both]], unit="deg")
     shift = [v.to_value("mas") for v in there.spherical_offsets_to(here)]
     diff_sx = diff[:, both] - shift
@@ -1070,7 +1072,7 @@ def plot_astrometry(
         low.plot(x, width, color=color, lw=1, ls="--", label=f"SExtractor, {name}")
         width = binned_median_sigma(mag, in_errors, edges, MIN_SOURCES)[2]
         right.plot(x, width, label=name, **kw)
-    for ax, n in ((top, len(row)), (low, both.sum()), (right, len(row))):
+    for ax, n in ((top, len(row)), (low, len(both)), (right, len(row))):
         _note_if_empty(ax, n)
     top.axhline(0, color=INK, lw=0.8, zorder=0)
     top.set_ylabel("PSF $-$ Gaia (mas)")

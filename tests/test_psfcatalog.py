@@ -260,9 +260,37 @@ class TestCatalog(unittest.TestCase):
         none = replace(ref, bright_sky=ref.bright_sky[:0], bright_mag=mag[:0])
         halo = halo_level("T", rows, header, none, 25.0, files.wings)
         self.assertFalse(halo.any())
+        lost = SkyCoord(np.append(ra, np.nan), np.append(dec, np.nan), unit="deg")
+        lost = replace(ref, bright_sky=lost, bright_mag=np.append(mag, 5.0))
+        with self.assertRaisesRegex(PipelineValueError, "^T: 1 bright 2MASS stars"):
+            halo_level("T", rows, header, lost, 25.0, files.wings)
         del header["BACKSIG"]
         with self.assertRaisesRegex(PipelineValueError, "^T: BACKSIG missing"):
             halo_level("T", rows, header, ref, 25.0, files.wings)
+
+    def test_halo_of_a_law_that_rises(self):
+        """The farther and fainter star can have the brighter halo."""
+        files, r = self.files, np.array([4.0, 10, 20, 40, 60, 100])
+        wing = Wing(r, np.array([1e-2, 1e-4, 1e-4, 1e-3, 1e-4, 1e-5]))
+        ra, dec = files.wcs.all_pix2world([100.0, 150.0], [200.0, 200.0], 0)
+        ref = replace(
+            files.reference,
+            bright_sky=SkyCoord(ra, dec, unit="deg"),
+            bright_mag=np.array([10.0, 10.5]),
+        )
+        rows = Table({"X_TILE": [110.0], "Y_TILE": [200.0]})
+        header = fits.getheader(files.inputs.path_tile)
+        halo = halo_level("T", rows, header, ref, 25.0, {1: wing})
+        np.testing.assert_allclose(halo, [10 ** (0.4 * 14.5) * 1e-3 / 5], rtol=1e-6)
+
+    def test_no_sextractor_source(self):
+        files, rows = self.files, self.files.fitted()
+        files.sx = files.sx[:0]
+        rows["SX_ROW"], rows["SX_MATCH"] = -1, np.int16(0)
+        t = files.build(rows)
+        self.assertEqual(t["SX_ID"].tolist(), [""] * 7)
+        for c in ("SX_SEP", "SX_MAGTOT"):
+            self.assertTrue(np.isnan(t[c]).all(), c)
 
     def test_quality_flag(self):
         """The first that applies of X, H, E and the grades of the SExtractor list."""
@@ -280,7 +308,8 @@ class TestCatalog(unittest.TestCase):
         self.assertEqual(flag.tolist(), ["X"] * 4)
 
     def test_rows_without_an_epoch_or_exposure_time(self):
-        """A good flux where no statistics image has data is not usable."""
+        """A good flux without a finite epoch and a finite positive exposure time is not
+        usable."""
         files, rows = self.files, self.files.fitted()
         rows["X_TILE"][0] = 380.0  # no exposures there
         rows["RA"], rows["DEC"] = files.wcs.all_pix2world(
@@ -295,6 +324,9 @@ class TestCatalog(unittest.TestCase):
         self.assertTrue(np.isfinite(t["MAG"][:3]).all())
         self.assertTrue(np.isnan(t["MJD"][:2]).all())
         self.assertEqual(t["EXPTIME"][[0, 2]].tolist(), [0, 0])
+        with fits.open(f"{files.base}.exptime.fits", mode="update") as f:
+            f[0].data[i, j] = np.inf
+        self.assertEqual(files.build(rows)["QFLG"].tolist(), ["X"] * 5 + ["E", "H"])
         # the three images must be on one grid
         with fits.open(f"{files.base}.exptime.fits", mode="update") as f:
             f[0].header["CRPIX1"] += 1

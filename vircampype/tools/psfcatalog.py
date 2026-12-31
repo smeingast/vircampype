@@ -309,21 +309,23 @@ def halo_level(
         Zero point of the PSF fluxes.
     wings : dict[int, Wing]
         Wing laws of the stacks (``PsfMix.wings``). S is their geometric mean, constant
-        inside R_NEAR.
+        inside R_NEAR. It stands for the law of the tile, which the kept file does not
+        hold inside R_TOTAL.
     """
     x, y = (np.asarray(rows[c], float) for c in ("X_TILE", "Y_TILE"))
-    level, nearest = np.zeros(len(x)), np.full(len(x), np.inf)
     sky, noise = reference.bright_sky, positive_card(header, "BACKSIG", name)
     xs, ys = _wcs(header).all_world2pix(sky.ra.deg, sky.dec.deg, 0)
-    flux = 10 ** (-0.4 * (reference.bright_mag - zp))
-    # S falls with r: a star counts only where no brighter one is nearer
-    for k in np.argsort(-flux):
-        r = np.hypot(x - xs[k], y - ys[k])
-        i = np.flatnonzero(r < nearest)
-        nearest[i] = r[i]
-        at = np.maximum(r[i], R_NEAR)
-        law = np.exp(np.mean([np.log(w(at)) for w in wings.values()], axis=0))
-        level[i] = np.maximum(level[i], flux[k] * law / noise)
+    lost = ~(np.isfinite(xs) & np.isfinite(ys))
+    if lost.any():
+        raise PipelineValueError(
+            f"{name}: {lost.sum()} bright 2MASS stars without a position on the grid of "
+            f"the tile"
+        )
+    flux, level = 10 ** (-0.4 * (reference.bright_mag - zp)), np.zeros(len(x))
+    for a, b, f in zip(xs, ys, flux):
+        r = np.maximum(np.hypot(x - a, y - b), R_NEAR)
+        law = np.exp(np.mean([np.log(w(r)) for w in wings.values()], axis=0))
+        level = np.maximum(level, f * law / noise)
     return level
 
 
@@ -410,7 +412,8 @@ def build_catalog(
     # usable: with a flux on good pixels, and covered by the statistics images
     out["MJD"], exptime = _epochs(inputs, ra, dec)
     out["EXPTIME"] = exptime.astype("f4")
-    usable = np.asarray(rows["VALID"], bool) & np.isfinite(out["MJD"]) & (exptime > 0)
+    covered = np.isfinite(out["MJD"]) & np.isfinite(exptime) & (exptime > 0)
+    usable = np.asarray(rows["VALID"], bool) & covered
 
     header = fits.getheader(inputs.path_tile)
     limits = _astrometric_floor(cat, stats, ra, dec, f"{path_ctab}.stats")
@@ -440,13 +443,15 @@ def build_catalog(
 
     row = np.asarray(rows["SX_ROW"])
     has = row >= 0
-    out["SX_ID"] = np.where(has, np.asarray(sx["SX_ID"])[row], "")
+    of = sx[row[has]]
+    out["SX_ID"] = np.zeros(len(out), dtype=np.asarray(sx["SX_ID"]).dtype)
+    out["SX_ID"][has] = of["SX_ID"]
     out["SX_MATCH"] = np.asarray(rows["SX_MATCH"], "i2")
-    there = (np.radians(np.asarray(sx[c])[row]) for c in ("RA", "DEC"))
-    sep = angular_separation(np.radians(ra), np.radians(dec), *there)
-    out["SX_SEP"] = np.where(has, np.degrees(sep) * 3600, np.nan).astype("f4")
-    total = np.asarray(sx["MAG_TOTAL"])[row]
-    out["SX_MAGTOT"] = np.where(has, total, np.nan).astype("f4")
+    here, there = (ra[has], dec[has]), (np.asarray(of[c]) for c in ("RA", "DEC"))
+    sep = angular_separation(*(np.radians(v) for v in (*here, *there)))
+    out["SX_SEP"] = out["SX_MAGTOT"] = np.full(len(out), np.nan, "f4")
+    out["SX_SEP"][has] = np.degrees(sep) * 3600
+    out["SX_MAGTOT"][has] = of["MAG_TOTAL"]
     out["SUPPORT"] = np.asarray(rows["SUPPORT"], "f4")
     measured = out["SUPPORT"] > 0  # else crowdsource writes 0
     for c in STATISTICS:

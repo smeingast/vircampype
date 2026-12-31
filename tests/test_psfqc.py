@@ -367,6 +367,13 @@ class TestNewPlots(unittest.TestCase):
             )
         self.assertEqual(self.texts([top, low, right]), ["100 stars"])
 
+    def test_astrometry_without_sextractor_sources(self):
+        self.catalog["SX_MATCH"], self.fitted["SX_ROW"] = 0, -1
+        none = psfqc.read_sources(self.path("T.sources.fits"))[:0]
+        with mock.patch.object(psfqc, "read_sources", return_value=none):
+            axes = self.plot("astrometry")
+        self.assertEqual(self.texts(axes), ["too few sources (0)", "100 stars"])
+
     def test_astrometry_epoch(self):
         """The error of the proper motion counts from the epoch of the Gaia errors."""
         errors_pm = self.gaia[2]
