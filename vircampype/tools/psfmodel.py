@@ -4,15 +4,14 @@ For every detector of every stack: SExtractor (preset ``psf_stars``) finds the s
 and the background, ``select_psf_stars`` picks unsaturated stars on the stellar FWHM
 locus, their 25 x 25 px cutouts (background subtracted, no pixel masked) replace the
 SExtractor VIGNET, and PSFEx (preset ``stack_psf``) builds one pixel model per detector
-(0.5 px sampling, PSFVAR degree 2). What these models leave of the brightest stars is
-added to them (``correct_psf_residuals``), for all detectors in the same way. One PSFEx
-file per stack holds the 16 detector models, in the extension order of the stack.
+(0.5 px sampling, PSFVAR degree 2). In sharp images these models ring around the core,
+which ``correct_psf_residuals`` removes with the residuals of the bright stars. One
+PSFEx file per stack holds the 16 detector models, in the extension order of the stack.
 
-A detector with fewer than ``MIN_STARS`` selected or accepted stars, or whose model
-cannot be corrected, raises, naming the stack and the extension. PSF stars may have
-neighbors, also in crowded fields: leaving out those with a neighbor within 8 or 10 px
-takes up to 90 % of the stars there and does not lower the neighbor light in the models.
-The correction does.
+A detector with fewer than ``MIN_STARS`` selected or accepted stars, or a model that is
+not usable, raises, naming the stack and the extension. PSF stars may have neighbors,
+also in crowded fields: leaving out those with a neighbor within 8 or 10 px takes up to
+90 % of the stars there and does not lower the neighbor light in the models.
 """
 
 import glob
@@ -76,9 +75,14 @@ FWHM_LOOSE = (0.5, 8.0)  # FWHM_IMAGE range before the locus (px)
 LOCUS_WIDTH = 1.3  # the locus FWHM is measured within this factor, and the high cut
 LOCUS_LOW = 0.9  # low cut, in units of the locus FWHM: blends and noise are below
 FWHM_MAX = 6.0  # px
-CORR_STARS = 100  # PSF stars with the highest S/N, they correct the model
-CORR_PHASE = 10  # of them in each half-pixel phase; its flux is then good to 2 mmag
-CORR_RADIUS = 7.0  # px; psfmix uses the model to here
+CORR_FWHM_MAX = 2.3  # models up to this FWHM (px) are corrected
+CORR_SN_MIN = 50.0  # of the stars for it
+CORR_MIN_STARS = 200  # of them, else the model stays as it is
+CORR_MIN_BIN = 30  # of them in each half-pixel phase, else the model stays as it is
+CORR_RADIUS = (
+    5.0  # px; the correction goes to zero from 0.5 px inside to 0.5 px outside
+)
+CORR_ANNULUS = 2.5  # px; from here outward the sum of a phase is kept
 
 # Columns of the SExtractor catalog that select_psf_stars reads
 STAR_COLUMNS = (
@@ -572,27 +576,24 @@ def plot_stack_summary(stats: dict[str, list[dict]], path_plot: str) -> None:
 
 def correct_psf_residuals(
     header: fits.Header, coeffs: np.ndarray, cat: np.ndarray
-) -> np.ndarray:
+) -> tuple[np.ndarray, str]:
     """
     Planes of a PSFEx model, the constant one with what the model leaves of the stars.
 
-    PSFEx makes the model as a mean of the stars, each interpolated with a Lanczos
-    kernel. That rings around the core if the PSF is sampled with few pixels, and holds
-    the light of neighbors in crowded fields. So the model at the position of each of the
-    ``CORR_STARS`` selected stars with the highest S/N (all, if there are fewer) is fitted
-    to its cutout (17 x 17 px, only the flux is free), the residuals in units of the flux
-    go to the nearest 0.5 px bin around the star, and the median of every bin inside
-    ``CORR_RADIUS`` is added to the constant plane. Neighbor light is faint against these
-    stars and is in few of the samples of a bin, so that the median holds little of it.
+    PSFEx interpolates every star with a Lanczos kernel. If the PSF is sampled with few
+    pixels, this rings around the core. So the model at the position of each star with
+    S/N of ``CORR_SN_MIN`` or more is fitted to its cutout (13 x 13 px, only the flux is
+    free), the residuals in units of the flux go to the nearest 0.5 px bin around the
+    star, and the median of every bin is added to the constant plane. A star fills the
+    bins of one of the four half-pixel phases of the grid. The sum of each phase stays as
+    it was: what the correction adds is taken off again at ``CORR_ANNULUS`` to
+    ``CORR_RADIUS``.
 
-    A star fills the bins of one of the four half-pixel phases of the grid only, so each
-    needs ``CORR_PHASE`` stars. The sums of the phases differ a little after the
-    correction; ``psfmix`` scales them to one value. An error that differs between the
-    phases gets only half as large, as it is in the fitted fluxes too. An error that
-    changes over the detector stays: only the constant plane is corrected.
+    Returns the planes and why they are not corrected (empty if they are): the PSF is wide
+    enough for PSFEx, or there are not enough stars.
     """
-    n, k = coeffs.shape[-1], np.arange(-8, 9)
-    vignet = np.asarray(cat["VIGNET"], dtype=float)
+    n, k = coeffs.shape[-1], np.arange(-6, 7)
+    vignet = np.asarray(cat["VIGNET"])
     if (
         header["PSF_SAMP"] != 0.5
         or coeffs.shape[1:] != (49, 49)
@@ -602,8 +603,13 @@ def correct_psf_residuals(
             f"PSF correction needs models of 49 x 49 steps of 0.5 px and cutouts of 25 x "
             f"25 px, not {coeffs.shape[1:]}, {header['PSF_SAMP']}, {vignet.shape[1:]}"
         )
-    use = np.argsort(-cat["SNR_WIN"], kind="stable")[:CORR_STARS]
-    vignet = vignet[use][:, HALF - 8 : HALF + 9, HALF - 8 : HALF + 9]
+    fwhm = psf_fwhm(coeffs[0], 0.5)
+    if not fwhm <= CORR_FWHM_MAX:
+        return coeffs, f"FWHM {fwhm:.2f} px"
+    use = cat["SNR_WIN"] >= CORR_SN_MIN
+    if use.sum() < CORR_MIN_STARS:
+        return coeffs, f"{use.sum()} stars, {CORR_MIN_STARS} needed"
+    vignet = vignet[use][:, HALF - 6 : HALF + 7, HALF - 6 : HALF + 7].astype(float)
     x, y = (np.asarray(cat[c][use], float) - 1 for c in ("XWIN_IMAGE", "YWIN_IMAGE"))
     residuals, bins = [], []
     for stamp, image, xx, yy in zip(
@@ -622,24 +628,30 @@ def correct_psf_residuals(
             )
         residuals.append(image / flux - model)
         bins.append(np.ravel_multi_index(np.rint(at).astype(int), (n, n)))
-    r = np.hypot(*(np.mgrid[:n, :n] - n // 2)) * 0.5
-    inside = np.flatnonzero(r < CORR_RADIUS)
     bins = np.array(bins)
-    row, column = np.divmod(bins[:, 8, 8], n)
+    row, column = np.divmod(bins[:, 6, 6], n)
     phases = np.bincount(2 * (row % 2) + column % 2, minlength=4)
-    if phases.min() < CORR_PHASE:
-        raise PipelineValueError(
-            f"PSF correction: {len(use)} stars, {phases.tolist()} in the half-pixel "
-            f"phases, {CORR_PHASE} needed in each"
-        )
+    if phases.min() < CORR_MIN_BIN:
+        return coeffs, f"{phases.tolist()} stars in the half-pixel phases"
+    r = np.hypot(*(np.mgrid[:n, :n] - n // 2)) * 0.5
+    inside = np.flatnonzero(r < CORR_RADIUS + 0.5)
+    delta = np.zeros((n, n))
+    delta.flat[inside] = median(np.array(residuals), bins, inside)
+    taper = np.clip(CORR_RADIUS + 0.5 - r, 0, 1)
+    delta *= taper
+    annulus = np.clip(r - CORR_ANNULUS, 0, 1) * taper
+    for i, j in np.ndindex(2, 2):
+        phase = np.s_[i::2, j::2]
+        delta[phase] -= annulus[phase] * delta[phase].sum() / annulus[phase].sum()
     out = np.array(coeffs, dtype=float)
-    out[0].flat[inside] += median(np.array(residuals), bins, inside)
-    return out
+    out[0] += delta
+    return out, ""
 
 
 def _correct_stack_models(files: dict[str, str], infos: list[dict]) -> None:
-    """Correct the models of all detectors of a stack, see ``correct_psf_residuals``, and
-    check them, see ``_check_model``. The file is replaced only if all are good."""
+    """Check the models of all detectors of a stack, see ``_check_model``, and correct
+    them, see ``correct_psf_residuals``. The file is replaced only if all are good. The
+    log names the detectors that are not corrected."""
     path = files["model"]
     if not os.path.isfile(path):
         raise PipelineFileNotFoundError(f"{path}: PSFEx wrote no model")
@@ -659,14 +671,15 @@ def _correct_stack_models(files: dict[str, str], infos: list[dict]) -> None:
             _check_model(hdu, label, info)
             with named_errors(label):
                 planes = np.asarray(hdu.data["PSF_MASK"][0], dtype=float)
-                hdu.data["PSF_MASK"][0] = correct_psf_residuals(hdu.header, planes, cat)
-            hdu.header["PSFCORR"] = (True, "Residuals added, CHI2 is without them")
+                planes, why = correct_psf_residuals(hdu.header, planes, cat)
+            hdu.data["PSF_MASK"][0] = planes
+            hdu.header["PSFCORR"] = (not why, "Residuals added, CHI2 is without them")
+            info["corrected"] = not why
+            if why:
+                log.info(f"{label}: PSF model not corrected: {why}")
             _check_model(hdu, label, info)
         with replacing(path) as tmp:
             hpsf.writeto(tmp)
-    log.info(
-        f"{os.path.basename(path)}: residuals of the PSF stars added to the models"
-    )
 
 
 def _check_model(hdu: fits.BinTableHDU, label: str, info: dict) -> None:
