@@ -2860,20 +2860,25 @@ class SkyImagesResampled(SkyImagesProcessed):
 
     def build_saturation_maps(self):
         """0/1 saturation map of every resampled pawprint (``tools/satmap.py``)."""
-        from vircampype.tools.satmap import build_pawprint_saturation_map
+        from vircampype.tools.satmap import (
+            build_pawprint_saturation_map,
+            pawprint_map_is_current,
+        )
 
         print_header(
             header="PAWPRINT SATURATION MAPS", silent=self.setup.silent, right=None
         )
         log = logging.getLogger(__name__)
         tstart = time.time()
-        # Rebuild a map that is missing or older than its image or weight
-        # (resampled again after a reset); finished maps are kept on a resume
+        # Rebuild a map that is missing, older than its image or weight (resampled
+        # again after a reset) or made with another saturation level; finished maps
+        # are kept on a resume
         todo = [
             i
             for i, p in enumerate(self.paths_saturation_maps)
             if self.setup.overwrite
             or not os.path.isfile(p)
+            or not pawprint_map_is_current(p)
             or os.path.getmtime(p) < os.path.getmtime(self.paths_full[i])
             or (
                 os.path.isfile(self.paths_full[i].replace(".fits", ".weight.fits"))

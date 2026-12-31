@@ -32,13 +32,14 @@ __all__ = [
     "build_pawprint_saturation_map",
     "build_saturation_count_map",
     "map_header",
+    "pawprint_map_is_current",
     "saturation_map_path",
 ]
 
 # Pixels at or above this fraction of SATURATE count as saturated. SATURATE is the
-# highest value a pixel can reach, and a saturated pixel reads lower: the value is the
-# second read minus the first, so once the second read is at the full well, more flux
-# only raises the first read and the value falls
+# highest value a pixel can reach, and a saturated pixel can read lower: the value is
+# the second read minus the first, so once the second read is at the full well, more
+# flux only raises the first read and the value falls
 SATURATION_FRACTION = 0.75
 
 _WCS_KEYS = ["CTYPE1", "CTYPE2", "CUNIT1", "CUNIT2", "CRVAL1", "CRVAL2"]
@@ -49,6 +50,11 @@ _WCS_KEYS += ["EQUINOX", "RADESYS"]
 def saturation_map_path(path_image: str) -> str:
     """Saturation map of a stack or tile image: ``<name>.satmap.fits`` next to it."""
     return path_image.removesuffix(".fits") + ".satmap.fits"
+
+
+def pawprint_map_is_current(path_map: str) -> bool:
+    """True if a pawprint map was made with the current SATURATION_FRACTION."""
+    return fits.getheader(path_map, 0).get("SATFRAC") == SATURATION_FRACTION
 
 
 def map_header(header: fits.Header, data_shape: tuple[int, int]) -> fits.Header:
@@ -93,6 +99,10 @@ def build_pawprint_saturation_map(
         If an image extension has no SATURATE or image and weight differ in layout.
     """
     out = fits.HDUList([fits.PrimaryHDU()])
+    out[0].header["SATFRAC"] = (
+        SATURATION_FRACTION,
+        "Saturated from this part of SATURATE",
+    )
     n_sat = 0
     with (
         fits.open(path_image, memmap=True) as hdul,

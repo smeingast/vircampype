@@ -17,6 +17,7 @@ from vircampype.fits.images.sky import SkyImagesResampled, Stacks, Tile
 from vircampype.pipeline.errors import PipelineFileNotFoundError, PipelineValueError
 from vircampype.tools.astromatic import AstromaticSetup
 from vircampype.tools.productmeta import set_cards
+from vircampype.tools.satmap import SATURATION_FRACTION
 
 
 class TestTile(unittest.TestCase):
@@ -141,7 +142,9 @@ class TestSaturationMapPaths(unittest.TestCase):
         fits.PrimaryHDU().writeto(path_paw)
         paw = SkyImagesResampled(setup=self.setup, file_paths=[path_paw])
         path_map = paw.paths_saturation_maps[0]
-        fits.PrimaryHDU().writeto(path_map)
+        hdu_map = fits.PrimaryHDU()
+        hdu_map.header["SATFRAC"] = SATURATION_FRACTION
+        hdu_map.writeto(path_map)
         t_image = os.path.getmtime(path_paw)
         target = "vircampype.tools.satmap.build_pawprint_saturation_map"
         for t_map, rebuilt in ((t_image - 100, True), (t_image + 100, False)):
@@ -154,6 +157,12 @@ class TestSaturationMapPaths(unittest.TestCase):
         fits.PrimaryHDU().writeto(path_weight)
         os.utime(path_map, (t_image + 100, t_image + 100))
         os.utime(path_weight, (t_image + 200, t_image + 200))
+        with patch(target, return_value=0) as build:
+            paw.build_saturation_maps()
+        self.assertTrue(build.called)
+        # Rebuilt when made with another saturation level, even if newer than both
+        fits.setval(path_map, "SATFRAC", value=0.95)
+        os.utime(path_map, (t_image + 300, t_image + 300))
         with patch(target, return_value=0) as build:
             paw.build_saturation_maps()
         self.assertTrue(build.called)
