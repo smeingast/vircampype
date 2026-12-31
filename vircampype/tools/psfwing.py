@@ -48,6 +48,7 @@ from vircampype.tools.psfinputs import (
     BANDS,
     PsfInputs,
     StackHdu,
+    catalog_positions,
     named_errors,
     read_pixels,
 )
@@ -59,8 +60,7 @@ __all__ = [
     "Wing",
     "load_wings",
     "measure_wings",
-    "saturated_groups",
-    "saturated_stars",
+    "saturated_records",
 ]
 
 RNORM = 6.0  # radius of the unit flux (px)
@@ -81,7 +81,10 @@ N_UNSAT = 600  # unsaturated stars used at most
 R_TOTAL = 30.0  # px; the laws of the stacks agree there
 R_LIGHT = (6.4, 11.9)  # median radii of the rings used for single detectors (px)
 MIN_STARS = 15  # per detector, else dev = 0
-R_2MASS = 9.0  # 2MASS star of a group of saturated pixels (px)
+# Pixels above this x SATURATE are a part of a saturated star if they touch a saturated
+# one. Measured on four tiles (H and Ks, three levels of the map) against 3,618 stars: 4
+# regions with two stars, 8 stars with two regions; about the same from 0.3 to 0.7
+SAT_LEVEL = 0.5
 
 
 @dataclass(frozen=True)
@@ -97,12 +100,12 @@ class _Field:
     flux_max: np.ndarray
     flags: np.ndarray
     ellipticity: np.ndarray
-    sat: Table  # see saturated_stars
+    sat: Table  # saturated_records with MAG
 
 
 class Wing:
     """Smooth radial law: monotone cubic interpolation of log S in log r through the
-    table, power law beyond its ends."""
+    table, power law beyond its ends (``slope``: the outer one)."""
 
     def __init__(self, r: np.ndarray, s: np.ndarray):
         self.r, self.s = np.asarray(r, dtype=float), np.asarray(s, dtype=float)
@@ -116,13 +119,17 @@ class Wing:
         self._f = PchipInterpolator(np.log(self.r), np.log(self.s))
         lr, ls = np.log(self.r), np.log(self.s)
         self._low = (ls[1] - ls[0]) / (lr[1] - lr[0])
-        self._high = (ls[-1] - ls[-3]) / (lr[-1] - lr[-3])
+        self.slope = (ls[-1] - ls[-3]) / (lr[-1] - lr[-3])
+        if not (np.isfinite(self.slope) and self.slope < 0):
+            raise PipelineValueError(
+                f"wing law: outer slope {self.slope:.3g}, must be negative"
+            )
 
     def __call__(self, r: np.ndarray) -> np.ndarray:
         r = np.asarray(r, dtype=float)
         x = np.log(np.clip(r, self.r[0], self.r[-1]))
         low = self._low * np.log(np.clip(r, 0.5, self.r[0]) / self.r[0])
-        high = self._high * np.log(np.maximum(r, self.r[-1]) / self.r[-1])
+        high = self.slope * np.log(np.maximum(r, self.r[-1]) / self.r[-1])
         return np.exp(self._f(x) + low + high)
 
     def flux(self, a: float, b: float) -> float:
@@ -131,37 +138,91 @@ class Wing:
         return float((2 * np.pi * r * self(r) * 0.02).sum())
 
 
-def saturated_groups(
-    satmap: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Centers x, y and number of pixels of the connected groups of saturated pixels."""
-    sat = satmap > 0
-    lab, n = ndimage.label(sat, structure=np.ones((3, 3)))
-    ys, xs = np.nonzero(sat)
-    ids = lab[ys, xs]
-    npix = np.bincount(ids, minlength=n + 1)[1:]
-    x = np.bincount(ids, xs, minlength=n + 1)[1:] / npix
-    y = np.bincount(ids, ys, minlength=n + 1)[1:] / npix
-    return x, y, npix
+def _center(region: np.ndarray) -> tuple[float, float]:
+    """Row and column of the center of a region without holes: the mean of the pixels at
+    least half as deep inside it as the deepest one. An arm along a spike is thinner than
+    the core and does not count."""
+    depth = ndimage.distance_transform_edt(np.pad(region, 1))[1:-1, 1:-1]
+    rows, columns = np.nonzero(depth >= depth.max() / 2)
+    return float(rows.mean()), float(columns.mean())
 
 
-def saturated_stars(
-    satmap: np.ndarray, header: fits.Header, path_2mass: str, column: str
-) -> Table:
-    """The groups of saturated pixels (x, y, npix), and MAG, the magnitude ``column`` of
-    the brightest star of the 2MASS master within 9 px (NaN if none)."""
-    x, y, npix = saturated_groups(satmap)
+def saturated_records(
+    satmap: np.ndarray, image: np.ndarray, saturate: float
+) -> tuple[Table, np.ndarray]:
+    """
+    Saturated stars of a tile: the regions of touching pixels that are marked in the
+    saturation map or brighter than SAT_LEVEL x SATURATE and have a marked pixel, with
+    holes filled. The ring of a bright star is often marked only in part, and the pixels
+    inside it read low.
+
+    Parameters
+    ----------
+    satmap : ndarray
+        Saturation map of the tile, above 0 where a pixel is saturated.
+    image : ndarray
+        The tile.
+    saturate : float
+        SATURATE of the tile.
+
+    Returns
+    -------
+    tuple[Table, ndarray]
+        One row per region, its number is the ID of the star: center x, y and number NPIX
+        of the pixels. Then the pixels of all regions: row, column, number (3, n).
+    """
+    box = np.ones((3, 3), bool)
+    marked = satmap > 0
+    image = np.asarray(image, "f4")  # the same stars whatever the caller has read
+    bright = np.isfinite(image) & (image > SAT_LEVEL * saturate)
+    groups, _ = ndimage.label(marked | bright, box)
+    slices, filled = ndimage.find_objects(groups), np.zeros(marked.shape, bool)
+    for k in np.unique(groups[marked]):
+        sl = slices[k - 1]
+        filled[sl] |= ndimage.binary_fill_holes(groups[sl] == k)
+    # again: a region can lie in the hole of another one; same array to save memory
+    regions, n = groups, ndimage.label(filled, box, output=groups)
+    centers = np.empty((n, 2))
+    for k, sl in enumerate(ndimage.find_objects(regions)):
+        centers[k] = np.add(_center(regions[sl] == k + 1), [s.start for s in sl])
+    pixels = np.array(np.nonzero(regions), "i4")
+    pixels = np.vstack([pixels, regions[tuple(pixels)] - 1]).astype("i4")
+    records = Table({"x": centers[:, 1], "y": centers[:, 0]})
+    records["NPIX"] = np.bincount(pixels[2], minlength=n)
+    return records, pixels
+
+
+def _add_magnitudes(
+    records: Table,
+    pixels: np.ndarray,
+    header: fits.Header,
+    path_2mass: str,
+    column: str,
+) -> None:
+    """MAG: ``column`` of the brightest 2MASS star of the tile on the pixels of a record
+    or next to them, else NaN."""
     with named_errors(path_2mass):
         ref = fits.getdata(path_2mass, 1)
-        ra, dec, mag = (ref[c] for c in ("RAJ2000", "DEJ2000", column))
+        ra, dec, mag = (
+            np.asarray(ref[c], float) for c in ("RAJ2000", "DEJ2000", column)
+        )
+        if not (np.isfinite(ra) & np.isfinite(dec)).all():
+            raise ValueError("star without a position")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", FITSFixedWarning)
-        rx, ry = WCS(header).all_world2pix(ra, dec, 0)
-    ok = np.isfinite(rx) & np.isfinite(ry)
-    hits = cKDTree(np.c_[rx, ry][ok]).query_ball_point(np.c_[x, y], R_2MASS)
-    mag = np.asarray(mag, dtype=float)[ok]
-    m = [np.nanmin(mag[i]) if len(i) else np.nan for i in hits]
-    return Table({"x": x, "y": y, "npix": npix, "MAG": m})
+        x, y = WCS(header).all_world2pix(ra, dec, 0)
+    ok = np.isfinite(x) & np.isfinite(y) & np.isfinite(mag)  # NaN far from the tile
+    x, y, mag = np.rint(x[ok]), np.rint(y[ok]), mag[ok]
+    ok = (x >= 0) & (x < header["NAXIS1"]) & (y >= 0) & (y < header["NAXIS2"])
+    x, y, mag = x[ok], y[ok], mag[ok]
+    best = np.full(len(records), np.inf)
+    if len(best):
+        # pixels at most 1 from that of the star in x and y
+        near = cKDTree(np.c_[x, y]).query_ball_point(pixels[1::-1].T, 1, p=np.inf)
+        for k, stars in zip(pixels[2], near):
+            if stars:
+                best[k] = mag[stars].min(initial=best[k])
+    records["MAG"] = np.where(np.isfinite(best), best, np.nan)
 
 
 def _read_field(inputs: PsfInputs, path_2mass: str) -> _Field:
@@ -173,14 +234,17 @@ def _read_field(inputs: PsfInputs, path_2mass: str) -> _Field:
     satmap = read_pixels(inputs.path_satmap)
     with named_errors(inputs.path_catalog), fits.open(inputs.path_catalog) as f:
         cat = f[2].data
-        x, y = (np.asarray(cat[k], float) - 1 for k in ("XWIN_IMAGE", "YWIN_IMAGE"))
+        x, y = catalog_positions(cat)
         flux_max, flags, ellipticity = (
             np.array(cat[k]) for k in ("FLUX_MAX", "FLAGS", "ELLIPTICITY")
         )
     with named_errors(inputs.path_tile):
         header = fits.getheader(inputs.path_tile)
+    image = read_pixels(inputs.path_tile).astype("f4")
+    records, pixels = saturated_records(satmap, image, inputs.saturate)
+    _add_magnitudes(records, pixels, header, path_2mass, column)
     return _Field(
-        image=read_pixels(inputs.path_tile).astype("f4"),
+        image=image,
         weight=read_pixels(inputs.path_weight).astype("f4"),
         satmap=satmap,
         saturate=inputs.saturate,
@@ -189,7 +253,7 @@ def _read_field(inputs: PsfInputs, path_2mass: str) -> _Field:
         flux_max=flux_max,
         flags=flags,
         ellipticity=ellipticity,
-        sat=saturated_stars(satmap, header, path_2mass, column),
+        sat=records,
     )
 
 
@@ -253,9 +317,15 @@ def _measure_profiles(t: _Field) -> dict[str, np.ndarray]:
     tree = cKDTree(np.c_[t.x, t.y])
     rows: list[tuple] = []
 
-    def isolated(xx: float, yy: float, faint: float, radius: float, own: float) -> bool:
-        d = np.hypot(sx - xx, sy - yy)
-        return not ((d < radius) & (d > own) & (mag < faint)).any()
+    def isolated(
+        xx: float, yy: float, faint: float, radius: float, own: int | None = None
+    ) -> bool:
+        """No saturated star brighter than ``faint``, or of unknown magnitude, near;
+        ``own`` is the number of the star itself if it is saturated."""
+        near = (np.hypot(sx - xx, sy - yy) < radius) & ~(mag >= faint)
+        if own is not None:
+            near[own] = False
+        return not near.any()
 
     good = np.isin(t.flags, [0, 2]) & (fmax > 0.2 * t.saturate)
     good &= (fmax < 0.75 * t.saturate) & (t.ellipticity < 0.15)
@@ -268,7 +338,7 @@ def _measure_profiles(t: _Field) -> dict[str, np.ndarray]:
             for j in tree.query_ball_point((t.x[i], t.y[i]), 14)
             if j != i and fmax[j] > 0.02 * fmax[i]
         ]
-        if near or not isolated(t.x[i], t.y[i], 10.5, 250, 0):
+        if near or not isolated(t.x[i], t.y[i], 10.5, 250):
             continue
         p = _profile(t, tree, t.x[i], t.y[i], HALF_NEAR, 5, 0.02)
         if p is not None:
@@ -276,15 +346,16 @@ def _measure_profiles(t: _Field) -> dict[str, np.ndarray]:
             n += 1
         if n == N_UNSAT:
             break
-    for xx, yy, m, npix in zip(sx, sy, mag, np.asarray(t.sat["npix"], dtype=float)):
+    npixels = np.asarray(t.sat["NPIX"], dtype=float)
+    for k, (xx, yy, m, npix) in enumerate(zip(sx, sy, mag, npixels)):
         if not m < 11.5:
             continue
         own = 14 + np.sqrt(npix)
-        if isolated(xx, yy, m + 2, 260, 5):
+        if isolated(xx, yy, m + 2, 260, k):
             p = _profile(t, tree, xx, yy, HALF_NEAR, own, 0.02)
             if p is not None:
                 rows.append((1, xx, yy, m, npix, *p))
-        if m < 7.5 and isolated(xx, yy, m + 1.5, 420, 5):
+        if m < 7.5 and isolated(xx, yy, m + 1.5, 420, k):
             p = _profile(t, tree, xx, yy, HALF_FAR, own, 0.3)
             if p is not None:
                 rows.append((2, xx, yy, m, npix, *p))
@@ -387,7 +458,7 @@ def _tile_law(t: _Field) -> tuple[Wing, float]:
         raise PipelineValueError(
             f"wing law measured only out to {radius:g} px, not {R_TOTAL:g}"
         )
-    ok = np.isfinite(s) & (s > 0) & (RADII > R_NEAR) & (RADII < R_FAR)
+    ok = (RADII > R_NEAR) & (RADII < min(radius, R_FAR))
     return Wing(RADII[ok], s[ok]), radius
 
 
@@ -497,7 +568,8 @@ def measure_wings(inputs: PsfInputs, path_2mass: str) -> list[fits.BinTableHDU]:
                 f"{own[0].path}: wing law measured only out to {_reached(s):g} px, not "
                 f"{R_TOTAL + 5:g}"
             )
-        w_stack = Wing(RADII[ok], s[ok]).flux(RNORM, R_TOTAL)
+        with named_errors(own[0].path):
+            w_stack = Wing(RADII[ok], s[ok]).flux(RNORM, R_TOTAL)
         g = (1 + w_tile) / (1 + w_stack)
         near = (RADII > R_NEAR) & (RADII < R_TOTAL)
         far = tile_law.r > R_TOTAL

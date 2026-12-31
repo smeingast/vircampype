@@ -8,6 +8,7 @@ raises, naming the file.
 
 import contextlib
 import os
+import uuid
 import warnings
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -26,6 +27,7 @@ __all__ = [
     "BANDS",
     "PsfInputs",
     "StackHdu",
+    "catalog_positions",
     "named_errors",
     "pixel_scale",
     "positive_card",
@@ -101,17 +103,15 @@ def named_errors(where: str) -> Iterator[None]:
 
 @contextlib.contextmanager
 def replacing(path: str) -> Iterator[str]:
-    """Temporary name next to ``path`` to write to. The file is moved to ``path`` if all
+    """Temporary name next to ``path`` to write to, not that of another run. The file is moved to ``path`` if all
     went well, else removed; an older ``path`` stays then."""
     folder, name = os.path.split(path)
-    tmp = os.path.join(folder, f"tmp_{name}")
-    if os.path.exists(tmp):
-        os.remove(tmp)
+    tmp = os.path.join(folder, f"tmp_{uuid.uuid4().hex}_{name}")
     try:
         yield tmp
         os.replace(tmp, path)
     finally:
-        if os.path.exists(tmp):
+        with contextlib.suppress(FileNotFoundError):
             os.remove(tmp)
 
 
@@ -119,6 +119,14 @@ def read_pixels(path: str, hdu: int = 0, part: Any = np.s_[:]) -> np.ndarray:
     """(Part of) an image, as a copy."""
     with named_errors(f"{path}[{hdu}]"), fits.open(path, memmap=True) as f:
         return np.array(f[hdu].data[part])
+
+
+def catalog_positions(catalog: fits.FITS_rec) -> np.ndarray:
+    """x, y (2, n) of the sources of a tile catalog, 0-based."""
+    xy = [np.asarray(catalog[k], float) - 1 for k in ("XWIN_IMAGE", "YWIN_IMAGE")]
+    if bad := int((~np.isfinite(xy).all(axis=0)).sum()):
+        raise PipelineValueError(f"{bad} sources without a position")
+    return np.array(xy)
 
 
 def read_headers(path: str) -> list[fits.Header]:

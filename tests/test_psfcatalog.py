@@ -28,7 +28,7 @@ from vircampype.tools.psfcatalog import (
 from vircampype.tools.psfinputs import PsfInputs
 from vircampype.tools.psfrows import Reference
 from vircampype.tools.psfwing import Wing
-from vircampype.tools.sdpcheck import check_product
+from vircampype.tools.sdpcheck import check_product, verify_checksums
 from vircampype.tools.tabletools import SOURCE_COLUMNS, quality_grade
 
 SIZE = 400
@@ -57,18 +57,6 @@ class Files:
         self.wcs = WCS(header)
         shape = (SIZE, SIZE)
         fits.writeto(f"{self.base}.fits", np.zeros(shape, "f4"), header)
-        small = fits.Header(_wcs_cards())
-        for k in ("CRPIX1", "CRPIX2"):
-            small[k] = (small[k] - 0.5) / 4 + 0.5
-        for k in ("CD1_1", "CD1_2", "CD2_1", "CD2_2"):
-            small[k] *= 4
-        epoch = 58000.0 + np.indices((100, 100))[1]  # by column
-        nimg = np.full((100, 100), 2, "u2")  # unsigned as in the pipeline
-        nimg[:, 90:] = 0
-        for kind, data in (("mjd.eff", epoch), ("exptime", nimg * 30.0)):
-            fits.writeto(f"{self.base}.{kind}.fits", data, small)
-        fits.writeto(f"{self.base}.nimg.fits", nimg, small)
-
         # SX: rows of the full catalog; the source list has all but the last
         self.sx_x = np.array([50.0, 150.0, 250.0, 350.0, 30.0])
         self.sx_y = np.array([50.0, 60.0, 70.0, 80.0, 350.0])
@@ -140,6 +128,7 @@ class Files:
         t["SPREAD_MODEL"] = np.array([0.01, -0.02, 0, 0, 0, 0.0101, 0.5], "f4")
         t["FWHM"] = [2.4, np.nan, 3.0, 2.4, 2.4, 2.4, 2.4]  # px
         t["ELLIPTICITY"] = [0.1, np.nan, 0.3, 0.1, 0.1, 0.1, 0.1]
+        t["MJD"], t["EXPTIME"] = 58000.0 + x // 4, np.full(7, 60, "f4")
         t["SX_ROW"] = [0, 1, -1, -1, -1, -1, -1]
         t["SX_MATCH"] = np.array([1, 2, 0, 0, 0, 0, 0], "i2")
         return t
@@ -165,7 +154,7 @@ class Files:
             inputs=self.inputs,
             floor=floor,
             limits=self.reference.limits,
-            zero_point=(24.9, 0.0012, 345),
+            zero_point=(25.0, 0.0012, 345),
             k_sigma=1.14,
             mix_id="a" * 64,
             wing_radius=240.0,
@@ -235,7 +224,6 @@ class TestCatalog(unittest.TestCase):
         np.testing.assert_allclose(np.asarray(t["FWHM"]), size, rtol=1e-6)
         e = [0.1, np.nan, 0.3, np.nan, np.nan, 0.1, 0.1]
         np.testing.assert_allclose(np.asarray(t["ELLIPTICITY"]), e, rtol=1e-6)
-        # statistics images: 4 x 4 px per pixel, no exposures right of column 90
         np.testing.assert_allclose(t["MJD"][:3], [58012, 58037, 58030])
         self.assertEqual(t["EXPTIME"][0], 60)
 
@@ -257,6 +245,17 @@ class TestCatalog(unittest.TestCase):
         every = 10 ** (-0.4 * (mag[:, None] - 25)) * 0.2 * np.maximum(r, 3.5) ** -3 / 5
         np.testing.assert_allclose(halo, every.max(axis=0), rtol=1e-6)
         self.assertGreater(len(set(every.argmax(axis=0))), 10)
+        # a law that is no power law and ends at 60 px; most rows are farther away
+        short = Wing(
+            np.array([4.0, 8, 15, 30, 60]), np.array([1, 0.2, 0.1, 1e-3, 1e-4])
+        )
+        self.assertGreater((r.min(axis=0) > 60).sum(), 50)
+        halo = halo_level("T", rows, header, ref, 25.0, short)
+        s = short(np.minimum(np.maximum(r, 3.5), 60))
+        slope = np.log(1e-3) / np.log(60 / 15)  # of the last three values
+        s *= (np.maximum(r, 60) / 60) ** slope
+        every = 10 ** (-0.4 * (mag[:, None] - 25)) * s / 5
+        np.testing.assert_allclose(halo, every.max(axis=0), rtol=1e-9)
         none = replace(ref, bright_sky=ref.bright_sky[:0], bright_mag=mag[:0])
         halo = halo_level("T", rows, header, none, 25.0, files.law)
         self.assertFalse(halo.any())
@@ -264,6 +263,8 @@ class TestCatalog(unittest.TestCase):
         lost = replace(ref, bright_sky=lost, bright_mag=np.append(mag, 5.0))
         with self.assertRaisesRegex(PipelineValueError, "^T: 1 bright 2MASS stars"):
             halo_level("T", rows, header, lost, 25.0, files.law)
+        with self.assertRaisesRegex(PipelineValueError, "^T: zero point nan"):
+            halo_level("T", rows, header, ref, np.nan, files.law)
         del header["BACKSIG"]
         with self.assertRaisesRegex(PipelineValueError, "^T: BACKSIG missing"):
             halo_level("T", rows, header, ref, 25.0, files.law)
@@ -282,6 +283,39 @@ class TestCatalog(unittest.TestCase):
         header = fits.getheader(files.inputs.path_tile)
         halo = halo_level("T", rows, header, ref, 25.0, wing)
         np.testing.assert_allclose(halo, [10 ** (0.4 * 14.5) * 1e-3 / 5], rtol=1e-6)
+
+    def test_halo_of_a_flat_or_short_law(self):
+        """Against the law for every row and star: with an outer slope near 0, where
+        flux^(2 / slope) is 0 as a float, and with a table that ends below 3.5 px."""
+        files, rng = self.files, np.random.default_rng(1)
+        header = fits.getheader(files.inputs.path_tile)
+        x, y = [100.0, 250.0], [200.0, 220.0]
+        ra, dec = files.wcs.all_pix2world(x, y, 0)
+        sky = SkyCoord(ra, dec, unit="deg")
+        rows = Table(dict(zip(("X_TILE", "Y_TILE"), rng.uniform(0, 400, (2, 500)))))
+        rows["X_TILE"][:3], rows["Y_TILE"][:3] = [103.2, 110, 200], 200
+        rows["X_TILE"][3], rows["Y_TILE"][3] = 310, 220  # at the end of the table
+        r = [np.hypot(rows["X_TILE"] - a, rows["Y_TILE"] - b) for a, b in zip(x, y)]
+        flat = ([4, 8, 15, 30, 60], [1e-2, 1e-3, 1e-6, 9.95e-7, 9.9e-7])
+        for mag, (radii, s), winners in (
+            ([10.0, 24.0], flat, 1),
+            ([27.5, 24.0], flat, 2),  # the first too faint for the short way, wins near
+            ([20.0, 24.0], ([1, 1.5, 2, 2.5, 3], [1, 0.5, 0.2, 0.1, 0.05]), 2),
+        ):
+            ref = replace(files.reference, bright_sky=sky, bright_mag=np.array(mag))
+            law, flux = (
+                Wing(np.array(radii), np.array(s)),
+                10 ** (-0.4 * (np.array(mag) - 25)),
+            )
+            every = [f * law(np.maximum(d, 3.5)) / 5 for f, d in zip(flux, r)]
+            self.assertEqual(len(set(np.argmax(every, axis=0))), winners)
+            halo = halo_level("T", rows, header, ref, 25.0, law)
+            np.testing.assert_allclose(halo, np.max(every, axis=0), rtol=1e-9)
+        ref = replace(ref, bright_mag=np.array([-80.0, 10.0]))  # more than a float32
+        with self.assertRaisesRegex(
+            PipelineValueError, "^T: HALO of 1 rows not finite"
+        ):
+            halo_level("T", rows, header, ref, 25.0, files.law)
 
     def test_no_sextractor_source(self):
         files, rows = self.files, self.files.fitted()
@@ -307,32 +341,6 @@ class TestCatalog(unittest.TestCase):
         flag = quality_flag(err[:4], ~usable[:4], halo, spread)
         self.assertEqual(flag.tolist(), ["X"] * 4)
 
-    def test_rows_without_an_epoch_or_exposure_time(self):
-        """A good flux without a finite epoch and a finite positive exposure time is not
-        usable."""
-        files, rows = self.files, self.files.fitted()
-        rows["X_TILE"][0] = 380.0  # no exposures there
-        rows["RA"], rows["DEC"] = files.wcs.all_pix2world(
-            rows["X_TILE"], rows["Y_TILE"], 0
-        )
-        for kind, row, value in (("mjd.eff", 1, np.nan), ("exptime", 2, 0)):
-            with fits.open(f"{files.base}.{kind}.fits", mode="update") as f:
-                i, j = (round(rows[c][row] / 4 - 0.375) for c in ("Y_TILE", "X_TILE"))
-                f[0].data[i, j] = value
-        t = files.build(rows)
-        self.assertEqual(t["QFLG"].tolist(), ["X"] * 5 + ["E", "H"])
-        self.assertTrue(np.isfinite(t["MAG"][:3]).all())
-        self.assertTrue(np.isnan(t["MJD"][:2]).all())
-        self.assertEqual(t["EXPTIME"][[0, 2]].tolist(), [0, 0])
-        with fits.open(f"{files.base}.exptime.fits", mode="update") as f:
-            f[0].data[i, j] = np.inf
-        self.assertEqual(files.build(rows)["QFLG"].tolist(), ["X"] * 5 + ["E", "H"])
-        # the three images must be on one grid
-        with fits.open(f"{files.base}.exptime.fits", mode="update") as f:
-            f[0].header["CRPIX1"] += 1
-        with self.assertRaisesRegex(PipelineValueError, "exptime.fits: not on the"):
-            files.build(rows)
-
     def test_magnitude_errors(self):
         snr = np.array([1000.0, 6.0, 0.0, -3.0, np.nan], "f4")
         err = magnitude_errors(snr, 0.0)
@@ -340,6 +348,19 @@ class TestCatalog(unittest.TestCase):
         np.testing.assert_allclose(err, expected, rtol=1e-6)
         err = magnitude_errors(snr, 0.1)
         self.assertAlmostEqual(err[0], np.hypot(0.1, 0.00108574), places=7)
+
+    def test_grade_of_the_stored_error(self):
+        """MAGERR is 0.21713999 before and 0.21714000 after it is stored as float32."""
+        files, rows = self.files, self.files.fitted()
+        rows["FLUX"][2] = 10 * psfcatalog.FLUX_SCALE * 5.004959
+        path = f"{files.base}.psf.sources.fits"
+        files.write(path, files.build(rows, 0.0095), 0.0095)
+        for _ in range(2):
+            t = fits.getdata(path, 1)
+            self.assertAlmostEqual(t["MAGERR"][2], 0.21714, places=7)
+            grade = quality_grade(t["MAGERR"], np.zeros(len(t), bool))
+            self.assertEqual((t["QFLG"][2], grade[2]), ("D", "D"))
+            psfcatalog.refresh_catalog(path, 0.0095)
 
     def test_astrometric_floor(self):
         files = self.files
@@ -417,14 +438,14 @@ class TestCatalog(unittest.TestCase):
             self.assertEqual((len(f), f[1].name), (2, "HDU01"))
             self.assertEqual(f[0].header["PHOTIERR"], 0.01)
             h = f[1].header
-            expected = {"REFMAGLO": 12.25, "REFMAGHI": 14.5, "PSFZP": 24.9}
+            expected = {"REFMAGLO": 12.25, "REFMAGHI": 14.5, "PSFZP": 25.0}
             expected |= {"PSFZPERR": 0.0012, "PSFERRV": 1}
             expected |= {"PSFFSCAL": 1.135, "PSFPSCAL": 0.785}
             expected |= {"PSFNZP": 345, "PSFKSIG": 1.14, "PSFMIXID": "a" * 64}
             expected |= {
                 "PSFWINGR": 240,
                 "ASTRFSRC": "GAIA",
-                "CSCOMMIT": "e648ee9+5 patches",
+                "CSCOMMIT": "e648ee9+9 patches",
             }
             expected |= {k: PHOTOMETRY[k] for k in ("PSF_FWHM", "ELLIPTIC", "PHOTSYS")}
             self.assertEqual({k: h[k] for k in expected}, expected)
@@ -436,6 +457,27 @@ class TestCatalog(unittest.TestCase):
                 self.assertEqual(cards, [name, tform, comment])
                 a, b = np.asarray(f[1].data[name]), np.asarray(catalog[name])
                 np.testing.assert_array_equal(a, b, name)
+
+    def test_columns_from_the_cards(self):
+        """MAG, SNR, MAGERR and HALO made again with the cards of the written file."""
+        files, rows = self.files, self.files.fitted()
+        path = f"{files.base}.psf.sources.fits"
+        files.write(path, files.build(rows, 0.012), 0.012)
+        t, h = fits.getdata(path, 1, header=True)
+        flux, error = np.asarray(rows["FLUX"]), np.asarray(rows["DFLUX"])
+        ok = t["QFLG"] != "X"
+        mag = h["PSFZP"] - 2.5 * np.log10(flux[ok])
+        np.testing.assert_allclose(t["MAG"][ok], mag, rtol=1e-6)
+        snr = flux[ok] / (h["PSFFSCAL"] * error[ok])
+        np.testing.assert_allclose(t["SNR"][ok], snr, rtol=1e-6)
+        floor = fits.getheader(path)["PHOTIERR"]
+        err = np.hypot(2.5 / np.log(10) / snr, floor)
+        np.testing.assert_allclose(t["MAGERR"][ok], err, rtol=1e-6)
+        r = np.hypot(
+            rows["X_TILE"] - 300, rows["Y_TILE"] - 251.9
+        )  # of the star, 12 mag
+        halo = 10 ** (-0.4 * (12 - h["PSFZP"])) * 0.2 * r**-3 / 5
+        np.testing.assert_allclose(t["HALO"], halo, rtol=1e-4)
 
     @staticmethod
     def write_half(hdul, path, *args, **kwargs):
@@ -475,6 +517,66 @@ class TestCatalog(unittest.TestCase):
         self.assertFalse([f for f in os.listdir(os.path.dirname(path)) if "tmp" in f])
         with self.assertRaisesRegex(PipelineFileNotFoundError, "none.fits"):
             psfcatalog.refresh_catalog(f"{files.base}.none.fits", 0.01)
+
+    def test_refresh_of_a_sealed_file(self):
+        files, floor = self.files, 0.070049
+        path = f"{files.base}.psf.sources.fits"
+        files.write(path, files.build())
+        with fits.open(path) as f:
+            f.writeto(path, checksum=True, overwrite=True)
+        psfcatalog.refresh_catalog(path, floor)
+        self.assertEqual(verify_checksums(path), [])
+        self.assertEqual(fits.getheader(path)["PHOTIERR"], floor)
+        with fits.open(path) as f:  # DATASUM alone
+            for hdu in f:
+                del hdu.header["CHECKSUM"]
+            f.writeto(path, checksum="datasum", overwrite=True)
+        psfcatalog.refresh_catalog(path, 0.01)
+        with fits.open(path) as f:
+            self.assertEqual([hdu.verify_datasum() for hdu in f], [1, 1])
+
+    def test_error_floor_that_is_no_floor(self):
+        """The rule of the setup, also without it."""
+        files = self.files
+        path = f"{files.base}.psf.sources.fits"
+        files.write(path, files.build())
+        with open(path, "rb") as f:
+            before = f.read()
+        for floor in (np.float32(0.01), np.int64(0)):  # numbers of numpy are numbers
+            np.testing.assert_allclose(
+                psfcatalog.magnitude_errors([100.0], floor),
+                np.hypot(0.0108574, floor),
+                1e-5,
+            )
+        for floor in (-0.01, np.nan, np.inf, None, True):
+            error = "photometric_error_floor must be a number >= 0"
+            with self.assertRaisesRegex(PipelineValueError, error):
+                files.build(floor=floor)
+            with self.assertRaisesRegex(PipelineValueError, f"sources.fits: {error}"):
+                psfcatalog.refresh_catalog(path, floor)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), before)
+
+    def test_refresh_of_a_damaged_file(self):
+        files = self.files
+        path = f"{files.base}.psf.sources.fits"
+        for column, value, message in (
+            ("QFLG", "", "psf.sources.fits: QFLG .'', 'Q'., not one of ABCDEHX"),
+            ("SNR", np.nan, "psf.sources.fits: 1 usable rows without a positive SNR"),
+            ("SNR", 0.0, "psf.sources.fits: 1 usable rows without a positive SNR"),
+        ):
+            with self.subTest(column=column, value=value):
+                files.write(path, files.build())
+                with fits.open(path, mode="update") as f:
+                    f[1].data[column][0] = value
+                    if column == "QFLG":
+                        f[1].data[column][1] = "Q"
+                with open(path, "rb") as f:
+                    before = f.read()
+                with self.assertRaisesRegex(PipelineValueError, message):
+                    psfcatalog.refresh_catalog(path, 0.01)
+                with open(path, "rb") as f:
+                    self.assertEqual(f.read(), before)
 
     def test_columns_shared_with_the_sextractor_list(self):
         """Same name, same type and unit."""

@@ -208,19 +208,19 @@ def peakfind(ims, models, isigs, dq, psfs, *,
     
     sigim, modelsigim = significance_image(ims, models, isigs, psfstamps, band_weights=band_weights, sz=psfsz)
 
-    # weighted combined images
-    w_invvar = [w * (isig**2) for w, isig in zip(band_weights, isigs)]
-    den = np.clip(np.sum(w_invvar, axis=0), 1e-30, np.inf)  
-    im_tot    = np.sum([wiv * im  for wiv, im  in zip(w_invvar, ims)],    axis=0) / den
-    model_tot = np.sum([wiv * mod for wiv, mod in zip(w_invvar, models)], axis=0) / den
-    
-    den_var = np.clip(np.sum([(w**2) * (isig**2) for w, isig in zip(band_weights, isigs)], axis=0),1e-30, np.inf) 
-    isig_tot = den / np.sqrt(den_var)
-    
-    # Weighted PSFstamp st each band’s PSF contributes proportional to that band's contribution to the combined image
     if len(ims) == 1:  # vircampype patch 3: nothing to average; masked pixels keep the weight 0
-        isig_tot, psf_tot = isigs[0], psfstamps[0]  # vircampype patch 3
-    else:  # vircampype patch 3
+        isig_tot, psf_tot, im_tot, model_tot = isigs[0], psfstamps[0], ims[0], models[0]  # vircampype patch 3
+    else:  # vircampype patch 3: the lines of upstream
+        # weighted combined images
+        w_invvar = [w * (isig**2) for w, isig in zip(band_weights, isigs)]
+        den = np.clip(np.sum(w_invvar, axis=0), 1e-30, np.inf)  
+        im_tot    = np.sum([wiv * im  for wiv, im  in zip(w_invvar, ims)],    axis=0) / den
+        model_tot = np.sum([wiv * mod for wiv, mod in zip(w_invvar, models)], axis=0) / den
+        
+        den_var = np.clip(np.sum([(w**2) * (isig**2) for w, isig in zip(band_weights, isigs)], axis=0),1e-30, np.inf) 
+        isig_tot = den / np.sqrt(den_var)
+        
+        # Weighted PSFstamp st each band’s PSF contributes proportional to that band's contribution to the combined image
         wavg = np.array([np.median(w * isig**2) for w, isig in zip(band_weights, isigs)], dtype=float)
         wavg /= wavg.sum()
         psf_tot = np.sum([wi * p for wi, p in zip(wavg, psfstamps)], axis=0)
@@ -882,14 +882,11 @@ def sky_im(im, weight=None, npix=20, order=1):
         usedpix[m] = 1
         count += 1
         if count > 100:
-            m = usedpix == 0
-            val[m] = np.median(im)
-            print('Sky estimation failed badly.')
-            break
+            raise ValueError(f"no bin of {npix:.0f} px has 20 good pixels for the sky")  # vircampype patch 7: upstream went on with the median of the image
     x = np.arange(im.shape[0])
     y = np.arange(im.shape[1])
-    xc = (xg[:-1]+xg[1:])/2.
-    yc = (yg[:-1]+yg[1:])/2.
+    xc = (xg[:-1]+xg[1:]-1)/2.  # vircampype patch 8: the center of the pixels of a bin; upstream was half a pixel off
+    yc = (yg[:-1]+yg[1:]-1)/2.  # vircampype patch 8
     from scipy.ndimage import map_coordinates
     xp = np.interp(x, xc, np.arange(len(xc), dtype='f4'))
     yp = np.interp(y, yc, np.arange(len(yc), dtype='f4'))
@@ -901,8 +898,8 @@ def sky_im(im, weight=None, npix=20, order=1):
     return bg
 
 
-def get_sizes(x, y, imbs, weight=None, blist=None, blistsz=299,
-              cutofflist=None):
+def get_sizes(x, y, imbs, weight=None, listed=None, blistsz=299,
+              cutofflist=None):  # vircampype patch 10: listed (bool per source) instead of blist
     if cutofflist is None:
         cutofflist = [
             (-np.inf, 19), (1000, 59), (20000, 149)]
@@ -926,13 +923,9 @@ def get_sizes(x, y, imbs, weight=None, blist=None, blistsz=299,
         print('Too many bright sources, using smaller PSF stamp size...')
         sz[peakbright > cutofflist[-2][0]] = cutofflist[-2][1]
 
-    # sources near listed sources get very big PSF
-    if blist is not None and len(x) > 0:
-        for xb, yb in zip(blist[0], blist[1]):
-            dist2 = (x-xb)**2 + (y-yb)**2
-            indclose = np.argmin(dist2)
-            if dist2[indclose] < 5**2:
-                sz[indclose] = blistsz
+    # listed sources get very big PSF
+    if listed is not None:  # vircampype patch 10: upstream took the source nearest to a listed position
+        sz[listed] = blistsz  # vircampype patch 10
     return sz
 
 
@@ -971,16 +964,12 @@ def refit_psf_from_stamps(psf, x, y, xcen, ycen, stamps, name=None,
     return psf, xnew, ynew
 
 
-class MaxStarsError(RuntimeError):  # vircampype patch 4
-    """More sources than ``maxstars`` before pruning."""
-
-
 def fit_im(images, psfs, weights=None, dq=None, band_weights=None,
                 psfderiv=True, nskyx=0, nskyy=0, refit_psf=False,
                 verbose=False, miniter=4, maxiter=10, blist=None,
                 maxstars=40000, ntilex=1, ntiley=1, fewstars=100, threshold=5,
                 ccd=None, plot=False, titer_thresh=2, blendthreshu=2,
-                psfvalsharpcutfac=0.7, psfsharpsat=0.7):
+                psfvalsharpcutfac=0.7, psfsharpsat=0.7, maxmove=3.0):  # vircampype patch 10: maxmove
     """
     Handles both:
       - Single-band inputs (im, psf, weight)
@@ -1036,6 +1025,7 @@ def fit_im(images, psfs, weights=None, dq=None, band_weights=None,
     xa = np.zeros(0, dtype='f4')
     ya = np.zeros(0, dtype='f4')
     passno = np.zeros(0, dtype='i4')
+    listed = np.zeros(0, dtype='i4')  # vircampype patch 10: row in blist of every source, -1 for a peak
     guessflux, guesssky = None, None
     titer, lastiter = -1, -1
     skypar = {}  # per-tile sky parameters
@@ -1064,7 +1054,7 @@ def fit_im(images, psfs, weights=None, dq=None, band_weights=None,
             xn, yn, sigim, modelsigim = peakfind([images[b]-models[b]-hskys[b] for b in range(B)],
                                             [models[b]-mskys[b] for b in range(B)],
                                             weights, dq, psfs, band_weights=band_weights,
-                                            keepsat=(titer == 0),
+                                            keepsat=False,  # vircampype patch 6: no peak on a masked pixel; upstream allowed them in the first pass
                                             blendthreshold=blendthresh,
                                             threshold=threshold,
                                             psfvalsharpcutfac=psfvalsharpcutfac,
@@ -1084,24 +1074,26 @@ def fit_im(images, psfs, weights=None, dq=None, band_weights=None,
                 xn, yn = (c[keep] for c in (xn, yn))
 
             # Add bright-star list if provided
+            newlisted = np.full(len(xn), -1, dtype='i4')  # vircampype patch 10
             if (titer == 0) and (blist is not None):
-                xnb, ynb = add_bright_stars(xn, yn, blist, images[0])
-                xn = np.concatenate([xn, xnb]).astype('f4')
-                yn = np.concatenate([yn, ynb]).astype('f4')
+                xn = np.concatenate([xn, blist[0]]).astype('f4')  # vircampype patch 10: all of them; upstream left out those within 5 px of a peak
+                yn = np.concatenate([yn, blist[1]]).astype('f4')  # vircampype patch 10
+                newlisted = np.concatenate([newlisted, np.arange(len(blist[0]), dtype='i4')])  # vircampype patch 10
 
             # Append new detections
             xa = np.concatenate([xa, xn]).astype('f4')
             ya = np.concatenate([ya, yn]).astype('f4')
             passno = np.concatenate([passno, np.zeros(len(xn), dtype='i4') + titer])
+            listed = np.concatenate([listed, newlisted])  # vircampype patch 10
         else:
             xn, yn = np.zeros(0, dtype='f4'), np.zeros(0, dtype='f4')
 
         # Stopping criterion
         if titer != lastiter:
-            if len(xa) > maxstars:  # vircampype patch 4: before the matrix is allocated; upstream went on without detection
-                raise MaxStarsError(f"{len(xa)} sources before pruning in pass {titer+1}, more than {maxstars}")  # vircampype patch 4
+            iter_history[-1]["converged"] = len(xn) < fewstars  # vircampype patch 5
             if (titer == maxiter-1) or (
-                (titer >= miniter-1 and len(xn) < fewstars)):  # vircampype patch 4
+                (titer >= miniter-1 and len(xn) < fewstars)) or (
+                len(xa) > maxstars):
                 lastiter = titer + 1
 
         # Prepare PSFs, fluxes, and skys
@@ -1110,7 +1102,7 @@ def fit_im(images, psfs, weights=None, dq=None, band_weights=None,
             resid = images[b] - hskys[b] - mskys[b]
             # we probably don't want the sizes to change very much.  hsky certainly
             # will change a bit from iteration to iteration, though.
-            sz = get_sizes(xa, ya, resid, weight=weights[b], blist=blist)
+            sz = get_sizes(xa, ya, resid, weight=weights[b], listed=listed >= 0)  # vircampype patch 10
             sz_b.append(sz)
             minsz_b.append(np.min(sz) if len(sz) else 19)
 
@@ -1154,6 +1146,9 @@ def fit_im(images, psfs, weights=None, dq=None, band_weights=None,
             # Sources in this subregion (shared positions across all bands)
             mbda = in_bounds(xa, ya, [bdxaf-0.5, bdxal-0.5], [bdyaf-0.5, bdyal-0.5])
             if not np.any(mbda): 
+                for b in range(B):  # vircampype patch 9: no source left; upstream kept the model of the last pass
+                    models[b][np.s_[bdxf:bdxl, bdyf:bdyl]] = 0  # vircampype patch 9
+                    mskys[b][np.s_[bdxf:bdxl, bdyf:bdyl]] = 0  # vircampype patch 9
                 continue
             mbd = in_bounds(xa, ya, [bdxf-0.5, bdxl-0.5], [bdyf-0.5, bdyl-0.5])
         
@@ -1232,6 +1227,15 @@ def fit_im(images, psfs, weights=None, dq=None, band_weights=None,
 
         # Final iteration: compute stats
         if titer == lastiter:
+            gone = (listed >= 0) & ~np.any(flux[:B*N].reshape(B, N) > 0, axis=0)  # vircampype patch 10
+            if np.any(gone):  # vircampype patch 10: without these, the last pass again
+                for b in range(B):  # vircampype patch 10: nor their light in the model, the sky is measured on image - model
+                    psfgone = build_psf_list(xa[gone], ya[gone], psfs[b], sz_b[b][gone], psfderiv=False)  # vircampype patch 10
+                    models[b] -= build_model(xa[gone], ya[gone], flux[b*N:(b+1)*N][gone], *shape, psflist=psfgone)  # vircampype patch 10
+                xa, ya, passno, listed = (c[~gone] for c in (xa, ya, passno, listed))  # vircampype patch 10
+                guessflux = flux[:B*N].reshape(B, N)[:, ~gone].ravel()  # vircampype patch 10
+                lastiter += 1  # vircampype patch 10
+                continue  # vircampype patch 10
             stats = compute_stats(xa-np.round(xa), ya-np.round(ya), stamps, flux)
             if dq is not None:
                 stats['flags'] = extract_im(xa, ya, dq).astype('i4')
@@ -1297,16 +1301,17 @@ def fit_im(images, psfs, weights=None, dq=None, band_weights=None,
             xcen[m] /= (dcen[m] + 1e-20); ycen[m] /= (dcen[m] + 1e-20)
         xa = np.clip(xa + xcen, -0.499, shape[0]-0.501)
         ya = np.clip(ya + ycen, -0.499, shape[1]-0.501)
+        on = listed >= 0  # vircampype patch 10
+        if np.any(on):  # vircampype patch 10: a listed star stays within maxmove px of its position in the list
+            xb, yb = (np.asarray(blist[k], dtype='f8')[listed[on]] for k in (0, 1))  # vircampype patch 10
+            shrink = maxmove / np.maximum(np.hypot(xa[on]-xb, ya[on]-yb), maxmove)  # vircampype patch 10
+            xa[on] = xb + (xa[on]-xb)*shrink  # vircampype patch 10
+            ya[on] = yb + (ya[on]-yb)*shrink  # vircampype patch 10
 
         # Flux uncertainty and pruning
         # vircampype patch 1: stamps[4] = flux * PSF, multiply by |flux| to get the flux error of the unit PSF
         fluxunc_b = np.sum(stamps[4]**2 * stamps[3]**2, axis=(2, 3))  # vircampype patch 1
         fluxunc_b = np.abs(flux[:B*N].reshape(B, N)) * (fluxunc_b + (fluxunc_b == 0)*1e-20)**(-0.5)  # vircampype patch 1
-        # for very bright stars, fluxunc_b is unreliable because the entire
-        # (small) stamp is saturated.
-        # these stars all have very bright inferred fluxes
-        # i.e., 50k saturates, so we can cut there.
-        
         guessflux_b = np.vstack([flux[b*N:(b+1)*N] for b in range(B)])
         B, N = guessflux_b.shape
 
@@ -1320,9 +1325,13 @@ def fit_im(images, psfs, weights=None, dq=None, band_weights=None,
         snr_b = guessflux_b / (fluxunc_b + 1e-20)
         snr_joint = np.sqrt(np.sum(np.clip(snr_b, 0, np.inf)**2, axis=0))          # |SNR| by construction
         bright_joint = snr_joint > threshold*3/5.
-        bright_satur = np.any(guessflux_b > 1e5, axis=0)
-        brightenough = bright_joint | bright_satur
-        isolatedenough = cull_near(xa, ya, snr_joint)
+        # the stamp of a listed star can be masked, its S/N means nothing
+        brightenough = np.where(on, np.any(guessflux_b > 0, axis=0), bright_joint)  # vircampype patch 10: upstream kept every source with a flux above 1e5, which depends on the image units
+        star = on & brightenough  # vircampype patch 10
+        isolatedenough = cull_near(xa, ya, np.where(star, np.inf, snr_joint))  # vircampype patch 10
+        star = np.flatnonzero(star)  # vircampype patch 10: of two listed stars the one with more flux stays, then the first of the list
+        star = star[np.lexsort((-listed[star], np.max(guessflux_b[:, star], axis=0)))]  # vircampype patch 10
+        isolatedenough[star] &= cull_near(xa[star], ya[star], np.arange(len(star)))  # vircampype patch 10
         # print("removed close:", np.sum(~isolatedenough), "removed faint:", np.sum(~brightenough & isolatedenough))
             
         keep = brightenough & isolatedenough
@@ -1344,6 +1353,7 @@ def fit_im(images, psfs, weights=None, dq=None, band_weights=None,
         
         xa, ya = xa[keep], ya[keep]
         passno = passno[keep]
+        listed = listed[keep]  # vircampype patch 10
         guessflux_b = guessflux_b[:, keep]
         guessflux = guessflux_b.ravel(order='C')
 
@@ -1370,7 +1380,7 @@ def fit_im(images, psfs, weights=None, dq=None, band_weights=None,
     stars = OrderedDict(
         [('x', xa.astype('f8')), ('y', ya.astype('f8'))] +
         [(f'flux_b{b}', flux_b[b].astype('f4')) for b in range(B)] +
-        [('passno', passno)] +
+        [('passno', passno), ('listed', listed)] +  # vircampype patch 10: listed
         [(f, stats[f]) for f in stats]
     )
 
@@ -1397,6 +1407,7 @@ def fit_im(images, psfs, weights=None, dq=None, band_weights=None,
     "sky":   [skys[b] + mskys[b] for b in range(B)],
     "psfs": psfs,
     "iter_history": iter_history,
+    "passes": titer + 1,  # vircampype patch 10: with the repeated ones
     }
     return result
     
@@ -1742,23 +1753,6 @@ def match_xy(x1, y1, x2, y2, neighbors=1):
     dist = dist
     m = m1 < len(x1)  # possible if fewer than neighbors elements in x1.
     return m1[m], m2[m], dist[m]
-
-
-def add_bright_stars(xa, ya, blist, im):
-    xout = []
-    yout = []
-    for x, y, mag in zip(*blist):
-        if ((x < -0.499) or (x > im.shape[0]-0.501) or
-            (y < -0.499) or (y > im.shape[1]-0.501)):
-            continue
-        if len(xa) > 0:
-            mindist2 = np.min((x-xa)**2 + (y-ya)**2)
-        else:
-            mindist2 = 9999
-        if mindist2 > 5**2:
-            xout.append(x)
-            yout.append(y)
-    return (np.array(xout, dtype='f4'), np.array(yout, dtype='f4'))
 
 
 # This is almost entirely deprecated for the psf.py module... go look there.

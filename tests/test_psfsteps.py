@@ -54,7 +54,8 @@ class TestPsfMix(StepCase):
         with self.assertRaisesRegex(PipelineValueError, "no CHECKSUM"):
             Pipeline.check_psf_mix(stub)
         fits.PrimaryHDU(header=header).writeto(path, checksum=True, overwrite=True)
-        Pipeline.check_psf_mix(stub)
+        with self.assertRaisesRegex(PipelineValueError, "psfmix.fits: needs one table"):
+            Pipeline.check_psf_mix(stub)
         os.remove(path)
         self.setup.build_stacks = True
         Pipeline.check_psf_mix(stub)
@@ -137,13 +138,22 @@ class TestPsfCatalog(StepCase):
     def test_catalog(self):
         calls, setup = self.calls, self.setup
         self.fit.tile.name = setup.name
+
+        def zero_point(*args):  # the processes of the fit have ended
+            self.fit.__exit__.assert_called_once()
+            return (24.9, 0.001, 345), "share", "calibrators"
+
+        calls.zero_point.side_effect = zero_point
         Tile.build_psf_catalog(self.tile)
         path_ctab = self.path.replace(".fits", ".full.fits.ctab")
         inputs = calls.psf_inputs.return_value
         stacks = calls.read_mix.return_value.stacks
         calls.psf_inputs.assert_called_once_with(self.path, [], stacks=stacks)
         calls.TileFit.assert_called_once_with(
-            inputs, setup.path_coadd_background, calls.read_mix.return_value, 2
+            inputs=inputs,
+            path_background=setup.path_coadd_background,
+            mix=calls.read_mix.return_value,
+            n_workers=2,
         )
         calls.read_reference.assert_called_once_with(
             self.master, inputs.band, path_ctab
@@ -208,6 +218,13 @@ class TestPsfCatalog(StepCase):
             Tile.build_psf_catalog(self.tile)
         self.assertFalse(os.path.exists(self.setup.path_coadd_psf_images))
         self.calls.write_catalog.assert_not_called()
+
+    def test_images_that_cannot_be_removed(self):
+        with (
+            patch("os.remove", side_effect=PermissionError("images")),
+            self.assertRaisesRegex(PermissionError, "images"),
+        ):
+            Tile.build_psf_catalog(self.tile)
 
 
 if __name__ == "__main__":

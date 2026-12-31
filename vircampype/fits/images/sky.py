@@ -1,3 +1,4 @@
+import contextlib
 import gc
 import glob
 import logging
@@ -4352,7 +4353,12 @@ class Tile(SkyImages):
         gaia = None
         if setup.qc_plots:
             gaia = psfqc.read_gaia(self.get_master_astrometry())
-        fit = TileFit(inputs, setup.path_coadd_background, mix, setup.n_jobs_psf)
+        fit = TileFit(
+            inputs=inputs,
+            path_background=setup.path_coadd_background,
+            mix=mix,
+            n_workers=setup.n_jobs_psf,
+        )
         try:
             with fit:
                 k_sigma, blocks = fit.noise()
@@ -4457,7 +4463,8 @@ class Tile(SkyImages):
                     dpi=setup.qc_plot_dpi,
                 )
         finally:
-            remove_file(path_images)
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(path_images)
 
 
 class MasterSky(MasterImages):

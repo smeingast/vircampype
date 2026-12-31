@@ -216,6 +216,17 @@ class TestReference(unittest.TestCase):
             # brighter than the limit, also with bad flags
             self.assertEqual(ref.bright_mag.tolist(), [5.0, 11.7])
             np.testing.assert_allclose(ref.bright_sky.dec.deg, [7, 8])
+            # without a position: an error only for a bright star, masked ones have no mag
+            table["RAJ2000"][[1, 2]] = np.nan
+            table["Kmag"][5], table["Kmag"].mask[4] = 11.754, True
+            table["DEJ2000"][4] = np.nan
+            ref = read_reference(master, "Ks", path)
+            self.assertEqual((ref.mag.tolist(), ref.bright_mag.tolist()), ([], [5.0]))
+            table["DEJ2000"][3] = np.nan
+            message = "M.tab: 1 stars brighter than 11.754 mag without a position"
+            with self.assertRaisesRegex(PipelineValueError, message):
+                read_reference(master, "Ks", path)
+            table["DEJ2000"][3] = 7.0
             with self.assertRaisesRegex(PipelineValueError, "T.ctab: band Y"):
                 read_reference(master, "Y", path)
             master.setup.phot_reference_catalog = "UKIDSS"

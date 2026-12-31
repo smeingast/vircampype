@@ -1,8 +1,8 @@
 """Fit of a whole tile with crowdsource (PSF photometry, 4.0).
 
-The tile is fitted in windows of 1324 x 1324 px. The core of a window is one cell of a
-1024 px grid, the margin around it 150 px; at the edge of the tile the window is moved
-inwards. Only sources, model and sky of the core are kept.
+The tile is fitted in windows of 1424 x 1424 px. The core of a window is one cell of a
+1024 px grid, the margin around it 200 px, half the largest stamp of the PSF; at the edge
+of the tile the window is moved inwards. Only sources, model and sky of the core are kept.
 
 Two passes over the blocks: the noise width of every block, whose median over the tile is
 the factor K_SIGMA between the noise of the detection images (``tools/detection.py``) and
@@ -36,18 +36,28 @@ from scipy import ndimage
 from scipy.spatial import cKDTree
 
 from vircampype.external.crowdsource import crowdsource_base as cb
+from vircampype.fits.tables.sextractor import _sample_statistics_grid
 from vircampype.pipeline.errors import PipelineError, PipelineValueError
 from vircampype.tools.detection import detection_arrays, model_cutout, read_background
 from vircampype.tools.psfinputs import (
     PsfInputs,
+    catalog_positions,
     named_errors,
     pixel_scale,
     positive_card,
     read_pixels,
     replacing,
+    same_grid,
 )
-from vircampype.tools.psfmix import PsfMix, StackPSF, check_mix, read_mix
-from vircampype.tools.psfwing import RNORM, saturated_groups
+from vircampype.tools.psfmix import (
+    STAMP_MAX,
+    TAPER,
+    PsfMix,
+    StackPSF,
+    check_mix,
+    read_mix,
+)
+from vircampype.tools.psfwing import RNORM, saturated_records
 
 log = logging.getLogger(__name__)
 
@@ -65,20 +75,23 @@ __all__ = [
 ]
 
 CORE = 1024  # px
-MARGIN = 150  # px
+MARGIN = STAMP_MAX // 2 + 1  # px; every star whose model reaches the core is fitted
 SIZE = CORE + 2 * MARGIN  # window (px)
 
 THRESHOLD = 5.0  # detection, sigma
-# Sources of a window before pruning, for at most 12 GB per process. Measured in windows
-# with 1,000 to 45,200 sources: peak memory = 1.0 GB + 0.13 MB per source, up to 0.5 GB
-# more; with a detection threshold of 1.2 sigma 71,400 sources took 7.8 GB
-MAX_STARS = 80000
+# Estimate of the peak memory of a process: a base, a term per source and one per pixel of
+# the stamps. Not below any measured peak: windows with 1,000 to 45,200 sources with small
+# stamps took 1.0 GB + 0.13 MB per source, up to 0.5 GB more; 2,600 sources and 18 stamps
+# of 399 px 2.3 GB; 32,000 and 146 7.0 GB; 919 stamps of 399 px 11.0 GB
+BYTES_BASE, BYTES_SOURCE, BYTES_PIXEL = 1.8e9, 0.11e6, 68
+MAX_BYTES = 13e9
 MAX_ITER = 10  # passes of crowdsource, one more for the final numbers
 SHARP_FACTOR = 0.35  # psfvalsharpcutfac of fit_im, applied to all pixels
-STAMP_FAINT, STAMP_BRIGHT, STAMP_SAT = 19, 59, 299  # px
+STAMP_FAINT, STAMP_BRIGHT, STAMP_SAT = 19, 59, STAMP_MAX  # px
+SAT_MOVE = 3.0  # px, a saturated star stays this close to the center of its pixels
 PEAK_BRIGHT = 100.0  # significance of the peak pixel above which a star is bright
-DEBLEND_RADIUS = 12.0  # px around saturated pixels where peaks are not split
-BLIST_RADIUS = 5.0  # px, the rule of crowdsource itself in get_sizes
+DEBLEND_RADIUS = 12.0  # px around the masks of saturated stars, peaks are not split
+SKY_RADIUS = 60  # px around them that are no blank sky; the larger of the two zones
 SUPPORT_MIN = 0.8  # share of the PSF on usable pixels of a VALID source
 SHAPES = ("FWHM", "ELLIPTICITY")  # px, 1 - b/a; see source_shapes
 SHAPE_WEIGHT = 1.5  # sigma of the weight of the moments / sigma of the tile PSF
@@ -124,7 +137,7 @@ class Block:
 def make_blocks(shape: tuple[int, int]) -> list[Block]:
     ny, nx = shape
     if min(ny, nx) < SIZE:
-        raise PipelineValueError(f"Tile of {shape} px is smaller than one window")
+        raise PipelineValueError(f"{nx} x {ny} px, needs {SIZE} px or more in x and y")
     out, columns = [], range(0, nx, CORE)
     step = max(100, len(columns))  # keeps the numbers unique on wide tiles
     for r, cy in enumerate(range(0, ny, CORE)):
@@ -146,16 +159,15 @@ class _Tile:
     name: str
     path_tile: str
     path_weight: str
-    path_satmap: str
     path_background: str
     path_mix: str
     shape: tuple[int, int]
-    saturate: float
     sigfac: float  # noise = sigfac / sqrt(weight), from the background product
     fwhm: float  # px
     catalog: np.ndarray  # x, y of the full catalog (2, n)
     flux_max: np.ndarray  # its FLUX_MAX
-    satstars: np.ndarray  # x, y of the saturated stars (2, n)
+    records: np.ndarray  # x, y of the saturated stars (2, n), see saturated_records
+    pixels: np.ndarray  # row, column of all their pixels (2, n)
 
 
 @dataclass
@@ -168,11 +180,16 @@ class Window:
     sigma: np.ndarray
     weight: np.ndarray
     good: np.ndarray  # pixels that enter the fit
-    sat: np.ndarray  # saturated pixels, not grown
-    satgrown: np.ndarray  # saturated pixels that get weight 0
+    to_sat: np.ndarray  # px to the masks of saturated stars, see _to_saturated
     catalog: np.ndarray  # x, y in the window (2, n)
     flux_max: np.ndarray
-    satstars: np.ndarray  # x, y in the window (2, n)
+    satstars: np.ndarray  # numbers of the saturated stars with their center here
+    start: np.ndarray  # x, y of these in the window (2, n)
+
+    @property
+    def sat(self) -> np.ndarray:
+        """Pixels of saturated stars."""
+        return self.to_sat == 0
 
     def isig(self, k_sigma: float = 1.0) -> np.ndarray:
         """1 / noise as crowdsource wants it, 0 on masked pixels."""
@@ -194,33 +211,21 @@ def _init_worker(tile: _Tile) -> None:
     _load(tile)
 
 
-def _masks(
-    image: np.ndarray,
-    weight: np.ndarray,
-    satmap: np.ndarray,
-    sigma: np.ndarray,
-    saturate: float,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """(good, saturated, saturated and grown by one pixel). Only the saturation map says
-    what is saturated: SATURATE of a tile is the lowest of its inputs, and good stars
-    have pixels above it."""
-    box = np.ones((3, 3), bool)
-    finite = np.isfinite(image)
-    sat = satmap > 0
-    grown = ndimage.binary_dilation(sat, box)
-    # The map of the brightest stars is a ring: the pixels inside read low or negative and
-    # are not marked. Close the ring. It can have gaps in the map, so pixels above
-    # SATURATE count as ring here. Where a ring encloses such a hole, all its pixels are
-    # masked; nowhere else does SATURATE mask anything.
-    ring = grown | (finite & (image > saturate))
-    holes = ndimage.binary_fill_holes(ring) & ~ring
-    rings, _ = ndimage.label(ring, box)
-    around = np.unique(rings[ndimage.binary_dilation(holes, box) & ring])
-    core = holes | (np.isin(rings, around) & ~grown)
-    grown |= core
-    sat |= core
-    usable = finite & np.isfinite(sigma) & (sigma < SIGMA_BAD) & (weight > 0)
-    return usable & ~grown, sat, grown
+def _to_saturated(b: Block, pixels: np.ndarray) -> np.ndarray:
+    """Distance (px) of the pixels of a window to the masks of the saturated stars, 0 on
+    them. A mask is the pixels of a star (row, column on the tile), grown by one pixel.
+    Right up to SKY_RADIUS, also next to a star outside the window."""
+    edge = SKY_RADIUS + 1
+    size = SIZE + 2 * edge
+    rows, columns = pixels - np.array([[b.y0 - edge], [b.x0 - edge]])
+    here = (rows >= 0) & (rows < size) & (columns >= 0) & (columns < size)
+    if not here.any():
+        return np.full((SIZE, SIZE), np.inf, "f4")
+    free = np.ones((size, size), bool)
+    free[rows[here], columns[here]] = False
+    free = ndimage.binary_erosion(free, np.ones((3, 3)), border_value=1)
+    away = ndimage.distance_transform_edt(free)
+    return away[edge:-edge, edge:-edge].astype("f4")
 
 
 def read_window(b: Block) -> Window:
@@ -228,15 +233,17 @@ def read_window(b: Block) -> Window:
     tile = _TILE[0]
     where = f"{tile.path_tile}, block {b.number:04d}"
     sl = np.s_[b.y0 : b.y0 + SIZE, b.x0 : b.x0 + SIZE]
-    paths = (tile.path_tile, tile.path_weight, tile.path_satmap)
-    image, weight, satmap = (read_pixels(p, 0, sl).astype("f4") for p in paths)
+    paths = (tile.path_tile, tile.path_weight)
+    image, weight = (read_pixels(p, 0, sl).astype("f4") for p in paths)
     m, q = model_cutout(tile.path_background, image.shape, b.x0, b.y0, tile.shape)
     if not np.isfinite(m).all():
         raise PipelineValueError(f"{where}: background not finite")
     sigma = detection_arrays(image, weight, m, q, tile.sigfac)[1].astype("f4")
     if not np.isfinite(sigma[np.isfinite(image) & (weight > 0)]).all():
         raise PipelineValueError(f"{where}: noise not finite")
-    good, sat, grown = _masks(image, weight, satmap, sigma, tile.saturate)
+    to_sat = _to_saturated(b, tile.pixels)
+    good = np.isfinite(image) & np.isfinite(sigma) & (sigma < SIGMA_BAD)
+    good &= (weight > 0) & (to_sat > 0)
     if (sigma[good] <= 0).any():
         raise PipelineValueError(f"{where}: noise <= 0 on good pixels")
 
@@ -246,6 +253,7 @@ def read_window(b: Block) -> Window:
         return np.array([x[ok], y[ok]]), ok
 
     catalog, ok = inside(tile.catalog)
+    start, on = inside(tile.records)
     return Window(
         where=where,
         image=np.where(np.isfinite(image), image, 0).astype("f4"),
@@ -253,11 +261,11 @@ def read_window(b: Block) -> Window:
         sigma=sigma,
         weight=weight,
         good=good,
-        sat=sat,
-        satgrown=grown,
+        to_sat=to_sat,
         catalog=catalog,
         flux_max=tile.flux_max[ok],
-        satstars=inside(tile.satstars)[0],
+        satstars=np.flatnonzero(on),
+        start=start,
     )
 
 
@@ -265,7 +273,8 @@ def window_psf(b: Block, win: Window) -> StackPSF:
     """PSF of a window; stops if it is not normalized or if the weights of the stacks do
     not add up to the weight of the tile, i.e. the stacks are not those of the tile."""
     psf = StackPSF(_MIX[0], b.x0, b.y0, SIZE, win.where)
-    stamp = psf(SIZE // 2, SIZE // 2, stampsz=STAMP_BRIGHT)
+    center = psf.nearest[:, SIZE // 2, SIZE // 2]  # or the nearest pixel with a stack
+    stamp = psf(*center, stampsz=STAMP_BRIGHT)
     g = np.arange(STAMP_BRIGHT) - STAMP_BRIGHT // 2
     total = float(stamp[g[:, None] ** 2 + g[None, :] ** 2 <= RNORM**2].sum())
     if not abs(total - 1) < 0.05:
@@ -285,15 +294,13 @@ def window_psf(b: Block, win: Window) -> StackPSF:
 
 def _blank_sky(win: Window, fwhm: float) -> np.ndarray:
     """Pixels away from the sources of the full catalog (2.5 FWHM + 4 px per magnitude
-    above a 20 sigma peak, at most 60 px) and 60 px from saturated pixels."""
+    above a 20 sigma peak, at most 60 px) and from saturated stars."""
     (x, y), shape = win.catalog, win.image.shape
     ix = np.clip(np.rint(x).astype(int), 0, shape[1] - 1)
     iy = np.clip(np.rint(y).astype(int), 0, shape[0] - 1)
     snr = np.maximum(win.flux_max / win.sigma[iy, ix], 1e-6)
     r = np.minimum(2.5 * fwhm + np.maximum(0, 10 * np.log10(snr / 20)), 60)
-    mask = ~win.good
-    if win.sat.any():
-        mask |= ndimage.distance_transform_edt(~win.sat) <= 60
+    mask = ~win.good | (win.to_sat <= SKY_RADIUS)
     for a, b, c in zip(x, y, r):
         k = int(np.ceil(c)) + 1
         ya, yb = max(0, int(b) - k), min(shape[0], int(b) + k + 1)
@@ -332,37 +339,34 @@ def noise_width(b: Block) -> tuple[bool, float | None]:
 
 
 @contextlib.contextmanager
-def stamp_sizes(
-    peak: np.ndarray, large: np.ndarray, blist: list | None
-) -> Iterator[list[np.ndarray]]:
+def stamp_sizes(peak: np.ndarray) -> Iterator[list[np.ndarray]]:
     """
     Replace ``get_sizes`` of crowdsource_base during one fit; yields a list that holds the
-    sizes of the last call. The function is put back in any case, but the change acts on
-    the whole process: never use it in threads.
+    sizes of the last call. crowdsource calls it before it allocates stamps and matrix, so
+    a window that needs too much memory for them stops here. The function is put back in
+    any case, but the change acts on the whole process: never use it in threads.
 
     Parameters
     ----------
     peak : ndarray
         Significance of every pixel of image - background; sets the stamp size.
-    large : ndarray
-        Pixels where a source gets the largest stamp.
-    blist : list, optional
-        Positions of the saturated stars as for ``fit_im``.
     """
     last: list[np.ndarray] = []
     orig = cb.get_sizes
 
-    def get_sizes(x, y, imbs, weight=None, blist=blist, **_):
+    def get_sizes(x, y, imbs, listed: np.ndarray, **_):
         i, j = np.round(x).astype("i4"), np.round(y).astype("i4")
         sz = np.full(len(x), STAMP_FAINT, dtype="i4")
         sz[peak[i, j] > PEAK_BRIGHT] = STAMP_BRIGHT
-        sz[large[i, j]] = STAMP_SAT
-        if blist is not None and len(x):
-            for xb, yb in zip(blist[0], blist[1]):
-                d2 = (x - xb) ** 2 + (y - yb) ** 2
-                k = np.argmin(d2)
-                if d2[k] < BLIST_RADIUS**2:
-                    sz[k] = STAMP_SAT
+        sz[listed] = STAMP_SAT
+        need = BYTES_BASE + BYTES_SOURCE * len(sz)
+        need += BYTES_PIXEL * float((sz.astype("i8") ** 2).sum())
+        if need > MAX_BYTES:
+            raise PipelineError(
+                f"{len(sz)} sources, {listed.sum()} of them saturated stars with stamps of "
+                f"{STAMP_SAT} px, need about {need / 1e9:.1f} GB, more than "
+                f"{MAX_BYTES / 1e9:g}"
+            )
         last[:] = [sz]
         return sz
 
@@ -491,10 +495,13 @@ def _catalog(
         raise PipelineValueError(f"{win.where}: flux of a source not finite")
     t = Table({"X_TILE": cy + b.x0, "Y_TILE": cx + b.y0})
     t["BLOCK"] = np.full(len(t), b.number, dtype="i4")
+    # number of the saturated star, -1 for all other sources
+    t["SATSTAR"] = np.append(win.satstars, -1)[stars["listed"]].astype("i4")
     i = np.clip(np.rint(cx).astype(int), 0, SIZE - 1)
     j = np.clip(np.rint(cy).astype(int), 0, SIZE - 1)
     with np.errstate(invalid="ignore"):
         t["VALID"] = ok & (flux > 0) & (w[i, j] > 0) & (support >= SUPPORT_MIN)
+        t["VALID"] &= t["SATSTAR"] < 0
     t["FLUX"], t["DFLUX"] = flux, dflux
     t["SNR"] = np.where(ok, flux / dflux, 0.0)
     for name, of in (("DX", "dy"), ("DY", "dx")):
@@ -527,38 +534,29 @@ def fit_window(
     """(sources, model, sky, numbers for the log) of a whole window."""
     w = win.isig(k_sigma)
     dq = np.zeros(win.image.shape, dtype="u4")
-    if win.sat.any():
-        near = ndimage.distance_transform_edt(~win.sat) <= DEBLEND_RADIUS
-        dq[near] = cb.nodeblend_maskbit
+    dq[win.to_sat <= DEBLEND_RADIUS] = cb.nodeblend_maskbit
     dq |= np.uint32(cb.sharp_maskbit)
     blist = None
-    if win.satstars.shape[1]:  # rows, columns, magnitudes (not used by crowdsource)
-        blist = [win.satstars[1], win.satstars[0], np.zeros(win.satstars.shape[1])]
-    # stars on or next to a masked saturated pixel or a good pixel above SATURATE
-    box = np.ones((3, 3), bool)
-    high = win.good & (win.image > _TILE[0].saturate)
-    large = ndimage.binary_dilation(win.satgrown, box)
-    large |= ndimage.binary_dilation(high, box)
+    if len(win.satstars):  # rows, columns
+        blist = [win.start[1], win.start[0]]
     peak = (win.image - win.background) * w
-    with stamp_sizes(peak, large, blist) as last:
-        try:
-            res = cb.fit_im(
-                win.image.copy(),
-                psf,
-                weights=w.copy(),
-                dq=dq,
-                psfderiv=True,
-                nskyx=0,
-                nskyy=0,
-                refit_psf=False,
-                blist=blist,
-                maxstars=MAX_STARS,
-                maxiter=MAX_ITER,
-                threshold=THRESHOLD,
-                psfvalsharpcutfac=SHARP_FACTOR,
-            )
-        except cb.MaxStarsError as e:
-            raise PipelineError(f"{win.where}: {e} (MAX_STARS of psffit)") from e
+    with stamp_sizes(peak) as last:
+        res = cb.fit_im(
+            win.image.copy(),
+            psf,
+            weights=w.copy(),
+            dq=dq,
+            psfderiv=True,
+            nskyx=0,
+            nskyy=0,
+            refit_psf=False,
+            blist=blist,
+            maxstars=np.inf,  # see stamp_sizes
+            maxmove=SAT_MOVE,
+            maxiter=MAX_ITER,
+            threshold=THRESHOLD,
+            psfvalsharpcutfac=SHARP_FACTOR,
+        )
     stars, sizes = res["stars"], last[0]
     if len(sizes) != len(stars):
         raise PipelineError(f"{win.where}: stamp sizes do not belong to the sources")
@@ -567,8 +565,8 @@ def fit_window(
     if not (np.isfinite(model).all() and np.isfinite(sky).all()):
         raise PipelineValueError(f"{win.where}: model or sky not finite")
     numbers = {
-        "iterations": len(res["iter_history"]) + 1,
-        "at_limit": int(len(res["iter_history"]) >= MAX_ITER),
+        "iterations": res["passes"],
+        "at_limit": int(not res["iter_history"][-1]["converged"]),
     }
     return _catalog(b, win, stars, sizes, w, psf), model, sky, numbers
 
@@ -576,11 +574,15 @@ def fit_window(
 def _fit_block(
     b: Block, k_sigma: float
 ) -> tuple[Table, np.ndarray, np.ndarray, dict[str, int]]:
-    """The fit of a window, cut to the core of its block."""
+    """The fit of a window, cut to the core of its block. A saturated star belongs to the
+    block of the center of its pixels, wherever the fit puts it: the fits of two blocks
+    can move it across their common edge."""
     win = read_window(b)
     psf = window_psf(b, win)
     cat, model, sky, numbers = fit_window(b, win, psf, k_sigma)
-    cat = cat[b.in_core(cat["X_TILE"], cat["Y_TILE"])]
+    xy, star = np.array([cat["X_TILE"], cat["Y_TILE"]]), np.asarray(cat["SATSTAR"])
+    xy[:, star >= 0] = _TILE[0].records[:, star[star >= 0]]
+    cat = cat[b.in_core(*xy)]
     x, y, flux = (np.asarray(cat[c], float) for c in ("X_TILE", "Y_TILE", "FLUX"))
     residual = win.image - sky - model
     shapes = _fitted_shapes(residual, win.good, x - b.x0, y - b.y0, flux, psf)
@@ -637,9 +639,25 @@ def _one_blas_thread() -> Iterator[None]:
                 os.environ[n] = value
 
 
+def _epochs(path_tile: str, ra, dec) -> tuple[np.ndarray, np.ndarray]:
+    """MJD and EXPTIME from the statistics images of the tile; NaN and 0 without any."""
+    base, images = path_tile.removesuffix(".fits"), []
+    for kind in ("mjd.eff", "exptime", "nimg"):
+        path = f"{base}.{kind}.fits"
+        with named_errors(path):
+            images.append(fits.getdata(path, header=True))
+        same_grid(images[0][1], images[-1][1], path)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", FITSFixedWarning)
+        x, y = WCS(images[0][1]).all_world2pix(ra, dec, 0)
+    mjd, exptime = _sample_statistics_grid(x, y, *(data for data, _ in images))[:2]
+    return mjd, exptime.astype("f4")
+
+
 class TileFit:
     """
-    Fit of one tile. Use as context manager: the worker processes live inside it.
+    Fit of one tile. Use as context manager: the worker processes live inside it. An
+    error that leaves it stops them at once.
 
     Parameters
     ----------
@@ -650,43 +668,48 @@ class TileFit:
     mix : PsfMix
         Everything of the stacks (``read_mix``); the kept file is checked here.
     n_workers : int
-        Number of processes. Each takes 1 GB + 0.13 MB per source of a window.
+        Number of processes. Each takes 1 to 1.8 GB + 0.13 MB per source of a window,
+        and about 11 MB more per saturated star.
     """
 
     def __init__(
-        self, inputs: PsfInputs, path_background: str, mix: PsfMix, n_workers: int
+        self,
+        inputs: PsfInputs,
+        path_background: str,
+        mix: PsfMix,
+        n_workers: int,
     ):
         check_mix(mix.path, inputs.path_tile, inputs.path_weight)
-        if mix.wing_radius < STAMP_SAT / 2:
+        if (last := mix.tile_law.r[-1]) < TAPER[1]:
             log.warning(
-                f"{mix.path}: PSF wings measured out to {mix.wing_radius:g} px, "
-                f"extrapolated beyond in the stamps of bright stars"
+                f"{mix.path}: PSF wings measured out to {last:.0f} px, extrapolated to "
+                f"{TAPER[1]:g} px in the stamps of saturated stars"
             )
         background = read_background(path_background, parent_shape=inputs.shape)[0]
         with named_errors(inputs.path_catalog), fits.open(inputs.path_catalog) as f:
             cat = f[2].data
-            xy = [np.asarray(cat[k], float) - 1 for k in ("XWIN_IMAGE", "YWIN_IMAGE")]
+            xy = catalog_positions(cat)
             flux_max = np.asarray(cat["FLUX_MAX"], "f4")
-        satstars = saturated_groups(read_pixels(inputs.path_satmap))[:2]
+        with named_errors(inputs.path_tile):
+            scale = pixel_scale(fits.getheader(inputs.path_tile, 0))
+            self.blocks = make_blocks(inputs.shape)
+        maps = (read_pixels(p) for p in (inputs.path_satmap, inputs.path_tile))
+        records, pixels = saturated_records(*maps, inputs.saturate)
         self.tile = _Tile(
             name=os.path.basename(inputs.path_tile).removesuffix(".fits"),
             path_tile=inputs.path_tile,
             path_weight=inputs.path_weight,
-            path_satmap=inputs.path_satmap,
             path_background=path_background,
             path_mix=mix.path,
             shape=inputs.shape,
-            saturate=inputs.saturate,
             sigfac=background["SIGFAC"],
             fwhm=positive_card(background, "FWHMPIX", path_background),
-            catalog=np.array(xy),
+            catalog=xy,
             flux_max=flux_max,
-            satstars=np.array(satstars),
+            records=np.array([records["x"], records["y"]]),
+            pixels=pixels[:2],
         )
-        with named_errors(inputs.path_tile):
-            scale = pixel_scale(fits.getheader(inputs.path_tile, 0))
         self.match_px = MATCH_RADIUS / scale
-        self.blocks = make_blocks(inputs.shape)
         self.n_workers = n_workers
         self._stack = contextlib.ExitStack()
         self._pool: ProcessPoolExecutor | None = None
@@ -704,9 +727,30 @@ class TileFit:
             self._stack = stack.pop_all()
         return self
 
-    def __exit__(self, *args) -> None:
-        self._stack.__exit__(*args)
-        self._pool = None
+    def __exit__(self, kind, *args) -> None:
+        try:
+            if kind is not None:
+                self._kill_workers()
+        except Exception:  # the error of the fit is the one to report
+            log.exception("The processes of the PSF fit could not be stopped")
+        finally:
+            try:
+                self._stack.__exit__(kind, *args)
+            finally:
+                self._pool = None
+
+    def _kill_workers(self) -> None:
+        """Stop the processes at once: the blocks they still fit take minutes. They write
+        no files. The executor itself can do this only since Python 3.14.
+
+        Not covered: a process killed from outside while it sends its result (the pool
+        waits for the rest), and Ctrl-C while the pool starts its processes (one can be
+        left)."""
+        for p in list(self._pool._processes.values()):
+            p.kill()
+        # the last writer: a result that was cut off ends here, else the pool waits for
+        # the rest of it forever
+        self._pool._result_queue._writer.close()
 
     def run(
         self, func: Callable, jobs: dict[int, tuple], what: str
@@ -778,7 +822,8 @@ class TileFit:
         -------
         Table
             All sources in the order of the blocks. A source that two blocks fitted on
-            their common edge has one row.
+            their common edge has one row. VALID needs also MJD and EXPTIME, i.e.
+            coverage by the statistics images of the tile.
         """
         by_number = {b.number: b for b in blocks}
         model, sky = (np.zeros(self.tile.shape, dtype="f4") for _ in range(2))
@@ -790,12 +835,20 @@ class TileFit:
         if sorted(cats) != sorted(by_number):
             raise PipelineError(f"{self.tile.name}: not every block came back once")
         cat = vstack([cats[n] for n in sorted(cats)], metadata_conflicts="silent")
-        double = _double_rows(cat, self.match_px)
-        cat = cat[~double]
         with named_errors(self.tile.path_tile), warnings.catch_warnings():
             warnings.simplefilter("ignore", FITSFixedWarning)
             wcs = WCS(fits.getheader(self.tile.path_tile, 0))
         cat["RA"], cat["DEC"] = wcs.all_pix2world(cat["X_TILE"], cat["Y_TILE"], 0)
+        cat["MJD"], cat["EXPTIME"] = _epochs(self.tile.path_tile, cat["RA"], cat["DEC"])
+        covered = np.ones(len(cat), bool)
+        for c in ("MJD", "EXPTIME"):
+            covered &= np.isfinite(cat[c]) & (cat[c] > 0)
+        cat["VALID"] &= covered
+        # a saturated star has only the row of its own block
+        double, star = np.zeros(len(cat), bool), np.asarray(cat["SATSTAR"])
+        double[star < 0] = _double_rows(cat[star < 0], self.match_px)
+        lost = np.setdiff1d(np.arange(self.tile.records.shape[1]), star)
+        cat = cat[~double]
         self._check(cat)
         hdus = [fits.PrimaryHDU(model), fits.ImageHDU(sky, name="SKY")]
         with replacing(path_images) as tmp:
@@ -807,20 +860,32 @@ class TileFit:
         log.info(
             f"PSF fit of {self.tile.name}: {len(cat)} sources, {valid.sum()} valid, "
             f"{len(blocks)} of {len(self.blocks)} blocks, {double.sum()} double rows at "
-            f"their edges removed, at most {most} iterations, {total['at_limit']} "
+            f"their edges removed, {(~covered[~double]).sum()} rows without coverage, "
+            f"at most {most} iterations, {total['at_limit']} "
             f"blocks at the limit; {(away > 0).sum()} valid sources with the PSF of "
             f"another pixel, up to {away.max(initial=0):.1f} px away"
+        )
+        where = ", ".join(
+            f"({x:.0f}, {y:.0f})" for x, y in self.tile.records[:, lost[:20]].T
+        )
+        where += ", ..." if len(lost) > 20 else ""
+        log.info(
+            f"{(star >= 0).sum()} saturated stars; {len(lost)} without a row, because their "
+            f"flux is not positive, the fit puts them on a brighter one or their block has "
+            f"no good pixels: {where or 'none'}"
         )
         return cat
 
     def _check(self, cat: Table) -> None:
-        """A VALID source has a usable error, shift and position."""
+        """Every source has a position, a VALID one also a usable error and shift."""
         valid = np.asarray(cat["VALID"])
         for c in ("DFLUX", "DX", "DY", "RA", "DEC"):
-            bad = valid & ~np.isfinite(np.asarray(cat[c], float))
+            bad = (valid | (c in ("RA", "DEC"))) & ~np.isfinite(
+                np.asarray(cat[c], float)
+            )
             if c == "DFLUX":
                 bad |= valid & ~(np.asarray(cat[c]) > 0)
             if bad.any():
                 raise PipelineValueError(
-                    f"{self.tile.path_tile}: {bad.sum()} valid sources with a bad {c}"
+                    f"{self.tile.path_tile}: {bad.sum()} sources with a bad {c}"
                 )

@@ -130,14 +130,19 @@ def _note_if_empty(ax, n: int) -> None:
         _too_few(ax, n)
 
 
+def _has_flag(catalog: QTable, flags: str) -> np.ndarray:
+    """Rows whose QFLG is one of ``flags``; a table read from a file has bytes."""
+    return np.isin(np.asarray(catalog["QFLG"]).astype(str), list(flags))
+
+
 def _usable(catalog: QTable) -> np.ndarray:
     """Rows with a measurement."""
-    return np.asarray(catalog["QFLG"]) != "X"
+    return ~_has_flag(catalog, "X")
 
 
 def _clean(catalog: QTable) -> np.ndarray:
     """Point sources of S/N 5 or more that are not in the halo of a bright star."""
-    return np.isin(catalog["QFLG"], ["A", "B", "C"])
+    return _has_flag(catalog, "ABC")
 
 
 def _match_reference(
@@ -923,7 +928,7 @@ def plot_morphology(
         for c in ("MAG", "SPREAD_MODEL", "SPREADERR", "SX_MAGTOT")
     )
     # the grade by MAGERR also of the extended rows
-    grade = quality_grade(catalog["MAGERR"], np.isin(catalog["QFLG"], ["X", "H"]))
+    grade = quality_grade(catalog["MAGERR"], _has_flag(catalog, "XH"))
     good = np.isin(grade, ["A", "B", "C"]) & np.isfinite(spread)
 
     fig, (left, right) = plt.subplots(ncols=2, figsize=(15, 6), layout="constrained")

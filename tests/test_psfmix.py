@@ -268,6 +268,37 @@ class TestKeptFile(Files):
         )
         damaged(bare, "no CHECKSUM or DATASUM in 11 HDUs")
 
+    def test_file_of_an_older_version(self):
+        """Undamaged, but without something that is needed now."""
+        for name, message in (
+            ("TILE_LAW", "needs one table TILE_LAW, has 0"),
+            ("SCALE", "needs one table SCALE, has 0"),
+            ("I_2", "wing laws of stacks"),
+            ("PSF_01_02", "needs one HDU PSF_01_02"),
+            ("WEIGHT_02_01", "needs one HDU WEIGHT_02_01"),
+        ):
+            with self.subTest(name):
+                self.write()
+                self.check()
+                with fits.open(self.mix, disable_image_compression=True) as f:
+                    del f[name]
+                    f[0].header["NHDU"] = len(f)
+                    f.writeto(self.mix, checksum=True, overwrite=True)
+                with self.assertRaisesRegex(
+                    PipelineValueError, f"T.psfmix.fits: {message}"
+                ):
+                    psfmix.verify_mix(self.mix, "T")
+
+    def test_psf_model_that_is_there_twice(self):
+        """``read_mix`` would take the first one."""
+        self.write()
+        with fits.open(self.mix, disable_image_compression=True) as f:
+            f.append(f["PSF_01_02"].copy())
+            f[0].header["NHDU"] = len(f)
+            f.writeto(self.mix, checksum=True, overwrite=True)
+        with self.assertRaisesRegex(PipelineValueError, "needs one HDU PSF_01_02$"):
+            psfmix.verify_mix(self.mix, "T")
+
     def test_damaged_weight_is_named(self):
         """The weights are read window by window, long after the file was checked."""
         self.write()
@@ -435,7 +466,7 @@ class TestStackPSF(Files):
         for x, size, message in (
             (np.nan, 19, "not finite"),
             (30.0, 20, "stamp size 20"),
-            (30.0, 301, "stamp size 301"),
+            (30.0, 401, "stamp size 401"),
             (30.0, 0, "stamp size 0"),
         ):
             with (
@@ -443,6 +474,22 @@ class TestStackPSF(Files):
                 self.assertRaisesRegex(PipelineValueError, message),
             ):
                 self.psf(np.array([40.0, x]), 40.0, stampsz=size)
+
+    def test_largest_stamp_goes_to_zero(self):
+        """The measured wing out to 149 px, then times a cosine that ends at 199 px."""
+        row, col, half = 30.4, 40.0, psfmix.STAMP_MAX // 2
+        stamp = self.psf(row, col, stampsz=psfmix.STAMP_MAX)
+        g = np.arange(-half, half + 1)
+        r = np.hypot(g[:, None] - 0.4, g[None, :])
+        law = SCALE[1, 1] * self.read.wings[1](np.maximum(r, 0.5))
+        ring = (r > 10) & (r < 148)
+        np.testing.assert_allclose(stamp[ring], law[ring], rtol=1e-3)
+        cosine = (1 + np.cos(np.pi * (np.clip(r, 149, 199) - 149) / 50)) / 2
+        far = r > 140
+        level = law[half, half + 149]
+        np.testing.assert_allclose(
+            stamp[far] / level, (law * cosine)[far] / level, atol=1e-3
+        )
 
     def test_derivatives(self):
         at = (np.array([30.2, 130.3]), np.array([130.4, 60.1]))

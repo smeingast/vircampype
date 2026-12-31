@@ -102,7 +102,13 @@ def read_reference(master, band: str, path_ctab: str) -> Reference:
             np.ma.filled(np.ma.asarray(table[c], float), np.nan)
             for c in (master.key_ra, master.key_dec, column, f"e_{column}")
         )
-    ok = np.isfinite(ra) & np.isfinite(dec) & np.isfinite(mag)
+    ok = np.isfinite(ra) & np.isfinite(dec)
+    if lost := int((~ok & (mag < limits[0])).sum()):
+        raise PipelineValueError(
+            f"{master.paths_full[0]}: {lost} stars brighter than {limits[0]} mag without "
+            f"a position"
+        )
+    ok &= np.isfinite(mag)
     sky = SkyCoord(ra[ok], dec[ok], unit="deg")
     mag, err, clean = mag[ok], err[ok], clean[ok]
     bright = mag < limits[0]  # also those with bad flags: they have halos too

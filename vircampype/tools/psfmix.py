@@ -6,7 +6,9 @@ the detectors that cover it, mixed by the stack weights there.
 
 A model is the PSFEx stamp inside 5 px, the wing law of its stack outside 7 px and a
 cosine blend between them, with unit flux inside r <= 6 px, times the flux scale of its
-detector (``psfwing``).
+detector (``psfwing``). From 149 to 199 px the wing goes to zero with a cosine: a step at the
+edge of a stamp would be found as sources, and a model that falls earlier leaves more light
+of spikes to be found.
 
 ``<tile>.psfmix.fits`` keeps everything needed of the stacks, so that a tile can be fitted
 again after they are gone:
@@ -52,10 +54,11 @@ WCS_CARDS = [f"{k}{i}" for k in ("CTYPE", "CUNIT", "CRVAL", "CRPIX") for i in (1
 WCS_CARDS += ["CD1_1", "CD1_2", "CD2_1", "CD2_2"]
 
 SAMPLING = 0.5  # px per step of the model grid
-GRID_HALF = 304  # half size of the model grid (steps): 299 px stamps at any shift
-STAMP_MAX = 299  # largest stamp (px)
+GRID_HALF = 404  # half size of the model grid (steps): 399 px stamps at any shift
+STAMP_MAX = 399  # largest stamp (px)
 STAMP_DEFAULT = 149
 BLEND = (5.0, 7.0)  # PSFEx model inside, wing outside, cosine between (px)
+TAPER = (149.0, 199.0)  # the wing goes to zero with a cosine (px); 199 = STAMP_MAX // 2
 CORE = 24  # half size of the PSFEx plane (steps)
 HALF_SMALL = 30  # half size of the grid of the core stamps (steps)
 STAMP_CORE = 25  # px; the core ends at 7 px
@@ -191,8 +194,8 @@ def write_mix(
 
 
 def verify_mix(path: str, tile: str) -> None:
-    """Stops if the file is not of ``tile``, or not the one that was written (reads all
-    of it)."""
+    """Stops if the file is not of ``tile``, not the one that was written (reads all of
+    it), or was written without a table or weight that is needed now."""
     if not os.path.isfile(path):
         raise PipelineFileNotFoundError(f"{path}: no PSF mix file")
     try:
@@ -218,6 +221,12 @@ def verify_mix(path: str, tile: str) -> None:
         raise PipelineValueError(
             f"{path}: no CHECKSUM or DATASUM in {len(bare)} HDUs: {', '.join(bare[:5])}"
         )
+    with fits.open(path, disable_image_compression=True) as f:
+        # astropy finds an HDU by its name in any case
+        names, scale = [h.name.upper() for h in f], load_wings(f, path)[1]
+    keys = [f"{k}_{o:02d}_{d:02d}" for o, d in scale for k in ("PSF", "WEIGHT")]
+    if bad := [k for k in keys if names.count(k) != 1]:
+        raise PipelineValueError(f"{path}: needs one HDU {', '.join(bad[:5])}")
 
 
 def check_mix(path: str, path_tile: str, path_weight: str) -> None:
@@ -355,6 +364,12 @@ def _db3(t: np.ndarray) -> np.ndarray:
     )
 
 
+def _falling(r: np.ndarray, radii: tuple[float, float]) -> np.ndarray:
+    """Cosine from 1 inside the first radius to 0 outside the second."""
+    t = np.clip((r - radii[0]) / (radii[1] - radii[0]), 0, 1)
+    return 0.5 * (1 + np.cos(np.pi * t))
+
+
 class GridPSF:
     """Constant PSF: cubic spline of a 0.5 px grid, evaluated at the pixel centers. Same
     call as the PSF classes of crowdsource; the derivatives are those of the spline with
@@ -414,9 +429,9 @@ class _Renderer:
         g = GRID_HALF
         ax = np.arange(-g, g + 1) * SAMPLING
         r = np.hypot(ax[:, None], ax[None, :])
-        t = np.clip((r - BLEND[0]) / (BLEND[1] - BLEND[0]), 0, 1)
-        w = 0.5 * (1 + np.cos(np.pi * t))
-        self.outer = wing(np.maximum(r, 0.5)) * (1 - w)  # grid of the wing alone
+        w = _falling(r, BLEND)
+        # grid of the wing alone
+        self.outer = wing(np.maximum(r, 0.5)) * (1 - w) * _falling(r, TAPER)
         par = np.arange(-g, g + 1) % 2
         phase = 2 * par[:, None] + par[None, :]
         self.wing_sum = np.array([self.outer[phase == p].sum() for p in range(4)])
@@ -505,9 +520,11 @@ class StackPSF:
         g = np.arange(DETECTION_STEP // 2, size, DETECTION_STEP)
         r, c = (a.ravel() for a in np.meshgrid(g, g, indexing="ij"))
         use = self.total[r, c] > 0
-        if not use.any():
-            raise PipelineValueError(f"{where}: no stack on the detection grid")
-        core, share = self.mixture(r[use], c[use])
+        if use.any():
+            r, c = r[use], c[use]
+        else:  # a thin strip of data: the PSF at the nearest pixels that have a stack
+            r, c = self.nearest[0][r, c], self.nearest[1][r, c]
+        core, share = self.mixture(r, c)
         grid = np.sum([v.mean() * self.ren[o].outer for o, v in share.items()], axis=0)
         sl = slice(GRID_HALF - CORE, GRID_HALF + CORE + 1)
         grid[sl, sl] += core.mean(0)

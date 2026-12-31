@@ -13,6 +13,7 @@ from vircampype.miscellaneous.projection import Projection
 from vircampype.miscellaneous.sourcemasks import SourceMasks
 from vircampype.pipeline.errors import PipelineValueError
 from vircampype.tools.gaiatools import GAIA_RELEASE
+from vircampype.tools.photometry import check_error_floor
 from vircampype.tools.systemtools import make_folder, read_yml
 
 log = logging.getLogger(__name__)
@@ -37,7 +38,7 @@ class Setup:
     n_jobs: int = -2  # Parallel jobs: 0=all cores, -1=all-1, -2=all-2, >0=exact
     n_jobs_basic: int = 2  # Parallel jobs for basic processing steps
     n_jobs_sex: int = 5  # Parallel jobs for SExtractor runs
-    n_jobs_psf: int = 5  # Parallel PSF fits, 1-2 GB each, 7 GB in crowded fields
+    n_jobs_psf: int = 5  # Parallel PSF fits, 1-2 GB each, up to 13 GB in crowded fields
     n_jobs_scamp: int | None = None  # Parallel jobs for SCAMP (None = n_jobs)
     n_jobs_swarp: int | None = None  # Parallel jobs for SWarp (None = n_jobs)
     max_scamp_running: int = 2  # SCAMP processes allowed at once on this machine
@@ -470,7 +471,7 @@ class Setup:
             "n_jobs_swarp",
         ):
             val = getattr(self, attr)
-            if val is None:
+            if val is None and attr != "n_jobs_psf":  # its number limits the memory
                 setattr(self, attr, self.n_jobs)
             else:
                 if not isinstance(val, int) or isinstance(val, bool) or val < 1:
@@ -487,6 +488,8 @@ class Setup:
                 "max_scamp_running must be a positive integer "
                 f"(got {self.max_scamp_running!r})"
             )
+
+        check_error_floor(self.photometric_error_floor)
 
         # PSF photometry fits the tile
         if self.build_psf_photometry and not self.build_tile:

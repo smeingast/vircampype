@@ -344,8 +344,10 @@ class TestNewPlots(unittest.TestCase):
         """Extended rows are shown, those in halos or without a measurement are not."""
         self.catalog["SPREAD_MODEL"][:30], self.catalog["QFLG"][:30] = 0.0201, "E"
         self.catalog["QFLG"][[40, 50]], self.catalog["SX_MAGTOT"][[40, 50]] = "H", 9.0
+        self.catalog["MAGERR"][10:13] = 0.3  # E rows of grade D
+        self.catalog["SPREAD_MODEL"][60], self.catalog["QFLG"][60] = 0.0201, "X"
         left, right, *_ = self.plot("morphology")
-        self.assertEqual(np.nansum(left.collections[0].get_array()), 98)
+        self.assertEqual(np.nansum(left.collections[0].get_array()), 94)
         y = right.lines[0].get_ydata()  # of the stars
         self.assertEqual(np.isfinite(y).sum(), 2)
         np.testing.assert_allclose(y[np.isfinite(y)], 0.1, atol=1e-6)
@@ -446,6 +448,16 @@ class TestNewPlots(unittest.TestCase):
                     axes = self.plot(name)
                     k = 4 if name == "residuals" and n == 5 else n
                     self.assertIn(f"too few sources ({k})", self.texts(axes))
+
+    def test_flags_of_a_catalog_read_from_a_file(self):
+        flags = [*"ABCDEHX"]
+        QTable({"QFLG": flags}).write(self.path("flags.fits"))
+        read = QTable.read(self.path("flags.fits"))
+        for catalog in (QTable({"QFLG": flags}), read):
+            self.assertEqual(psfqc._clean(catalog).tolist(), [True] * 3 + [False] * 4)
+            self.assertEqual(psfqc._usable(catalog).tolist(), [True] * 6 + [False])
+        two = QTable({"QFLG": ["AX", "X"]})  # not cut to its first letter
+        self.assertEqual(psfqc._has_flag(two, "A").tolist(), [False, False])
 
     def test_nothing_in_the_axes(self):
         """Enough rows, but none in the range of the density."""
