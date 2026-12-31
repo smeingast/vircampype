@@ -1,5 +1,6 @@
 import logging
 import math
+import numbers
 import warnings
 from functools import lru_cache
 
@@ -32,7 +33,7 @@ __all__ = [
 
 def check_error_floor(floor: float) -> None:
     """Stops if the photometric error floor (mag) is not a finite number >= 0."""
-    number = isinstance(floor, (int, float)) and not isinstance(floor, bool)
+    number = isinstance(floor, numbers.Real) and not isinstance(floor, bool)
     if not (number and 0 <= floor < math.inf):
         raise PipelineValueError(
             f"photometric_error_floor must be a number >= 0 (got {floor!r})"

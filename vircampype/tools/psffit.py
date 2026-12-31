@@ -765,8 +765,10 @@ class TileFit:
         except Exception:  # the error of the fit is the one to report
             log.exception("The processes of the PSF fit could not be stopped")
         finally:
-            self._stack.__exit__(kind, *args)
-            self._pool = None
+            try:
+                self._stack.__exit__(kind, *args)
+            finally:
+                self._pool = None
 
     def _kill_workers(self) -> None:
         """Stop the processes at once: the blocks they still fit take minutes. They write
@@ -894,13 +896,15 @@ class TileFit:
         return cat
 
     def _check(self, cat: Table) -> None:
-        """A VALID source has a usable error, shift and position."""
+        """Every source has a position, a VALID one also a usable error and shift."""
         valid = np.asarray(cat["VALID"])
         for c in ("DFLUX", "DX", "DY", "RA", "DEC"):
-            bad = valid & ~np.isfinite(np.asarray(cat[c], float))
+            bad = (valid | (c in ("RA", "DEC"))) & ~np.isfinite(
+                np.asarray(cat[c], float)
+            )
             if c == "DFLUX":
                 bad |= valid & ~(np.asarray(cat[c]) > 0)
             if bad.any():
                 raise PipelineValueError(
-                    f"{self.tile.path_tile}: {bad.sum()} valid sources with a bad {c}"
+                    f"{self.tile.path_tile}: {bad.sum()} sources with a bad {c}"
                 )

@@ -446,6 +446,7 @@ class TestTileFit(unittest.TestCase):
         """Without an end of the half result the pool would wait for the rest."""
         fit, sent = self.tile.fit(1), self.tile.path("half_is_sent")
         fit.__enter__()
+        self.addCleanup(lambda: fit._pool and fit.__exit__(ValueError, None, None))
         fit._pool.submit(_send_half_a_result, sent)
         deadline = time.monotonic() + 60
         while not os.path.exists(sent) and time.monotonic() < deadline:

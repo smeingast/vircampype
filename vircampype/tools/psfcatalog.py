@@ -327,7 +327,7 @@ def halo_level(
     # beyond its table (r >= last) the law is one power law, and the star with the smallest
     # r^2 flux^(2 / slope) is the brightest: no logarithms for these many pairs
     last, outer = law.r[-1], np.full(len(x), np.inf)
-    with np.errstate(over="ignore", under="ignore"):
+    with np.errstate(over="ignore", under="ignore", divide="ignore"):
         weight = flux ** (2 / law.slope)
     for a, b, f, w in zip(xs, ys, flux, weight, strict=True):
         r2 = (x - a) ** 2 + (y - b) ** 2
@@ -340,7 +340,9 @@ def halo_level(
             r2[near] = np.inf
             np.minimum(outer, r2 * w, out=outer)
     level = np.maximum(level, law.s[-1] * (np.sqrt(outer) / last) ** law.slope) / noise
-    if bad := (~np.isfinite(level)).sum():
+    with np.errstate(over="ignore"):
+        stored = level.astype("f4")  # as in the catalog
+    if bad := (~np.isfinite(stored)).sum():
         raise PipelineValueError(f"{name}: HALO of {bad} rows not finite")
     return level
 

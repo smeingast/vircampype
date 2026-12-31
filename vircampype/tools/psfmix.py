@@ -222,7 +222,8 @@ def verify_mix(path: str, tile: str) -> None:
             f"{path}: no CHECKSUM or DATASUM in {len(bare)} HDUs: {', '.join(bare[:5])}"
         )
     with fits.open(path, disable_image_compression=True) as f:
-        names, scale = [h.name for h in f], load_wings(f, path)[1]
+        # astropy finds an HDU by its name in any case
+        names, scale = [h.name.upper() for h in f], load_wings(f, path)[1]
     keys = [f"{k}_{o:02d}_{d:02d}" for o, d in scale for k in ("PSF", "WEIGHT")]
     if bad := [k for k in keys if names.count(k) != 1]:
         raise PipelineValueError(f"{path}: needs one HDU {', '.join(bad[:5])}")
