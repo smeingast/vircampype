@@ -78,11 +78,13 @@ class TestPlots(unittest.TestCase):
         psfqc.plot_compare(
             self.path(name),
             self.catalog,
-            psfqc.fitted_rows("T.psf.sources.fits", self.catalog, sources, header, 25),
+            psfqc.fitted_rows("T.psf.sources.fits", self.catalog, sources, header),
             sources,
             self.ref,
             self.inputs,
-            psfqc.Residuals(left, 0, *[np.zeros(0)] * 3),
+            psfqc.Residuals(
+                np.zeros(0), np.zeros(0, bool), left, 0, *[np.zeros(0)] * 3
+            ),
             50,
         )
 
@@ -126,25 +128,14 @@ class TestRowsFromDisk(unittest.TestCase):
     ZP = test_psfrows.TestZeroPoint.ZP
     setUp = test_psfrows.TestZeroPoint.setUp
 
-    def test_share_and_calibrators(self):
-        cat = self.cat
-        cat["FLUX"][5] *= 3  # clipped
-        for k, (i, f) in enumerate(((0, 0.02), (1, 0.005), (2, 0.02)), 10):
-            cat["X_TILE"][k], cat["Y_TILE"][k] = cat["X_TILE"][i] + 5, cat["Y_TILE"][i]
-            cat["FLUX"][k] = f * cat["FLUX"][i]
-        cat["VALID"][20], cat["SUPPORT"][21], cat["FLUX"][22] = False, 0.99, -3.0
-        cat["VALID"][22] = False
-        header = test_psfrows._header()
+    def test_positions_and_links(self):
+        cat, header = self.cat, test_psfrows._header()
         cat["RA"], cat["DEC"] = psfrows._wcs(header).all_pix2world(
             cat["X_TILE"], cat["Y_TILE"], 0
         )
-        zp, share, calibrators = psfrows.zero_point("T", cat, header, self.ref)
         c = Table({n: np.zeros(len(cat), "f4") for n in psfqc.CATALOG_COLUMNS})
         c["RA_ICRS"], c["DEC_ICRS"] = cat["RA"], cat["DEC"]
-        c["MAG"] = psfrows.magnitude(cat["FLUX"], zp[0]).astype("f4")
-        snr = cat["FLUX"] / cat["DFLUX"] / psfrows.FLUX_SCALE
-        c["SNR"], c["SUPPORT"] = snr.astype("f4"), cat["SUPPORT"].astype("f4")
-        c["QFLG"] = np.where(cat["VALID"], "A", "X")
+        c["QFLG"] = np.full(len(cat), "A")
         c["SX_MATCH"], c["SX_ID"] = np.zeros(len(cat), "i2"), np.zeros(len(cat), "U20")
         c["SX_MATCH"][[7, 9]], c["SX_ID"][[7, 9]] = [1, 2], ["S3", "S1"]
         with tempfile.TemporaryDirectory() as tmp:
@@ -152,11 +143,7 @@ class TestRowsFromDisk(unittest.TestCase):
             c.write(path)
             catalog = psfqc.read_catalog(path)
         sources = Table({"ID": ["S3", "S2", "S1"]})
-        rows = psfqc.fitted_rows(path, catalog, sources, header, zp[0])
-        again, share_2, calibrators_2 = psfrows.zero_point("T", rows, header, self.ref)
-        np.testing.assert_allclose(again, zp, atol=1e-5)
-        np.testing.assert_allclose(share_2, share, rtol=1e-5, atol=1e-9)
-        np.testing.assert_array_equal(calibrators_2, calibrators)
+        rows = psfqc.fitted_rows(path, catalog, sources, header)
         self.assertEqual(rows["SX_ROW"][[6, 7, 8, 9]].tolist(), [-1, 0, -1, 2])
         for name in ("X_TILE", "Y_TILE"):
             np.testing.assert_allclose(rows[name], cat[name], atol=1e-5)
@@ -243,8 +230,17 @@ class TestNewPlots(unittest.TestCase):
         sources = {"sources": psfqc.read_sources(self.path("T.sources.fits"))}
         if name == "residuals":
             path, images = self.path("T.psf.qc.fits"), self.path("images.fits")
-            psfqc.write_residuals(path, catalog, **common, **zp, path_images=images)
-            catalog, common = None, {"residuals": psfqc.read_residuals(path)}
+            psfqc.write_residuals(
+                path,
+                catalog,
+                **common,
+                **zp,
+                calibrators=self.calibrators,
+                path_images=images,
+                mix_id="a" * 64,
+            )
+            kept = psfqc.read_residuals(path, len(catalog))
+            catalog, common = None, {"residuals": kept}
         extra = {
             "residuals": {},
             "phot2d": zp | sources,
@@ -292,6 +288,20 @@ class TestNewPlots(unittest.TestCase):
         self.catalog["QFLG"][1:4] = ["X", "H", "E"]
         self.assertEqual(self.texts(self.plot("residuals")[2:3]), ["96 stars"])
         self.assertLess(os.path.getsize(self.path("T.psf.qc.fits")), 40000)
+
+    def test_share_and_calibrators_of_the_fit(self):
+        """By row in the kept file, which names tile and PSF; not for another catalog."""
+        self.share = np.linspace(0, 0.5, self.N)
+        self.share[3], self.calibrators[::3] = np.nan, False
+        self.plot("residuals")
+        path = self.path("T.psf.qc.fits")
+        kept = psfqc.read_residuals(path, self.N)
+        np.testing.assert_array_equal(kept.share, self.share.astype("f4"))
+        np.testing.assert_array_equal(kept.calibrators, self.calibrators)
+        header = fits.getheader(path)
+        self.assertEqual((header["PROV1"], header["PSFMIXID"]), ("T.fits", "a" * 64))
+        with self.assertRaisesRegex(PipelineValueError, "T.psf.qc.fits: 100 rows, the"):
+            psfqc.read_residuals(path, self.N + 1)
 
     def test_stamps(self):
         rng = np.random.default_rng(1)

@@ -203,16 +203,17 @@ PSF_COLUMNS = (
 def check_inputs(path_tile: str, reference: Reference, law: Wing) -> None:
     """Stops before the fit for what would stop ``zero_point``, ``build_catalog`` or
     ``write_catalog`` after it, as far as it does not depend on the fitted rows: cards of
-    the tile, the number of 2MASS stars, and the inputs of HALO."""
+    the tile, the number of 2MASS stars with an error, and the inputs of HALO."""
     name, header = os.path.basename(path_tile), fits.getheader(path_tile)
     if missing := [c for c in IMAGE_CARDS if c not in header]:
         raise PipelineValueError(f"{path_tile}: no card {', '.join(missing)}")
     low, high = reference.limits
-    n = int(((reference.mag >= low) & (reference.mag <= high)).sum())
+    good = np.isfinite(reference.err) & (reference.err > 0)
+    n = int((good & (reference.mag >= low) & (reference.mag <= high)).sum())
     if n < MIN_CALIBRATORS:
         raise PipelineValueError(
-            f"{name}: zero point needs {MIN_CALIBRATORS} stars, 2MASS has {n} at "
-            f"{low}-{high} mag"
+            f"{name}: zero point needs {MIN_CALIBRATORS} stars, 2MASS has {n} with an "
+            f"error at {low}-{high} mag"
         )
     halo_level(name, Table({"X_TILE": [], "Y_TILE": []}), header, reference, 0.0, law)
 
@@ -711,25 +712,43 @@ def write_catalog(
     log.info(f"Written: {path}")
 
 
-def check_catalog(path: str, path_tile: str, path_mix: str) -> None:
+def check_catalog(path: str, path_tile: str, path_mix: str, path_qc: str) -> None:
     """
-    Stops if a catalog that the status calls finished is missing, is not a PSF catalog of
-    this version (e.g. the SExtractor source list under its name), or is of another tile
-    or another kept file: then the fit has to be made again.
+    Stops if a catalog that the status calls finished is missing or damaged, is not a PSF
+    catalog of this version (e.g. the SExtractor source list under its name), or is of
+    another tile or another kept file, and the same for the file of its plots
+    (``psfqc.write_residuals``): then the fit has to be made again.
     """
+    tile, mix = os.path.basename(path_tile), mix_id(path_mix)
     with named_errors(path):
         with fits.open(path) as hdul:
             primary, table = (hdu.header for hdu in hdul[:2])
-            names = tuple(hdul[1].columns.names)
-        found = names, primary["PROV1"], table.get("PSFERRV"), table.get("PSFMIXID")
-        expected = tuple(c[0] for c in PSF_COLUMNS), os.path.basename(path_tile)
-        expected += ERROR_MODEL, mix_id(path_mix)
+            columns = getattr(hdul[1], "columns", None)
+        names = tuple(columns.names) if columns else ()
+        found = names, primary.get("PROV1"), table.get("PSFERRV"), table.get("PSFMIXID")
+        expected = tuple(c[0] for c in PSF_COLUMNS), tile, ERROR_MODEL, mix
         what = "columns", "tile (PROV1)", "error model (PSFERRV)", "PSF mix (PSFMIXID)"
-        if bad := [w for w, a, b in zip(what, found, expected, strict=True) if a != b]:
-            raise PipelineValueError(
-                f"not the PSF catalog of this tile, other {', '.join(bad)}: reset the run "
-                f"from 'psf_photometry_tile'"
-            )
+        bad = [f"other {w}" for w, a, b in zip(what, found, expected) if a != b]
+        if not bad and (problems := verify_checksums(path)):
+            raise PipelineValueError("; ".join(problems))
+    qc = os.path.basename(path_qc)
+    if not os.path.isfile(path_qc):
+        bad.append(f"no {qc}")
+    else:
+        with named_errors(path_qc):
+            header = fits.getheader(path_qc)
+        found = header.get("PROV1"), header.get("PSFMIXID")
+        what = "tile (PROV1)", "PSF mix (PSFMIXID)"
+        bad += [
+            f"{qc} of another {w}"
+            for w, a, b in zip(what, found, (tile, mix))
+            if a != b
+        ]
+    if bad:
+        raise PipelineValueError(
+            f"{path}: not the PSF catalog of this tile and fit ({', '.join(bad)}): reset "
+            f"the run from 'psf_photometry_tile'"
+        )
 
 
 def refresh_catalog(path: str, floor: float | None) -> None:
@@ -769,9 +788,14 @@ def refresh_catalog(path: str, floor: float | None) -> None:
                 raise PipelineValueError(f"{bad} usable rows without a positive SNR")
             flag = quality_flag(err, usable, data["HALO"], data["SPREAD_MODEL"])
             dtype, n = data.dtype, len(data)
+            # the bytes of the file, as write_catalog makes them: no scaled columns
+            stored = dtype.itemsize == hdul[1].header["NAXIS1"]
+            if not (stored and dtype["MAGERR"] == ">f4" and dtype["QFLG"] == "S1"):
+                raise PipelineValueError("MAGERR, QFLG or the rows not as written")
         shutil.copyfile(path, tmp)
         table = np.memmap(tmp, dtype, mode="r+", offset=start, shape=n)
         table["MAGERR"], table["QFLG"] = err, flag
         table.flush()
+        del table
         set_cards(tmp, [("PHOTIERR", float(floor), PHOTIERR_COMMENT)])
     log.info(f"Refreshed: {path}, floor {floor:g} mag")

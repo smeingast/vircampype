@@ -424,7 +424,8 @@ def finalize_files(products: list[Product]) -> None:
                 hdu.add_checksum()
 
     # Pass 2: sealed products and their batch
-    paths = [path for path, _, _ in products]
+    # the batch for ESO: its rules (e.g. the length of names) are not for other files
+    paths = [path for path, prodcatg, _ in products if prodcatg is not None]
     problems = []
     for path, prodcatg, _ in products:
         if prodcatg is not None:

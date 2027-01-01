@@ -1871,8 +1871,9 @@ class Pipeline:
         verify_mix(self.setup.path_coadd_psfmix, self.setup.name)
 
     def check_psf_catalog(self):
-        """A PSF catalog that the status calls finished must be there and be that of this
-        tile, its kept PSF and this version: stop at once if not."""
+        """A PSF catalog that the status calls finished must be there with the file of
+        its plots, undamaged, and be that of this tile, its kept PSF and this version:
+        stop at once if not."""
         if not (self.setup.build_psf_photometry and self.status.psf_photometry_tile):
             return
         from vircampype.tools.psfcatalog import check_catalog
@@ -1881,6 +1882,7 @@ class Pipeline:
             path=self.setup.path_coadd_psf_sources,
             path_tile=self.setup.path_coadd,
             path_mix=self.setup.path_coadd_psfmix,
+            path_qc=self.setup.path_coadd_psf_qc,
         )
 
     @pipeline_step("psf_mix_tile", message="TILE PSF")
@@ -1966,7 +1968,9 @@ class Pipeline:
         # images (background), the WIN window cap (map) and the PSF catalog with its
         # plots (its other inputs are products or no FITS images)
         keep = set()
-        if self.setup.build_psf_photometry:
+        if self.setup.build_psf_photometry or os.path.isfile(
+            self.setup.path_coadd_psf_sources
+        ):  # also the catalog of an earlier run with the switch on
             modes = ("mjd.eff", "exptime", "nimg")
             keep = {self._path_statistics_tile(m) for m in modes}
             keep |= {saturation_map_path(self.setup.path_coadd)}

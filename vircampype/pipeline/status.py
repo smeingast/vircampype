@@ -92,14 +92,10 @@ _TILE_STEPS = (
     "classification_tile",
     "public_catalog",
 )
-# The PSF photometry (4.0) needs everything of the tile and the stacks
-_TAIL = (
-    "psf_mix_tile",
-    "psf_photometry_tile",
-    "qc_psf_photometry_tile",
-    "qc_summary",
-    "archive",
-)
+# The PSF photometry (4.0) needs everything of the tile and the stacks, nothing of the
+# pawprints
+_PSF_STEPS = ("psf_mix_tile", "psf_photometry_tile", "qc_psf_photometry_tile")
+_TAIL = (*_PSF_STEPS, "qc_summary", "archive")
 
 
 @dataclasses.dataclass
@@ -278,8 +274,9 @@ class PipelineStatus:
     def reset_from(self, step: str) -> None:
         """
         Clears `step` and everything that depends on it (later steps of its
-        group plus the tail; a prefix step also clears the pawprint, stack
-        and tile branches). Does not save; callers save.
+        group plus the tail, for a pawprint step without the PSF photometry of the
+        tile; a prefix step also clears the pawprint, stack and tile branches).
+        Does not save; callers save.
 
         Raises
         ------
@@ -301,6 +298,8 @@ class PipelineStatus:
         else:
             raise ValueError(f"Unknown pipeline step '{step}'")
         names = group[group.index(step) :] + (() if group is _TAIL else _TAIL)
+        if group is _PAWPRINT_STEPS:
+            names = tuple(n for n in names if n not in _PSF_STEPS)
         if group is _SCIENCE_PREFIX:
             names += _PAWPRINT_STEPS + _STACK_STEPS + _TILE_STEPS
         for name in names:

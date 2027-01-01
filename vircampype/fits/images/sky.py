@@ -4366,7 +4366,9 @@ class Tile(SkyImages):
                 k_sigma, blocks = fit.noise()
                 cat = fit.fit(k_sigma, blocks, path_images)
             # without the processes of the fit, which keep their memory
-            zp, share, _ = psfrows.zero_point(fit.tile.name, cat, header, reference)
+            zp, share, calibrators = psfrows.zero_point(
+                fit.tile.name, cat, header, reference
+            )
             psfrows.assign_sources(sx, cat, fit.tile.fwhm, fit.match_px)
             positions = psfcatalog.calibrate_positions(
                 fit.tile.name, cat, header, share, gaia
@@ -4382,6 +4384,19 @@ class Tile(SkyImages):
                 floor=floor,
                 survey=setup.survey_name,
             )
+            mag5 = psfcatalog.limiting_magnitude(fit.tile.name, catalog, share)
+            # the catalog last: it is then never without the file of its plots
+            psfqc.write_residuals(
+                path=setup.path_coadd_psf_qc,
+                catalog=catalog,
+                fitted=cat,
+                share=share,
+                calibrators=calibrators,
+                ref=reference,
+                inputs=inputs,
+                path_images=path_images,
+                mix_id=identity,
+            )
             psfcatalog.write_catalog(
                 path=setup.path_coadd_psf_sources,
                 catalog=catalog,
@@ -4393,16 +4408,7 @@ class Tile(SkyImages):
                 mix_id=identity,
                 wing_radius=mix.wing_radius,
                 positions=positions,
-                mag5=psfcatalog.limiting_magnitude(fit.tile.name, catalog, share),
-            )
-            psfqc.write_residuals(
-                path=setup.path_coadd_psf_qc,
-                catalog=catalog,
-                fitted=cat,
-                share=share,
-                ref=reference,
-                inputs=inputs,
-                path_images=path_images,
+                mag5=mag5,
             )
         finally:
             with contextlib.suppress(FileNotFoundError):
@@ -4428,17 +4434,14 @@ class Tile(SkyImages):
         )
         gaia = psfqc.read_gaia(self.get_master_astrometry())
         sources = psfqc.read_sources(setup.path_coadd_sources)
-        residuals = psfqc.read_residuals(setup.path_coadd_psf_qc)
         background = read_background(setup.path_coadd_background)[0]
         fwhm = positive_card(background, "FWHMPIX", setup.path_coadd_background)
 
         # the rows of the fit from the catalog; share and calibrators are not in it
         catalog = psfqc.read_catalog(path)
-        zp = positive_card(fits.getheader(path, 1), "PSFZP", path)
-        fitted = psfqc.fitted_rows(path, catalog, sources, header, zp)
-        _, share, calibrators = psfrows.zero_point(
-            setup.name, fitted, header, reference
-        )
+        fitted = psfqc.fitted_rows(path, catalog, sources, header)
+        residuals = psfqc.read_residuals(setup.path_coadd_psf_qc, len(catalog))
+        share, calibrators = residuals.share, residuals.calibrators
 
         base = f"{setup.folders['qc_photometry']}{setup.name}.psf"
         dpi = setup.qc_plot_dpi

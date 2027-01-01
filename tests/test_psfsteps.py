@@ -125,8 +125,8 @@ class TestPsfCatalog(StepCase):
             self.patch("psfqc", **{n: getattr(calls, n)})
 
     def residuals(self, **_):
-        """After the catalog, while model and sky are there."""
-        self.calls.write_catalog.assert_called_once()
+        """Before the catalog, while model and sky are there."""
+        self.calls.write_catalog.assert_not_called()
         self.assertTrue(os.path.exists(self.setup.path_coadd_psf_images))
 
     def test_catalog(self):
@@ -189,9 +189,11 @@ class TestPsfCatalog(StepCase):
             catalog="catalog",
             fitted="cat",
             share="share",
+            calibrators="calibrators",
             ref=reference,
             inputs=inputs,
             path_images=setup.path_coadd_psf_images,
+            mix_id="ID",
         )
         self.assertFalse(os.path.exists(setup.path_coadd_psf_images))
 
@@ -248,13 +250,12 @@ class TestPsfPlots(StepCase):
         table = fits.BinTableHDU(header=fits.Header({"PSFZP": 24.9}))
         path = setup.path_coadd_psf_sources
         fits.HDUList([fits.PrimaryHDU(), table]).writeto(path)
-        calls.zero_point.return_value = "zp", "share", "calibrators"
+        calls.read_catalog.return_value = [1, 2, 3]
         calls.read_background.return_value = {"FWHMPIX": 2.4}, None, None
         self.patch("detection", read_background=calls.read_background)
         self.patch("psfinputs", psf_inputs=calls.psf_inputs)
         self.patch("psfmix", read_mix=calls.read_mix)
-        for n in ("read_reference", "zero_point"):
-            self.patch("psfrows", **{n: getattr(calls, n)})
+        self.patch("psfrows", read_reference=calls.read_reference)
         readers = ("read_catalog", "read_gaia", "read_residuals", "read_sources")
         for n in (*readers, "fitted_rows", *self.PLOTS):
             self.patch("psfqc", **{n: getattr(calls, n)})
@@ -264,20 +265,22 @@ class TestPsfPlots(StepCase):
             f.return_value for f in (calls.read_catalog, calls.read_sources)
         )
         self.assertEqual(args[:3], (path, catalog, sources))
-        self.assertEqual(args[4], 24.9)
         calls.read_sources.assert_called_once_with(setup.path_coadd_sources)
-        calls.read_residuals.assert_called_once_with(setup.path_coadd_psf_qc)
-        fitted = calls.fitted_rows.return_value
-        self.assertIs(calls.zero_point.call_args[0][1], fitted)
+        # share and calibrators of the fit, from the file of as many rows
+        calls.read_residuals.assert_called_once_with(setup.path_coadd_psf_qc, 3)
+        fitted, kept = calls.fitted_rows.return_value, calls.read_residuals.return_value
         for name, kind in self.PLOTS.items():
             kwargs = getattr(calls, name).call_args[1]
             path = f"{setup.folders['qc_photometry']}{setup.name}.psf.{kind}.pdf"
             self.assertEqual(kwargs["path"], path)
             self.assertIs(kwargs.get("fitted", fitted), fitted)
             self.assertIs(kwargs.get("catalog", catalog), catalog)
-            self.assertEqual(kwargs.get("share", "share"), "share")
+            self.assertIs(kwargs.get("share", kept.share), kept.share)
+        for name in ("plot_phot2d", "plot_neighbors"):
+            self.assertIs(getattr(calls, name).call_args[1]["share"], kept.share)
         kwargs = calls.plot_neighbors.call_args[1]
-        self.assertEqual((kwargs["calibrators"], kwargs["fwhm"]), ("calibrators", 2.4))
+        self.assertIs(kwargs["calibrators"], kept.calibrators)
+        self.assertEqual(kwargs["fwhm"], 2.4)
 
 
 class TestStatus(StepCase):

@@ -451,9 +451,12 @@ class TestCatalog(unittest.TestCase):
         mag = np.full(100, 13.0)
         ref = replace(files.reference, sky=sky, mag=mag, err=mag)
         psfcatalog.check_inputs(path, ref, files.law)
-        few = replace(ref, mag=np.append(mag[1:], 15.0))
-        with self.assertRaisesRegex(PipelineValueError, "T.fits: .*2MASS has 99 at"):
-            psfcatalog.check_inputs(path, few, files.law)
+        for few in (
+            replace(ref, mag=np.append(mag[1:], 15.0)),
+            replace(ref, err=np.append(mag[1:], np.nan)),
+        ):
+            with self.assertRaisesRegex(PipelineValueError, "T.fits: .*2MASS has 99 w"):
+                psfcatalog.check_inputs(path, few, files.law)
         lost = replace(ref, bright_sky=SkyCoord([np.nan], [0.0], unit="deg"))
         with self.assertRaisesRegex(PipelineValueError, "T.fits: 1 bright 2MASS"):
             psfcatalog.check_inputs(path, lost, files.law)
@@ -599,6 +602,21 @@ class TestCatalog(unittest.TestCase):
         fits.setval(path, "FILTER", value="Ks", ext=0)
         psfcatalog.refresh_catalog(path, None)
         self.assertEqual(fits.getheader(path)["PHOTIERR"], 0.01)
+
+    def test_refresh_of_other_columns(self):
+        """The two columns are written as bytes: only into a table as written here."""
+        files = self.files
+        path = f"{files.base}.psf.sources.fits"
+        files.write(path, files.build())
+        with fits.open(path) as f:
+            table = Table(f[1].data)
+            table["QFLG"] = np.asarray(table["QFLG"]).astype("U2")
+            f[1] = fits.BinTableHDU(table, header=f[1].header)
+            f.writeto(path, overwrite=True)
+        with self.assertRaisesRegex(
+            PipelineValueError, "sources.fits: MAGERR, QFLG or"
+        ):
+            psfcatalog.refresh_catalog(path, 0.07)
 
     def test_refresh_of_a_sealed_file(self):
         """It loses its checksums, for the finalizer to write new ones. Damaged: refused."""

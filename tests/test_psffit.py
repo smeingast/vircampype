@@ -998,8 +998,7 @@ class TestTileFit(unittest.TestCase):
             read_window(fit.blocks[0])
 
     def test_statistics_images_before_the_fit(self):
-        """They are read after the fit; missing, damaged or of another tile they stop it
-        before."""
+        """They are read after the fit; missing or damaged they stop it before."""
         for kind in ("mjd.eff", "exptime", "nimg"):
             path, away = (self.tile.path(f"{k}.fits") for k in (f"T.{kind}", "away"))
             os.rename(path, away)

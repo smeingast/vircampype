@@ -78,6 +78,12 @@ class CatalogCase(ProductCase):
         rows["FLUX"][2] = 53.7  # S/N 5.02: C with the floor 0.01, D with 0.07
         mix_id = psfmix.mix_id(setup.path_coadd_psfmix)
         files.write(self.path, files.build(rows, 0.01), 0.01, mix_id)
+        self.write_qc(PROV1="T.fits", PSFMIXID=mix_id)
+
+    def write_qc(self, **cards) -> None:
+        """Of the file of the plots only the cards count here."""
+        hdu = fits.PrimaryHDU(header=fits.Header(cards))
+        hdu.writeto(self.setup.path_coadd_psf_qc, overwrite=True)
 
     def write_mix(self, value: float) -> None:
         data = np.full((4, 4), value, "f4")
@@ -186,6 +192,20 @@ class TestRefresh(CatalogCase):
                             f[1].header.remove(key)
                 found = [p for p in self.check() if "psf.sources" in p]
                 self.assertRegex("; ".join(found), message)
+        # the next float32: no tolerance, a grade cannot hide in it
+        shutil.copyfile(good, self.path)
+        with fits.open(self.path, mode="update") as f:
+            err = f[1].data["MAGERR"]
+            err[0] = np.nextafter(err[0], np.float32(1))
+            for key in ("CHECKSUM", "DATASUM"):
+                f[1].header.remove(key)
+        self.assertRegex("; ".join(self.check()), "1 MAGERR values do not follow")
+        # not sealed, and missing
+        shutil.copyfile(good, self.path)
+        set_cards(self.path, [("PSFZP", fits.getheader(good, 1)["PSFZP"], "")], hdu=1)
+        self.assertRegex("; ".join(self.check()), "psf.sources.fits: not sealed")
+        os.remove(self.path)
+        self.assertRegex("; ".join(self.check()), "psf.sources.fits: missing")
         shutil.copyfile(good, self.path)
         self.assertEqual(self.check(), [])
         self.setup.psf_photometric_error_floor = None  # default in H: 0.014
@@ -233,6 +253,30 @@ class TestResume(CatalogCase):
         self.assertStopped(PipelineFileNotFoundError, "psf.sources.fits")
         self.pipeline.status.psf_photometry_tile = False  # not made yet
         self.pipeline.check_psf_catalog()
+
+    def test_file_of_the_plots(self):
+        """Missing or of another fit: found at the start, not by a plot or a refresh."""
+        mix_id = psfmix.mix_id(self.setup.path_coadd_psfmix)
+        for cards, message in (
+            ({"PROV1": "other.fits", "PSFMIXID": mix_id}, "qc.fits of another tile"),
+            ({"PROV1": "T.fits", "PSFMIXID": "b" * 64}, "qc.fits of another PSF mix"),
+            ({"PROV1": "T.fits"}, "qc.fits of another PSF mix"),
+        ):
+            self.write_qc(**cards)
+            self.assertStopped(PipelineValueError, f"{message}.*reset the run")
+        os.remove(self.setup.path_coadd_psf_qc)
+        self.assertStopped(PipelineValueError, "no T.psf.qc.fits.*reset the run")
+
+    def test_damaged_catalog(self):
+        self.setup.build_stacks = False
+        self.pipeline.finalize_products()
+        with fits.open(self.path) as f:
+            start = f.fileinfo(1)["datLoc"]
+        with open(self.path, "r+b") as f:
+            f.seek(start)
+            f.write(b"Z")
+        self.setup.build_stacks = True
+        self.assertStopped(PipelineValueError, "psf.sources.fits.*DATASUM does not")
 
 
 @unittest.skipIf(shutil.which("fpack") is None, "fpack not available")

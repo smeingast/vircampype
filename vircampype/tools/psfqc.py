@@ -14,10 +14,11 @@
 The figures have short labels only; README.md says what they show. A panel whose sample is
 too small says so. The clean sample of the plots is QFLG A, B or C, see ``_clean``.
 
-All plots are made from files on disk, so they can be made again without a fit. Positions,
-fluxes and links of the rows come from the catalog (``fitted_rows``). Only what needs the
-model and sky of the fit is not in a product: ``<tile>.psf.qc.fits`` keeps it
-(``write_residuals``), with the numbers that are drawn and no pixels of single stars.
+All plots are made from files on disk, so they can be made again without a fit. Positions
+and links of the rows come from the catalog (``fitted_rows``). What is not in a product is
+kept in ``<tile>.psf.qc.fits`` (``write_residuals``): what needs the model and sky of the
+fit, as the numbers that are drawn and without pixels of single stars, and the neighbor
+share and the calibrators of the zero point by row.
 """
 
 import logging
@@ -35,7 +36,6 @@ from vircampype.pipeline.errors import PipelineFileNotFoundError, PipelineValueE
 from vircampype.tools.plottools import draw_phot_reference
 from vircampype.tools.psfinputs import PsfInputs, named_errors, replacing
 from vircampype.tools.psfrows import (
-    FLUX_SCALE,
     ISO_SHARE,
     MATCH_ARCSEC,
     ZP_SUPPORT,
@@ -205,11 +205,11 @@ def read_catalog(path: str) -> Table:
 
 
 def fitted_rows(
-    path: str, catalog: Table, sources: Table, header: fits.Header, zp: float
+    path: str, catalog: Table, sources: Table, header: fits.Header
 ) -> Table:
     """
-    The rows of ``TileFit.fit`` as far as the plots and ``zero_point`` use them, from the
-    catalog in the same order.
+    The rows of ``TileFit.fit`` as far as the plots use them (position on the tile and row
+    of the linked SX source), from the catalog in the same order.
 
     Parameters
     ----------
@@ -221,17 +221,10 @@ def fitted_rows(
         ``read_sources`` of the list that the catalog is linked to.
     header : fits.Header
         Of the tile image.
-    zp : float
-        Zero point of the PSF fluxes (PSFZP).
     """
-    ra, dec, mag, snr = (
-        np.asarray(catalog[c], float) for c in ("RA_ICRS", "DEC_ICRS", "MAG", "SNR")
-    )
-    t = Table({"RA": ra, "DEC": dec, "FLUX": 10 ** (-0.4 * (mag - zp))})
+    ra, dec = (np.asarray(catalog[c], float) for c in ("RA_ICRS", "DEC_ICRS"))
+    t = Table()
     t["X_TILE"], t["Y_TILE"] = _wcs(header).all_world2pix(ra, dec, 0)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        t["DFLUX"] = t["FLUX"] / (FLUX_SCALE * snr)
-    t["VALID"], t["SUPPORT"] = _usable(catalog), catalog["SUPPORT"]
     linked = np.flatnonzero(np.asarray(catalog["SX_MATCH"]) > 0)
     ids, wanted = np.asarray(sources["ID"]), np.asarray(catalog["SX_ID"])[linked]
     order = np.argsort(ids)
@@ -360,9 +353,12 @@ def plot_reference(
 
 @dataclass(frozen=True)
 class Residuals:
-    """What the fit leaves in the image: all that the plots need of model and sky. Star,
+    """What the plots need and the catalog does not have. First the two results of
+    ``zero_point`` by row of the catalog, then what the fit leaves in the image; star,
     rest and profiles are NaN for less than MIN_SOURCES stars."""
 
+    share: np.ndarray  # neighbor share
+    calibrators: np.ndarray  # mask of the stars of the zero point
     tile: np.ndarray  # ``binned_residual``, ADU
     n_stars: int
     star: np.ndarray  # median stamp without the sky, flux fraction per pixel
@@ -499,13 +495,16 @@ def write_residuals(
     catalog: QTable,
     fitted: Table,
     share: np.ndarray,
+    calibrators: np.ndarray,
     ref: Reference,
     inputs: PsfInputs,
     path_images: str,
+    mix_id: str,
 ) -> None:
     """
-    Measure ``Residuals`` and write them, one image per array. The stars are isolated point
-    sources in the calibration window; the error floor has no part in their choice.
+    Measure ``Residuals`` and write them, one image per array and the two arrays by row as
+    a table. The stars are isolated point sources in the calibration window; the error
+    floor has no part in their choice. PROV1 and PSFMIXID are those of the catalog.
 
     Parameters
     ----------
@@ -515,14 +514,17 @@ def write_residuals(
         ``build_catalog``.
     fitted : Table
         ``TileFit.fit``.
-    share : ndarray
-        Neighbor share of the rows of ``fitted`` from ``zero_point``.
+    share, calibrators : ndarray
+        Neighbor share of the rows of ``fitted`` and mask of those in the zero point,
+        from ``zero_point``.
     ref : Reference
         ``read_reference``; its magnitude limits are used.
     inputs : PsfInputs
         Of the tile.
     path_images : str
         Model and sky written by ``TileFit.fit``.
+    mix_id : str
+        ``psfmix.mix_id`` of the kept file.
     """
     x, y, flux = (np.asarray(fitted[c], float) for c in ("X_TILE", "Y_TILE", "FLUX"))
     mag = np.asarray(catalog["MAG"], float)
@@ -554,19 +556,29 @@ def write_residuals(
             profiles[k] = np.nanpercentile(profile, [16, 50, 84], axis=0)
     hdus = [fits.PrimaryHDU(binned_residual(inputs, path_images).astype("f4"))]
     hdus[0].header["NSTARS"] = len(use), "Stars of the other images"
+    hdus[0].header["PROV1"] = os.path.basename(inputs.path_tile), "Originating file"
+    hdus[0].header["PSFMIXID"] = mix_id, "ID of the PSF mix"
     arrays = {"STAR": star, "REST": rest, "PROFILES": profiles}
     hdus += [fits.ImageHDU(a.astype("f4"), name=n) for n, a in arrays.items()]
+    rows = Table({"SHARE": share.astype("f4"), "CALIBRATOR": calibrators})
+    hdus.append(fits.BinTableHDU(rows, name="ROWS"))
     with replacing(path) as tmp:
         fits.HDUList(hdus).writeto(tmp)
     log.info(f"Written: {path}")
 
 
-def read_residuals(path: str) -> Residuals:
-    """The file of ``write_residuals``."""
+def read_residuals(path: str, n_rows: int) -> Residuals:
+    """The file of ``write_residuals``; it must have the ``n_rows`` rows of the catalog."""
     with named_errors(path), fits.open(path, memmap=False) as f:
+        rows = f["ROWS"].data
+        if len(rows) != n_rows:
+            raise PipelineValueError(
+                f"{len(rows)} rows, the catalog has {n_rows}: not of the same fit"
+            )
+        by_row = rows["SHARE"].astype(float), rows["CALIBRATOR"].astype(bool)
         names = (0, "STAR", "REST", "PROFILES")
         tile, *others = (f[n].data.astype("f4") for n in names)
-        return Residuals(tile, f[0].header["NSTARS"], *others)
+        return Residuals(*by_row, tile, f[0].header["NSTARS"], *others)
 
 
 def plot_residuals(path: str, residuals: Residuals, dpi: int) -> None:

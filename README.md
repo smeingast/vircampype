@@ -360,7 +360,7 @@ A tile must have 1424 px or more in x and in y.
 | File | Content |
 |---|---|
 | `products/tile/<name>.psf.sources.fits` | the catalog, in the layout of an ESO source list |
-| `products/tile/<name>.psf.qc.fits` | what the QC plots need of the model and sky of the fit: map of the tile without sky and fitted sources in bins of 32 px, median image and radial profiles of stars. The full images are deleted after the fit |
+| `products/tile/<name>.psf.qc.fits` | what the QC plots need of the model and sky of the fit: map of the tile without sky and fitted sources in bins of 32 px, median image and radial profiles of stars. The full images are deleted after the fit. And for every row of the catalog the flux share of its neighbors and if it is a star of the zero point |
 | `products/tile/<name>.psfmix.fits` | the PSF of the tile: PSF models, weights and positions of the stacks and the measured PSF wings of the stacks and the tile. Keep it: the catalog can then be made again without the stacks |
 | `qc/photometry/<name>.psf.phot.1D.pdf` | difference to 2MASS, as for SX |
 | `qc/photometry/<name>.psf.compare.pdf` | difference to the SX magnitudes, and the tile without sky and fitted sources |
@@ -372,7 +372,7 @@ A tile must have 1424 px or more in x and in y.
 | `qc/photometry/<name>.psf.astrom.pdf` | median and robust scatter (1.4826 MAD) of PSF minus Gaia position for the clean sources, and the scatter of the SExtractor positions of the same sources; RA offsets are on the sky. Right: scatter in units of the errors of PSF and Gaia, 1 if the errors are right |
 | `qc/photometry/<name>.psf.quality.pdf` | `RCHI2` and `FRACFLUX` (share of the light that is of this source) of the clean sources with their medians, and the bright limit of the calibration |
 
-Clean sources are those with `QFLG` A, B or C. The other plots use all rows with a measurement (`QFLG` not X).
+Clean sources are those with `QFLG` A, B or C. The other plots use all rows with a measurement (`QFLG` not X); the stars of `residuals` are those with `QFLG` A to D, so that they do not change with the error floor.
 
 With `build_stacks: true` the PSF is made anew from the stacks of the run, without it the `psfmix` file of an earlier
 run is used; it must belong to the tile. `archive` keeps uncompressed all that is needed to make the catalog and its plots
@@ -381,8 +381,9 @@ maps of epoch, exposure time and number of exposures (`.mjd.eff`, `.exptime`, `.
 
 The steps `psf_photometry_tile` (fit and catalog) and `qc_psf_photometry_tile` (plots) have their own status flags. The
 inputs of the catalog are read and checked before the fit, and the plots are made from files, so a plot that fails can be
-made again without a fit. A resumed run stops at its start if a finished catalog is missing, has other columns, or is of
-another tile, PSF (`PSFMIXID`) or version of the error model (`PSFERRV`).
+made again without a fit. A resumed run stops at its start if a finished catalog or the file of its plots is missing,
+if the catalog is damaged (checksums) or has other columns, or if one of them is of another tile, PSF (`PSFMIXID`) or
+version of the error model (`PSFERRV`).
 
 **PSF models.** PSFEx makes one model per detector and stack from unsaturated stars; at least 50 are needed. In sharp
 images (FWHM up to 2.3 px) PSFEx leaves rings around the core. The median difference between the bright stars and the model
@@ -432,8 +433,9 @@ used for it (`REFMAGLO`, `REFMAGHI`), the limiting magnitude (`PSFMAG5`), and th
 errors (`PSFFSCAL`), the photometric floor (`PHOTIERR`), the scale of the position errors (`PSFPSCAL`) with its number
 of Gaia stars (`PSFNPSCL`), and the astrometric floor in RA and Dec (`ASTRFLRA`, `ASTRFLDE`, in mas) with its correlation
 (`ASTRFLCO`), number of Gaia stars (`ASTRFLN`) and origin (`ASTRFSRC`: `GAIA`, or `DEFAULT` for too few stars).
-`PSFMAG5` is the Vega magnitude at which an isolated star has S/N 5, as the average over the tile: the median of
-`MAG + 2.5 log10(SNR / 5)` of the isolated stars with S/N of 5 to 20. It is not the completeness limit, and not the
+`PSFMAG5` is the Vega magnitude at which an isolated star has S/N 5: the median of
+`MAG + 2.5 log10(SNR / 5)` of the isolated stars with S/N of 5 to 20. Deep parts of a tile have more such stars, so it
+is some 0.01 mag fainter than the average over the area. It is not the completeness limit, and not the
 `ABMAGLIM` (AB, SExtractor) of the tile.
 The cards `PHOTZP`, `PHOTZPER`, `ABMAGLIM` and `ABMAGSAT` of the tile belong to the SExtractor photometry and are not in
 this catalog. An ESO source list (`PRODCATG` SCIENCE.SRCTBL) must have them, with the values of the image, so this

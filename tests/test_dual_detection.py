@@ -378,7 +378,8 @@ class TestPhotometryTileFlow(_TileCase):
         self.assertNotIn(files[1], compressed)
 
     def test_archive_keeps_inputs_and_output_of_the_psf_photometry(self):
-        """Only with the switch on; the archive of other runs stays as it was."""
+        """With the switch on, or with a PSF catalog of an earlier run; the archive of
+        other runs stays as it was."""
         folder, name = self.setup.folders["tile"], self.setup.name
         kinds = ("psfmix", "psf.sources", "sources", "mjd.eff", "exptime", "nimg")
         kinds += ("satmap", "psf.qc")
@@ -392,11 +393,14 @@ class TestPhotometryTileFlow(_TileCase):
             shallow_clean=lambda: None,
             _path_statistics_tile=lambda mode: psf[3].replace("mjd.eff", mode),
         )
-        for switch, expected in ((False, {*psf, other}), (True, {other})):
+        for switch, catalog in ((True, True), (False, True), (False, False)):
             self.setup.build_psf_photometry = switch
+            if not catalog:
+                os.remove(psf[1])
             with patch("vircampype.pipeline.main.compress_images") as compress:
                 Pipeline.archive.__wrapped__(stub)
             compressed = set(compress.call_args[0][0]) & {*psf, other}
+            expected = {other} if catalog else {*psf, other} - {psf[1]}
             self.assertEqual(compressed, expected)
 
 

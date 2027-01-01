@@ -170,12 +170,16 @@ class TestPipelineStatus(unittest.TestCase):
                 "statistics_pawprints",
                 "classification_pawprints",
                 "public_catalog_pawprints",
-            }
-            | set(_TAIL),
+                "qc_summary",
+                "archive",
+            },
         )
+        # the PSF photometry of the tile needs nothing of the pawprints
         status = self._all_true()
         status.reset_from("pawprints")
-        self.assertEqual(self._false_names(status), set(_PAWPRINT_STEPS) | set(_TAIL))
+        self.assertEqual(
+            self._false_names(status), set(_PAWPRINT_STEPS) | {"qc_summary", "archive"}
+        )
         status = self._all_true()
         status.reset_from("stacks")
         self.assertTrue(status.pawprints)

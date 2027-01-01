@@ -10,9 +10,10 @@ from what the refresh may change:
 - Source lists: identical rows and columns except MAGERR and QFLG. MAGERR must be the
   old one with the old floor (PHOTIERR) replaced by the new one in quadrature, and
   QFLG the grade of the new MAGERR. PHOTIERR must equal the setup's floor.
-- PSF catalog: identical rows and columns except MAGERR and QFLG. MAGERR must follow
-  from SNR and PHOTIERR, QFLG must be the grade of the new MAGERR, but X, H and E stay.
-  PHOTIERR must equal ``psf_photometric_error_floor`` (or the default of the band).
+- PSF catalog: identical rows and columns except MAGERR and QFLG. MAGERR must be that of
+  SNR and PHOTIERR, QFLG its grade, but X, H and E stay. PHOTIERR must equal
+  ``psf_photometric_error_floor`` (or the default of the band). DATE and checksums must
+  be there.
 - PROCSOFT/PROCCOMM of every science product name the running version, and all
   checksums verify.
 """
@@ -27,7 +28,7 @@ import vircampype
 from vircampype.tools import sdpcheck
 from vircampype.tools.photometry import matched_aperture_zp
 from vircampype.tools.productmeta import Product, expected_products, vircampype_commit
-from vircampype.tools.psfcatalog import photometric_floor
+from vircampype.tools.psfcatalog import magnitude_errors, photometric_floor
 from vircampype.tools.psfinputs import read_band
 from vircampype.tools.tabletools import QFLG_MAGERR_LIMITS, quality_grade
 
@@ -117,20 +118,23 @@ def _compare_psf(old_hdul, new_hdul, floor: float | None, where: str) -> list[st
         problems.append(
             f"{where}: PHOTIERR {primary.get('PHOTIERR')}, expected {floor}"
         )
+    sealed = all({"CHECKSUM", "DATASUM"} <= set(h.header) for h in new_hdul)
+    if not (sealed and "DATE" in primary):
+        problems.append(f"{where}: not sealed (DATE, CHECKSUM, DATASUM)")
     old, new = old_hdul[1], new_hdul[1]
     problems += _compare_headers(old.header, new.header, _SEALING, label)
     a, b = old.data, new.data
-    if changed := _compare_columns(a, b, label):
-        return problems + changed
-    snr = b["SNR"].astype(float)
-    snr[~(snr > 0)] = np.nan
-    predicted = np.hypot(2.5 / np.log(10) / snr, floor)
-    bad = ~np.isclose(b["MAGERR"], predicted, rtol=_MAGERR_RTOL, atol=0, equal_nan=True)
+    problems += _compare_columns(a, b, label)
+    if len(a) != len(b) or a.dtype.names != b.dtype.names:
+        return problems
+    # as the refresh computes them: the same numbers, so no tolerance
+    predicted = magnitude_errors(b["SNR"], floor)
+    bad = ~((b["MAGERR"] == predicted) | (np.isnan(b["MAGERR"]) & np.isnan(predicted)))
     if bad.any():
         problems.append(f"{label}: {bad.sum()} MAGERR values do not follow from SNR")
     before, after = (np.asarray(t["QFLG"]) for t in (a, b))
     kept = np.isin(before, ("X", "H", "E"))
-    grade = quality_grade(b["MAGERR"], np.zeros(len(b), bool))
+    grade = quality_grade(predicted, np.zeros(len(b), bool))
     bad = after != np.where(kept, before, grade)
     if bad.any():
         problems.append(f"{label}: {bad.sum()} QFLG values not as expected")
@@ -228,6 +232,9 @@ def compare_products(
         path_old = os.path.join(reference, where)
         if not os.path.isfile(path_old):
             problems.append(f"{where}: no reference copy at {path_old}")
+            continue
+        if not os.path.isfile(path):
+            problems.append(f"{where}: missing")
             continue
         problems += sdpcheck.verify_checksums(path)
         # Compressed images: compare the stored tables (their cards and DATASUM)

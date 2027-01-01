@@ -725,7 +725,7 @@ def build_stack_psf_models(paths_stacks: list[str], setup) -> dict[str, list[dic
     folder = setup.folders["psf"]
     folder_qc = os.path.join(setup.folders["qc_psf"], "stacks")
     cache = setup.local_cache_dir or setup.folders["temp"]
-    for f in (folder_qc, cache):
+    for f in (folder, folder_qc, cache):
         make_folder(f)
     stacks = [_stack_files(p, folder, cache) for p in paths_stacks]
     for path in (p for files in stacks for p in files.values()):
