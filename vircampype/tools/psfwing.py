@@ -594,7 +594,7 @@ def measure_wings(inputs: PsfInputs, path_2mass: str) -> list[fits.BinTableHDU]:
         f"{few} of {len(rows)} detectors have fewer than {MIN_STARS} unsaturated stars "
         f"and get the flux scale of their exposure"
     )
-    names = ("EXPOSURE", "DETECTOR", "G", "W_STACK", "NSTARS", "DEV", "DEV_ERR")
+    names = ("EXPOSURE", "DETECTOR", "G", "W_EXP", "NSTARS", "DEV", "DEV_ERR")
     scales = fits.BinTableHDU(Table(rows=rows, names=names), name="SCALE")
     scales.header["W_TILE"], scales.header["R_TOTAL"] = w_tile, R_TOTAL
     scales.header["PSFWINGR"] = radius

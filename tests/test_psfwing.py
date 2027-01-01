@@ -456,7 +456,7 @@ class TestMeasureWings(unittest.TestCase):
         self.assertGreaterEqual(hdus[0].header["PSFWINGR"], 150)
         t, w_tile = hdus[0].data, hdus[0].header["W_TILE"]
         self.assertAlmostEqual(w_tile, self.tile_law.flux(6, 30), delta=0.003)
-        self.assertTrue(w[0] < t["W_STACK"][0] < w[1])
+        self.assertTrue(w[0] < t["W_EXP"][0] < w[1])
         r = RADII[(RADII > 6) & (RADII < 30)]
         self.assertTrue((wings[1](r) > self.stack_laws[0](r)).all())
         self.assertTrue((wings[1](r) < self.stack_laws[1](r)).all())
@@ -465,13 +465,13 @@ class TestMeasureWings(unittest.TestCase):
         dev = light[1] - light[0]
         self.assertAlmostEqual(t["DEV"][1] - t["DEV"][0], dev, delta=0.05 * dev)
         self.assertGreater(t["NSTARS"].min(), 15)
-        g = (1 + w_tile) / (1 + t["W_STACK"] + t["DEV"])
+        g = (1 + w_tile) / (1 + t["W_EXP"] + t["DEV"])
         np.testing.assert_allclose([scale[1, 1], scale[1, 2]], g, rtol=1e-12)
         # the measured law of the tile, not that of the stack
         r = RADII[(RADII > 4) & (RADII < 50)]
         np.testing.assert_allclose(tile_law(r), self.tile_law(r), rtol=0.012)
         # the outer halo is that of the tile
-        g_stack = (1 + w_tile) / (1 + t["W_STACK"][0])
+        g_stack = (1 + w_tile) / (1 + t["W_EXP"][0])
         r = np.array([35.0, 50.0, 70.0])
         np.testing.assert_allclose(wings[1](r), self.tile_law(r) / g_stack, rtol=0.025)
 

@@ -14,11 +14,15 @@ of spikes to be found.
 ``<tile>.psfmix.fits`` keeps everything needed of the exposures, so that a tile can be
 fitted again after they are gone:
 
-    PRIMARY           TILE, BAND, NHDU, SHA_IMG, SHA_WHT (pixels of the tile and its weight)
+    PRIMARY           TILE, BAND, NHDU, SHA_IMG, SHA_WHT (pixels of the tile and its weight),
+                      MIXVERS (version of this layout), EXP<eee> (file name of exposure e)
     SCALE, I_<eee>    flux scales and wing laws, see ``psfwing.measure_wings``
     TILE_LAW          wing law of the tile
     PSF_<eee>_<dd>    PSFEx model of detector d of exposure e
     WEIGHT_<eee>_<dd> its weight on the pixels of the exposure, with its WCS
+
+The coadd rejects pixels of single exposures. They have weight 0 here, from the clip log of
+SWarp, so the weights of the exposures add up to that of the tile (``psffit.window_psf``).
 
 Weights are integers in steps of 1/LEVELS of the median weight of the detector (Rice), so
 they are off by at most 0.25 % of it, weights below half a step by up to one step. A
@@ -50,6 +54,8 @@ from vircampype.tools.wcstools import integer_wcs_offset
 
 __all__ = ["PsfMix", "StackPSF", "check_mix", "mix_id", "read_mix", "write_mix"]
 
+MIX_VERSION = 1  # layout and meaning of the file; those of stacks have no MIXVERS
+CLIP_OFF_MAX = 0.001  # share of lines of the clip log that are on no pixel with weight
 LEVELS = 200
 WCS_CARDS = [f"{k}{i}" for k in ("CTYPE", "CUNIT", "CRVAL", "CRPIX") for i in (1, 2)]
 WCS_CARDS += ["CD1_1", "CD1_2", "CD2_1", "CD2_2"]
@@ -105,6 +111,43 @@ def _pixel_hash(path: str) -> str:
     return digest.hexdigest()
 
 
+def _check_version(header: fits.Header) -> None:
+    if header.get("MIXVERS") != MIX_VERSION:
+        raise PipelineValueError(
+            "is of an older version: reset the run from 'tile' (this needs the resampled "
+            "exposures)"
+        )
+
+
+def _read_clip_log(path: str) -> np.ndarray:
+    """
+    Pixels that SWarp rejected in the coadd of the tile, one line for each and its input,
+    sorted by input. ``input`` counts the detectors of all exposures from 0, in the order
+    of the input list; x and y are tile pixels, 1-based. Where SWarp rejects both of two
+    inputs, x is one too large.
+    """
+    if not os.path.isfile(path):
+        raise PipelineFileNotFoundError(
+            f"{path}: no clip log of the tile: reset the run from 'tile'"
+        )
+    columns = [("input", "i4"), ("x", "i4"), ("y", "i4"), ("sigma", "f4")]
+    with named_errors(path), warnings.catch_warnings():
+        # a coadd without a rejected pixel
+        warnings.filterwarnings("ignore", ".*input contained no data", UserWarning)
+        lines = np.loadtxt(path, dtype=columns, ndmin=1)
+    return lines[np.argsort(lines["input"], kind="stable")]
+
+
+def _reject(weight: np.ndarray, s: StackHdu, lines: np.ndarray) -> int:
+    """Set the weight of a detector to 0 where the coadd rejected it (lines of the clip
+    log). Returns the number of lines on pixels that had no weight."""
+    row, column = lines["y"] - 1 - s.y0, lines["x"] - 1 - s.x0
+    on = (row >= 0) & (row < s.shape[0]) & (column >= 0) & (column < s.shape[1])
+    on[on] = weight[row[on], column[on]] > 0
+    weight[row[on], column[on]] = 0
+    return int((~on).sum())
+
+
 def _pack_weight(weight: np.ndarray, where: str) -> fits.CompImageHDU:
     on = np.isfinite(weight) & (weight > 0)
     if not on.any():
@@ -142,11 +185,18 @@ def _read_model(hdu: fits.BinTableHDU, where: str) -> tuple[fits.Header, np.ndar
 
 
 def write_mix(
-    path: str, inputs: PsfInputs, folder_models: str, wings: list[fits.BinTableHDU]
+    path: str,
+    inputs: PsfInputs,
+    folder_models: str,
+    wings: list[fits.BinTableHDU],
+    path_cliplog: str,
 ) -> None:
     """
     Write the kept file of a tile; an existing one is replaced once the new one is
     complete and verified.
+
+    Stops if more than CLIP_OFF_MAX of the lines of the clip log name no input, or a pixel
+    that has no weight there: then it belongs to other exposures or to another order.
 
     Parameters
     ----------
@@ -159,9 +209,15 @@ def write_mix(
         detector.
     wings : list[astropy.io.fits.BinTableHDU]
         Tables of ``psfwing.measure_wings``.
+    path_cliplog : str
+        Clip log of the coadd of the tile, made from the same exposures in the same order.
     """
+    lines = _read_clip_log(path_cliplog)
+    # the lines of input k: first[k] to first[k + 1]
+    first = np.searchsorted(lines["input"], np.arange(len(inputs.stacks) + 1))
+    n_off = len(lines) - (first[-1] - first[0])
     models, weights = [], []
-    for s in inputs.stacks:
+    for k, s in enumerate(inputs.stacks):
         key = f"{s.exposure:03d}_{s.detector:02d}"
         name = os.path.basename(s.path).removesuffix(".fits") + ".psf"
         path_model = os.path.join(folder_models, name)
@@ -179,6 +235,7 @@ def write_mix(
             models.append(f[s.hdu].copy())
         models[-1].name = f"PSF_{key}"
         weight = read_pixels(s.path_weight, s.hdu)
+        n_off += _reject(weight, s, lines[first[k] : first[k + 1]])
         hdu = _pack_weight(weight, f"{s.path_weight}[{s.hdu}]")
         with named_errors(f"{s.path}[{s.hdu}]"):
             header = fits.getheader(s.path, s.hdu)
@@ -187,11 +244,18 @@ def write_mix(
         hdu.header["EXPOSURE"], hdu.header["DETECTOR"] = s.exposure, s.detector
         hdu.name = f"WEIGHT_{key}"
         weights.append(hdu)
+    if n_off > CLIP_OFF_MAX * len(lines):
+        raise PipelineValueError(
+            f"{path_cliplog}: {n_off} of {len(lines)} rejected pixels have no weight in "
+            f"the exposure they name: not the clip log of these exposures in this order: "
+            f"reset the run from 'tile'"
+        )
     hdul = fits.HDUList([fits.PrimaryHDU(), *(h.copy() for h in wings)])
     hdul += [*models, *weights]
     h = hdul[0].header
     h["TILE"], h["BAND"] = _tile_name(inputs.path_tile), inputs.band
-    h["NHDU"] = len(hdul)
+    h["NHDU"], h["MIXVERS"] = len(hdul), MIX_VERSION
+    h.update({f"EXP{s.exposure:03d}": os.path.basename(s.path) for s in inputs.stacks})
     h["SHA_IMG"] = _pixel_hash(inputs.path_tile)
     h["SHA_WHT"] = _pixel_hash(inputs.path_weight)
     with replacing(path) as tmp:
@@ -201,16 +265,18 @@ def write_mix(
 
 
 def verify_mix(path: str, tile: str) -> None:
-    """Stops if the file is not of ``tile``, not the one that was written (reads all of
-    it), or was written without a table or weight that is needed now."""
+    """Stops if the file is not of ``tile``, of an older version, not the one that was
+    written (reads all of it), or without a table or weight that is needed."""
     if not os.path.isfile(path):
         raise PipelineFileNotFoundError(f"{path}: no PSF mix file")
     try:
-        of = fits.getheader(path, 0).get("TILE")
+        header = fits.getheader(path, 0)
     except Exception as e:
         raise PipelineValueError(f"{path}: damaged PSF mix file: {e}") from e
-    if of != tile:
+    if (of := header.get("TILE")) != tile:
         raise PipelineValueError(f"{path}: of tile {of}, not {tile}")
+    with named_errors(path):
+        _check_version(header)
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error")  # a wrong checksum is only a warning
@@ -249,9 +315,11 @@ def check_mix(path: str, path_tile: str, path_weight: str) -> None:
 
 def mix_id(path: str) -> str:
     """Identity of the content of a kept file: SHA-256 of the cards and the data sums of
-    its HDUs, without the time stamps, so a file written twice has the same."""
+    its HDUs, without the time stamps, so a file written twice has the same. Stops if it
+    is of an older version."""
     digest = hashlib.sha256()
     with named_errors(path), fits.open(path, disable_image_compression=True) as f:
+        _check_version(f[0].header)
         for h in f:
             cards = [(c.keyword, c.value) for c in h.header.cards]
             digest.update(repr([c for c in cards if c[0] != "CHECKSUM"]).encode())
@@ -268,6 +336,7 @@ def read_mix(path: str, path_tile: str) -> PsfMix:
     stacks, models = [], []
     with named_errors(path), fits.open(path) as f:
         card, wanted = f[0].header, (tile, read_band(header, tile))
+        _check_version(card)
         if (card["TILE"], card["BAND"]) != wanted:
             raise PipelineValueError(f"of {card['TILE']} {card['BAND']}, not {wanted}")
         for k, hdu in enumerate(f):

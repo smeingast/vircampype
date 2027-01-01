@@ -1877,15 +1877,22 @@ class Pipeline:
         return not missing
 
     def check_psf_mix(self):
-        """Stop at once, not after hours, if the kept PSF of the tile is missing or damaged
-        and will not be made in this run. Its pixels are compared with those of the tile
-        in ``psf_mix_tile``."""
+        """Stop at once, not after hours, if the PSF of the tile cannot be used: the kept
+        file is missing, damaged or of an older version and will not be made in this run,
+        or the tile was made without the clip log that it is made with. The pixels of the
+        kept file are compared with those of the tile in ``psf_mix_tile``."""
         if not (self.setup.build_psf_photometry and self.status.resampled):
             return
         if self.status.psf_mix_tile or not self._psf_from_exposures():
             from vircampype.tools.psfmix import verify_mix
 
             verify_mix(self.setup.path_coadd_psfmix, self.setup.name)
+        elif self.status.tile and not os.path.isfile(self.setup.path_coadd_cliplog):
+            raise PipelineFileNotFoundError(
+                f"{self.setup.path_coadd} has no clip log "
+                f"{self.setup.path_coadd_cliplog}: reset the run from 'tile'",
+                logger=self.log,
+            )
 
     def check_psf_catalog(self):
         """A PSF catalog that the status calls finished must be there with the file of

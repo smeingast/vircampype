@@ -75,13 +75,13 @@ class TestPsfMix(StepCase):
         for path in self.exposures:
             os.remove(path)
 
-    def write_mix(self) -> None:
-        header = fits.Header({"TILE": self.setup.name, "NHDU": 1})
+    def write_mix(self, **cards) -> None:
+        header = fits.Header({"TILE": self.setup.name, "NHDU": 1, **cards})
         path = self.setup.path_coadd_psfmix
         fits.PrimaryHDU(header=header).writeto(path, checksum=True, overwrite=True)
 
     def test_kept_file_is_checked_at_the_start(self):
-        """A missing or damaged file stops the run before all steps, if the exposures
+        """A missing, damaged or old file stops the run before all steps, if the exposures
         are gone or the step is finished."""
         check, path = self.pipeline.check_psf_mix, self.setup.path_coadd_psfmix
         for finished in (True, False):
@@ -92,6 +92,11 @@ class TestPsfMix(StepCase):
                 with self.assertRaisesRegex(PipelineFileNotFoundError, "psfmix.fits"):
                     check()
                 self.write_mix()
+                with self.assertRaisesRegex(
+                    PipelineValueError, "older version: reset the run from 'tile'"
+                ):
+                    check()
+                self.write_mix(MIXVERS=1)
                 with self.assertRaisesRegex(PipelineValueError, "needs one table"):
                     check()
                 os.truncate(path, 1000)
@@ -102,6 +107,17 @@ class TestPsfMix(StepCase):
         check()
         self.pipeline.status.resampled = True
         self.setup.build_psf_photometry = False
+        check()
+
+    def test_tile_without_clip_log(self):
+        check = self.pipeline.check_psf_mix
+        check()
+        self.pipeline.status.tile = True
+        with self.assertRaisesRegex(
+            PipelineFileNotFoundError, "no clip log .*clip.log: reset .* 'tile'"
+        ):
+            check()
+        open(self.setup.path_coadd_cliplog, "w").close()
         check()
 
     def test_part_of_the_exposures(self):
@@ -173,8 +189,8 @@ class TestPsfMix(StepCase):
         calls.inputs.assert_called_once_with(self.path, self.exposures, "m")
         inputs, wings = calls.inputs.return_value, calls.wings.return_value
         calls.wings.assert_called_once_with(inputs, "2mass.fits")
-        folder = self.setup.folders["psf"]
-        calls.write.assert_called_once_with(path, inputs, folder, wings)
+        folder, log = self.setup.folders["psf"], self.setup.path_coadd_cliplog
+        calls.write.assert_called_once_with(path, inputs, folder, wings, log)
 
 
 class TestPsfCatalog(StepCase):

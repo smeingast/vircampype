@@ -4347,7 +4347,13 @@ class Tile(SkyImages):
                 path_tile, exposures.paths_tile_inputs, exposures.paths_saturation_maps
             )
             wings = measure_wings(inputs, self.get_master_photometry().paths_full[0])
-            write_mix(path, inputs, self.setup.folders["psf"], wings)
+            write_mix(
+                path,
+                inputs,
+                self.setup.folders["psf"],
+                wings,
+                self.setup.path_coadd_cliplog,
+            )
         logging.getLogger(__name__).info(f"PSF of the tile: {path}, ID {mix_id(path)}")
 
     def build_psf_catalog(self) -> None:

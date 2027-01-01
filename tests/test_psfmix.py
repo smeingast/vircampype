@@ -131,12 +131,20 @@ class Files(unittest.TestCase):
             stacks=stacks,
         )
         self.mix = self.path("T.psfmix.fits")
+        self.cliplog = self.path("T.clip.log")
+        self.write_cliplog()
 
     def path(self, name: str) -> str:
         return os.path.join(self.folder, name)
 
+    def write_cliplog(self, *lines: tuple[int, int, int]) -> None:
+        """As SWarp writes it; lines: input, x and y on the tile (1-based)."""
+        with open(self.cliplog, "w") as f:
+            f.writelines(f"{k:4d} {x:6d} {y:6d} {-3.25:+10g}\n" for k, x, y in lines)
+
     def write(self, **changes):
-        write_mix(self.mix, replace(self.inputs, **changes), self.folder, _wings())
+        inputs = replace(self.inputs, **changes)
+        write_mix(self.mix, inputs, self.folder, _wings(), self.cliplog)
 
     def check(self):
         check_mix(self.mix, self.tile, self.inputs.path_weight)
@@ -221,7 +229,7 @@ class TestKeptFile(Files):
         wings = _wings()
         wings[0].data["G"][1] = np.nan
         with self.assertRaisesRegex(PipelineValueError, r"\[SCALE\]: .*bad G"):
-            write_mix(self.mix, self.inputs, self.folder, wings)
+            write_mix(self.mix, self.inputs, self.folder, wings, self.cliplog)
         self.assertEqual(mix_id(self.mix), before)
 
     def test_pixel_hash(self):
@@ -279,7 +287,54 @@ class TestKeptFile(Files):
         damaged(bare, "no CHECKSUM or DATASUM in 11 HDUs")
 
     def test_file_of_an_older_version(self):
-        """Undamaged, but without something that is needed now."""
+        """Refused by all that read it, with the step to start from."""
+        for change in (
+            lambda h: h.remove("MIXVERS"),
+            lambda h: h.set("MIXVERS", psfmix.MIX_VERSION - 1),
+        ):
+            self.write()
+            with fits.open(self.mix, disable_image_compression=True) as f:
+                change(f[0].header)
+                f.writeto(self.mix, checksum=True, overwrite=True)
+            for read in (
+                self.check,
+                lambda: psfmix.verify_mix(self.mix, "T"),
+                lambda: read_mix(self.mix, self.tile),
+                lambda: mix_id(self.mix),
+            ):
+                message = "T.psfmix.fits: is of an older version: reset .* from 'tile'"
+                with self.assertRaisesRegex(PipelineValueError, message):
+                    read()
+
+    def test_file_of_the_stacks(self):
+        """Keys with two digits, OFFSET_I and no version."""
+        hdus = [fits.PrimaryHDU(header=fits.Header({"TILE": "T", "BAND": "H"}))]
+        hdus[0].header["NHDU"] = 2
+        hdus.append(fits.ImageHDU(np.ones((3, 3), "i2"), name="WEIGHT_01_01"))
+        hdus[1].header["OFFSET_I"] = 1
+        fits.HDUList(hdus).writeto(self.mix, checksum=True)
+        for read in (self.check, lambda: read_mix(self.mix, self.tile)):
+            with self.assertRaisesRegex(PipelineValueError, "of an older version"):
+                read()
+
+    def test_names_of_the_exposures(self):
+        """Exposure k is file k, also if its name does not fit into a card."""
+        path = self.inputs.stacks[-1].path
+        new = self.path("a" * 90 + ".fits")
+        os.rename(path, new)
+        os.rename(path.replace(".fits", ".psf"), new.replace(".fits", ".psf"))
+        stacks = [
+            replace(s, path=new) if s.path == path else s for s in self.inputs.stacks
+        ]
+        self.write(stacks=tuple(stacks))
+        self.check()
+        header = fits.getheader(self.mix)
+        self.assertEqual(header["EXP001"], "T_01.stack.fits")
+        self.assertEqual(header["EXP002"], os.path.basename(new))
+        self.assertNotIn("EXP003", header)
+
+    def test_file_that_is_not_complete(self):
+        """Undamaged, but without something that is needed."""
         for name, message in (
             ("TILE_LAW", "needs one table TILE_LAW, has 0"),
             ("SCALE", "needs one table SCALE, has 0"),
@@ -402,8 +457,99 @@ class TestKeptFile(Files):
         with self.assertRaisesRegex(PipelineValueError, "1 models, other than"):
             self.write()
         os.remove(path)
-        with self.assertRaisesRegex(PipelineFileNotFoundError, "T_01.stack.psf"):
+        with self.assertRaisesRegex(
+            PipelineFileNotFoundError, "T_01.stack.psf: .*from 'psf_models_resampled'"
+        ):
             self.write()
+
+
+class TestClipLog(Files):
+    """Pixels of single exposures that the coadd rejected. Input 0 is detector 1 of
+    exposure 1, input 2 detector 1 of exposure 2, see PLACE."""
+
+    def kept(self) -> dict[tuple[int, int], np.ndarray]:
+        """Weights in the kept file by exposure and detector."""
+        out = {}
+        with fits.open(self.mix) as f:
+            for s in read_mix(self.mix, self.tile).stacks:
+                out[s.exposure, s.detector] = np.array(f[s.hdu].data)
+        return out
+
+    def test_rejected_pixels_have_no_weight(self):
+        self.write()
+        before = self.kept()
+        # the same tile pixel in two inputs, the corners, not sorted
+        self.write_cliplog((2, 151, 81), (0, 151, 81), (1, 1, 111), (0, 1, 1))
+        self.write()
+        after = self.kept()
+        zero = {(1, 1): [(0, 0), (80, 150)], (1, 2): [(0, 5)], (2, 1): [(77, 50)]}
+        for key, pixels in zero.items():
+            self.assertTrue(all(before[key][p] > 0 for p in pixels))
+            new = np.argwhere((before[key] > 0) & (after[key] == 0))
+            self.assertEqual([tuple(p) for p in new], pixels)
+            same = after[key] > 0
+            step = 1e-2 * before[key].max()
+            np.testing.assert_allclose(after[key][same], before[key][same], atol=step)
+        # the mixture at the pixel is that of the other exposure
+        psf = StackPSF(read_mix(self.mix, self.tile), 10, 5, SIZE, "T")
+        _, share = psf.mixture(np.array([75.0, 75.0]), np.array([141.0, 140.0]))
+        self.assertEqual(psf.total[75, 140], 0)
+        self.assertTrue((share[1][0] > 0) and (share[2][0] > 0))
+
+    def block(self, k: int, x0: int, y0: int, n: int = 40) -> list[tuple]:
+        """Lines for n x n pixels of input k from tile pixel (x0, y0), 1-based."""
+        return [(k, x, y) for y in range(y0, y0 + n) for x in range(x0, x0 + n)]
+
+    def test_log_of_something_else(self):
+        """Another order or number of inputs, or pixels that are off: no old file is
+        replaced."""
+        self.write()
+        before = mix_id(self.mix)
+        good = self.block(0, 1, 1) + self.block(1, 1, 111) + self.block(2, 101, 101)
+        self.write_cliplog(*good)
+        self.write()
+        self.assertNotEqual(mix_id(self.mix), before)
+        before = mix_id(self.mix)
+        order = {0: 2, 1: 0, 2: 1}
+        for name, lines in (
+            ("shifted in x", [(k, x - 1, y) for k, x, y in good]),
+            ("shifted in y", [(k, x, y - 1) for k, x, y in good]),
+            ("other order", [(order[k], x, y) for k, x, y in good]),
+            ("more inputs", [(k + 1, x, y) for k, x, y in good]),
+            ("negative input", [(k - 1, x, y) for k, x, y in good]),
+        ):
+            with self.subTest(name):
+                self.write_cliplog(*lines)
+                with self.assertRaisesRegex(
+                    PipelineValueError,
+                    r"T.clip.log: \d+ of 4800 rejected pixels have no weight.*'tile'",
+                ):
+                    self.write()
+                self.assertEqual(mix_id(self.mix), before)
+
+    def test_a_few_lines_may_be_off(self):
+        """Where SWarp rejects both of two inputs it writes x one too large. Up to one of
+        1000 lines."""
+        good = self.block(0, 1, 1, 50) * 2
+        for n, stops in ((5, False), (6, True)):
+            self.write_cliplog(*good[n:], *[(0, 201, 1)] * n)
+            if stops:
+                with self.assertRaisesRegex(PipelineValueError, "6 of 5000"):
+                    self.write()
+            else:
+                self.write()
+
+    def test_missing_or_damaged(self):
+        with open(self.cliplog, "w") as f:
+            f.write("0 1 1 3.5\n0 2\n")
+        with self.assertRaisesRegex(PipelineValueError, "T.clip.log: "):
+            self.write()
+        os.remove(self.cliplog)
+        with self.assertRaisesRegex(
+            PipelineFileNotFoundError, "T.clip.log: no clip log .* from 'tile'"
+        ):
+            self.write()
+        self.assertFalse(os.path.exists(self.mix))
 
 
 class TestStackPSF(Files):

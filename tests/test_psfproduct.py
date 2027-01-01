@@ -60,7 +60,6 @@ class CatalogCase(ProductCase):
     def setUp(self):
         super().setUp()
         setup = self.setup
-        setup.build_stacks = False
         setup.photometric_error_floor = setup.psf_photometric_error_floor = 0.01
         paths = make_products(setup.folders["tile"], name="T", final=False)
         _add_error_model(paths["sources"])
@@ -91,7 +90,8 @@ class CatalogCase(ProductCase):
     def write_mix(self, value: float) -> None:
         data = np.full((4, 4), value, "f4")
         path = self.setup.path_coadd_psfmix
-        fits.writeto(path, data, overwrite=True, checksum=True)
+        header = fits.Header({"MIXVERS": psfmix.MIX_VERSION})
+        fits.writeto(path, data, header, overwrite=True, checksum=True)
 
     def content(self) -> list:
         """Cards (without those of the sealing) and data of every HDU, and the size."""
@@ -219,7 +219,6 @@ class TestResume(CatalogCase):
     def setUp(self):
         super().setUp()
         self.pipeline.status.psf_photometry_tile = True
-        self.setup.build_stacks = True  # else the kept file is checked first
 
     def assertStopped(self, error, message: str) -> None:
         """A resumed run stops before all steps."""
@@ -228,7 +227,6 @@ class TestResume(CatalogCase):
 
     def test_finished_catalog(self):
         self.pipeline.check_psf_catalog()
-        self.setup.build_stacks = False
         self.pipeline.finalize_products()
         self.pipeline.check_psf_catalog()
 
@@ -250,6 +248,17 @@ class TestResume(CatalogCase):
         self.pipeline.check_psf_catalog()
         self.write_mix(2.0)  # the kept file was made again
         self.assertStopped(PipelineValueError, "other PSF mix")
+
+    def test_catalog_of_an_older_version(self):
+        """Made with the PSF of the stacks: refused by a run and by a refresh."""
+        with fits.open(self.setup.path_coadd_psfmix, mode="update") as f:
+            del f[0].header["MIXVERS"]
+        message = "psfmix.fits: is of an older version: reset the run from 'tile'"
+        self.assertStopped(PipelineValueError, message)
+        self.pipeline.status.public_catalog = True
+        self.pipeline.status.qc_psf_photometry_tile = True
+        with self.assertRaisesRegex(PipelineValueError, message):
+            self.pipeline.refresh_photometry()
 
     def test_missing_catalog(self):
         os.remove(self.path)
@@ -274,14 +283,12 @@ class TestResume(CatalogCase):
         self.assertStopped(PipelineValueError, "no T.psf.qc.fits.*reset the run")
 
     def test_damaged_catalog(self):
-        self.setup.build_stacks = False
         self.pipeline.finalize_products()
         with fits.open(self.path) as f:
             start = f.fileinfo(1)["datLoc"]
         with open(self.path, "r+b") as f:
             f.seek(start)
             f.write(b"Z")
-        self.setup.build_stacks = True
         self.assertStopped(PipelineValueError, "psf.sources.fits.*DATASUM does not")
 
 
@@ -301,7 +308,7 @@ class TestArchive(ProductCase):
         self.assertTrue(os.path.exists(f"{other}.fz"))
 
         mix = psfmix.read_mix(setup.path_coadd_psfmix, setup.path_coadd)
-        inputs = psf_inputs(setup.path_coadd, [], stacks=mix.stacks)
+        inputs = psf_inputs(setup.path_coadd, stacks=mix.stacks)
         psffit.TileFit(inputs, setup.path_coadd_background, mix, n_workers=1)
         mjd, exptime = psffit._epochs(setup.path_coadd, [280.0], [-37.0])
         self.assertEqual((mjd[0], exptime[0]), (58000.5, 60))

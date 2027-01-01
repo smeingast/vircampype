@@ -3,6 +3,7 @@
 import os
 import pickle
 import re
+import shutil
 import tempfile
 import threading
 import time
@@ -109,7 +110,9 @@ class SmallTile:
         )
         tables = [fits.BinTableHDU(t, name=n) for t, n in tables]
         tables[0].header["PSFWINGR"] = 300.0
-        write_mix(self.path_mix, self.inputs, folder, tables)
+        self.tables, self.path_cliplog = tables, self.path("T.clip.log")
+        open(self.path_cliplog, "w").close()
+        self.write_mix()
 
         # stars at least 0.69 x step apart, drawn with the PSF that is fitted later
         grid = np.arange(25, SIZE - 25, step)
@@ -144,8 +147,12 @@ class SmallTile:
         cat["NUMBER"], cat["IMAFLAGS_ISO"] = np.arange(len(cat)) + 1, 0
         hdus = [fits.PrimaryHDU(), fits.BinTableHDU(), fits.BinTableHDU(cat)]
         fits.HDUList(hdus).writeto(self.inputs.path_catalog)
-        self.tables = tables
-        write_mix(self.path_mix, self.inputs, folder, tables)
+        self.write_mix()
+
+    def write_mix(self) -> None:
+        write_mix(
+            self.path_mix, self.inputs, self.folder, self.tables, self.path_cliplog
+        )
 
     def strip(self, x: float, y: float, flux: float) -> None:
         """A star, and data only in the first 20 columns of tile and stack."""
@@ -159,7 +166,7 @@ class SmallTile:
             with fits.open(self.path(f"{name}.fits"), mode="update") as f:
                 f[-1].data[:, 20:] = 0
         psfmix._close_weights()
-        write_mix(self.path_mix, self.inputs, self.folder, self.tables)
+        self.write_mix()
 
     def tilt(self, slope: float) -> None:
         """The sum of the PSF model changes with x as 1 + slope x."""
@@ -1036,6 +1043,49 @@ class TestTileFit(unittest.TestCase):
             PipelineValueError, "block 0000: exposure weights do"
         ):
             window_psf(block, win)
+
+    def test_rejected_pixels_are_not_in_the_sum_of_the_weights(self):
+        """Two exposures, and the coadd rejected 12 % of the pixels of the second: their
+        weights add up to that of the tile with its clip log only."""
+        tile = SmallTile(self.enterContext(tempfile.TemporaryDirectory()))
+        for kind in ("fits", "weight.fits", "satmap.fits", "psf"):
+            paths = (tile.path(f"T_{k:02d}.stack.{kind}") for k in (1, 2))
+            shutil.copy(*paths)
+        images = [tile.path(f"T_{k:02d}.stack.fits") for k in (1, 2)]
+        header = fits.getheader(tile.path_tile)
+        satmaps = [p.replace(".fits", ".satmap.fits") for p in images]
+        stacks = stack_hdus(images, header, "H", satmaps)
+        tile.inputs = replace(tile.inputs, stacks=stacks)
+        rows = [(1, 1, 1.0), (2, 1, 1.0)]
+        scale = Table(rows=rows, names=("EXPOSURE", "DETECTOR", "G"))
+        scale = fits.BinTableHDU(scale, tile.tables[0].header, name="SCALE")
+        _, tile_law, law = tile.tables
+        second = fits.BinTableHDU(law.data, name="I_002")
+        tile.tables = [scale, tile_law, law, second]
+        with fits.open(tile.inputs.path_weight, mode="update") as f:
+            f[0].data *= 2
+            f[0].data[100:600, 300:800] /= 2
+        y, x = np.mgrid[101:601, 301:801]  # 1-based
+        rejected = np.column_stack([a.ravel() for a in (np.ones_like(x), x, y, x)])
+
+        for lines, good in ((rejected, True), (rejected[:0], False)):
+            np.savetxt(tile.path_cliplog, lines, "%4d %6d %6d %+10g")
+            psfmix._close_weights()
+            tile.write_mix()
+            fit = tile.fit()
+            psffit._load(fit.tile)
+            block = fit.blocks[0]
+            win = read_window(block)
+            if good:
+                psf = window_psf(block, win)
+                np.testing.assert_allclose(
+                    psf.total[win.good], win.weight[win.good], rtol=2e-3
+                )
+            else:
+                with self.assertRaisesRegex(
+                    PipelineValueError, r"add up .* 12\.\d% of the pixels"
+                ):
+                    window_psf(block, win)
 
     def test_too_few_blocks_with_a_noise_width(self):
         with self.tile.fit() as fit:
