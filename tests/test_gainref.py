@@ -344,16 +344,24 @@ class TestGainKey(unittest.TestCase):
             Pipeline._write_tile_gainref(self._pipeline_stub(), path_reused=path_full)
         for p in [path_full] + dependents:
             self.assertIn(p, str(ctx.exception))
-        # the PSF catalog counts only with the switch on
-        path_psf = self.setup.path_coadd_psf_sources
-        open(path_psf, "a").close()
-        for switch in (False, True):
-            self.setup.build_psf_photometry = switch
+        # the files of the PSF photometry count only with the switch on, the kept mix only
+        # if the run has the stacks to make it again
+        setup = self.setup
+        psf = [setup.path_coadd_psf_sources, setup.path_coadd_psf_qc]
+        psf.append(setup.path_coadd_psfmix)
+        for path in psf:
+            open(path, "a").close()
+        for switch, stacks, expected in (
+            (False, True, []),
+            (True, False, psf[:2]),
+            (True, True, psf),
+        ):
+            setup.build_psf_photometry, setup.build_stacks = switch, stacks
             with self.assertRaisesRegex(PipelineValueError, "and rerun") as ctx:
                 Pipeline._write_tile_gainref(
                     self._pipeline_stub(), path_reused=path_full
                 )
-            self.assertEqual(path_psf in str(ctx.exception), switch)
+            self.assertEqual([p for p in psf if p in str(ctx.exception)], expected)
         self.assertEqual(Path(self.setup.path_coadd).read_bytes(), before)
 
     def test_write_tile_gainref_needs_tile_gain(self):

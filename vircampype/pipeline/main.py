@@ -1438,14 +1438,21 @@ class Pipeline:
             )
 
     def _tile_catalog_dependents(self) -> list[str]:
-        """Tile products derived from the full catalog (``<name>.full.fits.tab``)."""
-        base = self.setup.path_coadd.removesuffix(".fits")
-        return [
+        """Tile files derived from the full catalog (``<name>.full.fits.tab``). The kept
+        PSF mix is one only if the run has the stacks to make it again; without them it is
+        an input, and must not be named as a file to delete."""
+        setup, base = self.setup, self.setup.path_coadd.removesuffix(".fits")
+        paths = [
             f"{base}.full.fits.ctab",
             f"{base}.full.fits.ctab.stats",
             f"{base}.cs.fits.tab",
-            self.setup.path_coadd_sources,
-        ] + [self.setup.path_coadd_psf_sources] * self.setup.build_psf_photometry
+            setup.path_coadd_sources,
+        ]
+        if setup.build_psf_photometry:
+            paths += [setup.path_coadd_psf_sources, setup.path_coadd_psf_qc]
+            if setup.build_stacks:
+                paths.append(setup.path_coadd_psfmix)
+        return paths
 
     def _write_tile_gainref(self, path_reused: str | None = None) -> float:
         """Write GAINREF = K * R into the tile header (gain at SExtractor's reference

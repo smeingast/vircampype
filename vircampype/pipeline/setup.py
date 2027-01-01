@@ -1013,6 +1013,8 @@ class Setup:
         # Create folder for stacks if set
         if self.build_stacks:
             folders_object += [self.folders["stacks"]]
+            if self.build_psf_photometry:
+                folders_object += [self.folders["psf"]]
         if self.build_pawprints:
             folders_object += [self.folders["pawprints"]]
 

@@ -3,6 +3,7 @@ plots and the setup switch. The SExtractor and PSFEx runs are checked on real st
 (dev run), not here."""
 
 import os
+import shutil
 import tempfile
 import unittest
 from subprocess import CalledProcessError
@@ -445,6 +446,7 @@ class TestFailedPrograms(unittest.TestCase):
             setup = make_test_setup(
                 d,
                 build_psf_photometry=True,
+                build_stacks=True,
                 qc_plots=False,
                 bin_sex=program(d, "sex", sex),
                 bin_psfex=program(d, "psfex", psfex),
@@ -480,6 +482,7 @@ class TestQcPlots(unittest.TestCase):
                 setup = make_test_setup(
                     d,
                     build_psf_photometry=True,
+                    build_stacks=True,
                     qc_plots=on,
                     bin_sex=program(
                         d, "sex", 'touch "$CATALOG_NAME" "$CHECKIMAGE_NAME"'
@@ -506,6 +509,8 @@ class TestSetupSwitch(unittest.TestCase):
                 setup = make_test_setup(
                     d, build_psf_photometry=True, build_stacks=stacks
                 )
+                self.assertEqual(os.path.isdir(setup.folders["psf"]), stacks)
+                shutil.rmtree(setup.folders["object"])
             self.assertTrue(setup.folders["psf"].endswith("processing/psf/"))
 
 
