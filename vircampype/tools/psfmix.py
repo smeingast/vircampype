@@ -314,7 +314,8 @@ def _open_weights(path: str) -> fits.HDUList:
     key = (path, st.st_ino, st.st_mtime_ns, st.st_size)
     if key not in _OPEN:
         _close_weights()
-        _OPEN[key] = fits.open(path, memmap=True)
+        # not memory-mapped: the weights are scaled integers, astropy 8 refuses those
+        _OPEN[key] = fits.open(path, memmap=False)
     return _OPEN[key]
 
 
