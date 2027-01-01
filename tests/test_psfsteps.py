@@ -154,6 +154,17 @@ class TestPsfMix(StepCase):
         self.pipeline.resampled.build_psf_models.assert_not_called()
         self.pipeline.tile.build_psf_mix.assert_called_once_with(None)
 
+    def test_clean_up_removes_the_models_with_the_exposures(self):
+        """The kept file holds the models."""
+        folder = self.setup.folders["psf"]
+        for name in ("A.resamp.psf", "A.resamp.cat"):
+            open(f"{folder}{name}", "w").close()
+        self.write_mix()
+        self.pipeline.shallow_clean()
+        self.assertEqual(os.listdir(folder), [])
+        self.assertEqual(os.listdir(self.setup.folders["resampled"]), [])
+        self.assertTrue(os.path.isfile(self.setup.path_coadd_psfmix))
+
     def test_order_of_the_steps(self):
         """Without stacks; the models need the saturation maps of the pawprints."""
         pipeline = MagicMock(setup=self.setup)

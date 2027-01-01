@@ -1942,6 +1942,8 @@ class Pipeline:
             # leaves no pawprint without its weight (check_gaia_reference)
             (self.setup.folders["resampled"], "*.resamp.fits"),
             (self.setup.folders["resampled"], "*"),
+            # PSF models of the resampled pawprints; the kept PSF mix has them
+            (self.setup.folders["psf"], "*"),
             (self.setup.folders["statistics"], "*"),
         ]
         for path, pattern in targets:
