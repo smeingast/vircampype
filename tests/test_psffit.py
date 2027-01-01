@@ -1068,24 +1068,19 @@ class TestTileFit(unittest.TestCase):
         y, x = np.mgrid[101:601, 301:801]  # 1-based
         rejected = np.column_stack([a.ravel() for a in (np.ones_like(x), x, y, x)])
 
-        for lines, good in ((rejected, True), (rejected[:0], False)):
-            np.savetxt(tile.path_cliplog, lines, "%4d %6d %6d %+10g")
-            psfmix._close_weights()
+        with self.assertRaisesRegex(
+            PipelineValueError, r"add up .* 12\.\d+% of the pixels"
+        ):
             tile.write_mix()
-            fit = tile.fit()
-            psffit._load(fit.tile)
-            block = fit.blocks[0]
-            win = read_window(block)
-            if good:
-                psf = window_psf(block, win)
-                np.testing.assert_allclose(
-                    psf.total[win.good], win.weight[win.good], rtol=2e-3
-                )
-            else:
-                with self.assertRaisesRegex(
-                    PipelineValueError, r"add up .* 12\.\d% of the pixels"
-                ):
-                    window_psf(block, win)
+        np.savetxt(tile.path_cliplog, rejected, "%4d %6d %6d %+10g")
+        psfmix._close_weights()
+        tile.write_mix()
+        fit = tile.fit()
+        psffit._load(fit.tile)
+        block = fit.blocks[0]
+        win = read_window(block)
+        psf = window_psf(block, win)
+        np.testing.assert_allclose(psf.total[win.good], win.weight[win.good], rtol=2e-3)
 
     def test_too_few_blocks_with_a_noise_width(self):
         with self.tile.fit() as fit:

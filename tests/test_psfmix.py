@@ -2,6 +2,7 @@
 
 import io
 import os
+import shutil
 import tempfile
 import unittest
 from dataclasses import replace
@@ -132,7 +133,7 @@ class Files(unittest.TestCase):
         )
         self.mix = self.path("T.psfmix.fits")
         self.cliplog = self.path("T.clip.log")
-        self.write_cliplog()
+        self.coadd()
 
     def path(self, name: str) -> str:
         return os.path.join(self.folder, name)
@@ -141,6 +142,24 @@ class Files(unittest.TestCase):
         """As SWarp writes it; lines: input, x and y on the tile (1-based)."""
         with open(self.cliplog, "w") as f:
             f.writelines(f"{k:4d} {x:6d} {y:6d} {-3.25:+10g}\n" for k, x, y in lines)
+
+    def coadd(self, *lines: tuple[int, int, int]) -> None:
+        """Weight of the tile without the rejected pixels of the exposures, and its log."""
+        total = np.zeros(SHAPE, "f4")
+        for k, s in enumerate(self.inputs.detectors):
+            whole = np.zeros((300, 400), "f4")  # the tile begins at 10, 10
+            rows, columns = (
+                slice(10 + a, 10 + a + n) for a, n in zip((s.y0, s.x0), s.shape)
+            )
+            whole[rows, columns] = fits.getdata(s.path_weight, s.hdu)
+            whole = whole[10:, 10:]
+            for _, x, y in (line for line in lines if line[0] == k):
+                whole[y - 1, x - 1] = 0
+            total += whole[: SHAPE[0], : SHAPE[1]]
+        fits.writeto(
+            self.inputs.path_weight, total, _header(FILTER="H"), overwrite=True
+        )
+        self.write_cliplog(*lines)
 
     def write(self, **changes):
         inputs = replace(self.inputs, **changes)
@@ -262,7 +281,7 @@ class TestKeptFile(Files):
         self.assertEqual(mix_id(self.mix), first)
         path = self.path("T_02.resamp.weight.fits")
         with fits.open(path, mode="update") as f:
-            f[1].data *= 2  # same integers, only BSCALE differs
+            f[1].data *= 1.005  # same integers, only BSCALE differs
         self.write()
         self.assertNotEqual(mix_id(self.mix), first)
 
@@ -483,7 +502,7 @@ class TestClipLog(Files):
         self.write()
         before = self.kept()
         # the same tile pixel in two inputs, the corners, not sorted
-        self.write_cliplog((2, 151, 81), (0, 151, 81), (1, 1, 111), (0, 1, 1))
+        self.coadd((2, 151, 81), (0, 151, 81), (1, 1, 111), (0, 1, 1))
         self.write()
         after = self.kept()
         zero = {(1, 1): [(0, 0), (80, 150)], (1, 2): [(0, 5)], (2, 1): [(77, 50)]}
@@ -505,48 +524,98 @@ class TestClipLog(Files):
         return [(k, x, y) for y in range(y0, y0 + n) for x in range(x0, x0 + n)]
 
     def test_log_of_something_else(self):
-        """Another order or number of inputs, or pixels that are off: no old file is
-        replaced."""
+        """Empty, not complete, of another order or number of inputs, or shifted: no old
+        file is replaced. Exposure 2 covers half of the tile."""
+        good = self.block(0, 131, 31) + self.block(1, 21, 131) + self.block(2, 131, 131)
+        self.coadd(*good)
         self.write()
-        before = mix_id(self.mix)
-        good = self.block(0, 1, 1) + self.block(1, 1, 111) + self.block(2, 101, 101)
-        self.write_cliplog(*good)
-        self.write()
-        self.assertNotEqual(mix_id(self.mix), before)
         before = mix_id(self.mix)
         order = {0: 2, 1: 0, 2: 1}
-        for name, lines in (
-            ("shifted in x", [(k, x - 1, y) for k, x, y in good]),
-            ("shifted in y", [(k, x, y - 1) for k, x, y in good]),
-            ("other order", [(order[k], x, y) for k, x, y in good]),
-            ("more inputs", [(k + 1, x, y) for k, x, y in good]),
-            ("negative input", [(k - 1, x, y) for k, x, y in good]),
+        ratio, names = r"median ratio \d\.\d+, \d+\.\d+% of the pixels", "names input"
+        for name, lines, message in (
+            ("empty", [], ratio),
+            ("half of the lines", good[::2], ratio),
+            ("first half of the lines", good[: len(good) // 2], ratio),
+            ("other order", [(order[k], x, y) for k, x, y in good], ratio),
+            ("shifted in x", [(k, x - 1, y) for k, x, y in good], ratio),
+            ("shifted in y", [(k, x, y - 1) for k, x, y in good], ratio),
+            ("more inputs", [(k + 1, x, y) for k, x, y in good], f"{names} 3"),
+            ("negative input", [(k - 1, x, y) for k, x, y in good], f"{names} -1"),
+            ("one line", [*good, (480, 1, 1)], f"{names} 480"),
         ):
             with self.subTest(name):
                 self.write_cliplog(*lines)
                 with self.assertRaisesRegex(
                     PipelineValueError,
-                    r"T.clip.log: \d+ of 4800 rejected pixels have no weight.*'tile'",
+                    f"T.clip.log: .*{message}.*: delete the clip log and reset .* 'tile'",
                 ):
                     self.write()
                 self.assertEqual(mix_id(self.mix), before)
 
-    def test_a_few_lines_may_be_off(self):
-        """Where SWarp rejects both of two inputs it writes x one too large. Up to one of
-        1000 lines."""
-        good = self.block(0, 1, 1, 50) * 2
-        for n, stops in ((5, False), (6, True)):
-            self.write_cliplog(*good[n:], *[(0, 201, 1)] * n)
-            if stops:
-                with self.assertRaisesRegex(PipelineValueError, "6 of 5000"):
-                    self.write()
-            else:
+    def test_exposures_in_another_order(self):
+        """Same footprint, other weights: every line is on a pixel with weight."""
+        path = self.path("T_03.resamp{}")
+        for kind in (".fits", ".weight.fits", ".psf"):
+            shutil.copy(self.path(f"T_02.resamp{kind}"), path.format(kind))
+        with fits.open(path.format(".weight.fits"), mode="update") as f:
+            f[1].data *= 1.1
+        third = replace(
+            self.inputs.detectors[2],
+            path=path.format(".fits"),
+            path_weight=path.format(".weight.fits"),
+            exposure=3,
+        )
+        self.inputs = replace(self.inputs, detectors=(*self.inputs.detectors, third))
+        wings = _wings()
+        rows = [*wings[0].data, (3, 1, 1.0)]
+        scale = Table(rows=rows, names=wings[0].data.names)
+        wings[0] = fits.BinTableHDU(scale, wings[0].header, name="SCALE")
+        wings.append(fits.BinTableHDU(wings[-1].data, name="I_003"))
+        good = self.block(2, 131, 131) + self.block(3, 111, 31)
+        self.coadd(*good)
+        args = self.mix, self.inputs, self.folder, wings, self.cliplog
+        write_mix(*args)
+        self.write_cliplog(*((5 - k, x, y) for k, x, y in good))
+        with self.assertRaisesRegex(PipelineValueError, "do not add up"):
+            write_mix(*args)
+
+    def test_log_with_few_lines(self):
+        """Where SWarp rejects both of two inputs it writes x one too large, here beyond the
+        detector: a large share of the lines of a small log."""
+        for lines in ((), ((0, 1, 1),), ((0, 1, 1), (0, 200, 1), (2, 200, 11))):
+            with self.subTest(lines=lines):
+                self.coadd(*lines)
+                self.write_cliplog(*((k, x + (x == 200), y) for k, x, y in lines))
                 self.write()
+
+    def test_limit_of_the_sum(self):
+        """5 of 10000 pixels with weight may be off by more than 1 %, the rest by less."""
+        for n, factor, rest, stops in (
+            (5, 0, 1.009, False),
+            (5, 1.011, 0.991, False),
+            (6, 0, 1, True),
+            (6, 0.989, 1, True),
+            (0, 1, 1.02, True),
+        ):
+            weight = np.full((101, 100), 7.0, "f4")
+            total = rest * weight
+            total[0, :n] = factor * weight[0, :n]
+            weight[100] = 0  # does not count
+            path = self.path("sum.fits")
+            fits.writeto(path, weight, overwrite=True)
+            with self.subTest(n=n, factor=factor, rest=rest):
+                if stops:
+                    with self.assertRaisesRegex(PipelineValueError, "^log: .*add up"):
+                        psfmix._check_sum(total, path, "log")
+                else:
+                    psfmix._check_sum(total, path, "log")
 
     def test_missing_or_damaged(self):
         with open(self.cliplog, "w") as f:
             f.write("0 1 1 3.5\n0 2\n")
-        with self.assertRaisesRegex(PipelineValueError, "T.clip.log: "):
+        with self.assertRaisesRegex(
+            PipelineValueError, "T.clip.log: damaged: .*: delete the clip log and reset"
+        ):
             self.write()
         os.remove(self.cliplog)
         with self.assertRaisesRegex(
@@ -671,6 +740,7 @@ class TestMixedPSF(Files):
         before = self.psf(30.0, 130.0, stampsz=19)
         with fits.open(self.path("T_02.resamp.weight.fits"), mode="update") as f:
             f[1].data *= 5
+        self.coadd()
         self.write()
         again = MixedPSF(read_mix(self.mix, self.tile), 10, 5, SIZE, "T window")
         peak = again(30.0, 130.0, stampsz=19)[9, 9]

@@ -22,7 +22,8 @@ fitted again after they are gone:
     WEIGHT_<eee>_<dd> its weight on the pixels of the exposure, with its WCS
 
 The coadd rejects pixels of single exposures. They have weight 0 here, from the clip log of
-SWarp, so the weights of the exposures add up to that of the tile (``psffit.window_psf``).
+SWarp, so the weights of the exposures add up to that of the tile. ``write_mix`` tests it
+on the whole tile, ``psffit.window_psf`` in every window of the fit.
 
 Weights are integers in steps of 1/LEVELS of the median weight of the detector (Rice), so
 they are off by at most 0.25 % of it, weights below half a step by up to one step. A
@@ -56,7 +57,11 @@ from vircampype.tools.wcstools import integer_wcs_offset
 __all__ = ["MixedPSF", "PsfMix", "check_mix", "mix_id", "read_mix", "write_mix"]
 
 MIX_VERSION = 1  # layout and meaning of the file; those of stacks have no MIXVERS
-CLIP_OFF_MAX = 0.001  # share of lines of the clip log that are on no pixel with weight
+# Share of the tile pixels where the sum of the exposure weights and the tile weight may be
+# over 1 % apart. Measured on three tiles: 2e-6, without the clip log 8.5e-3
+SUM_OFF_MAX = 5e-4
+# A tile that is there with its weight and its log is not made again
+CLIP_RESET = "delete the clip log and reset the run from 'tile'"
 LEVELS = 200
 WCS_CARDS = [f"{k}{i}" for k in ("CTYPE", "CUNIT", "CRVAL", "CRPIX") for i in (1, 2)]
 WCS_CARDS += ["CD1_1", "CD1_2", "CD2_1", "CD2_2"]
@@ -120,33 +125,61 @@ def _check_version(header: fits.Header) -> None:
         )
 
 
-def _read_clip_log(path: str) -> np.ndarray:
+def _read_clip_log(path: str, n_inputs: int) -> list[np.ndarray]:
     """
-    Pixels that SWarp rejected in the coadd of the tile, one line for each and its input,
-    sorted by input. ``input`` counts the detectors of all exposures from 0, in the order
-    of the input list; x and y are tile pixels, 1-based. Where SWarp rejects both of two
-    inputs, x is one too large.
+    Pixels that SWarp rejected in the coadd of the tile, for each of its ``n_inputs`` inputs
+    (the detectors of all exposures, in the order of the input list): x and y on the tile,
+    1-based. Where SWarp rejects both of two inputs, x is one too large.
     """
     if not os.path.isfile(path):
         raise PipelineFileNotFoundError(
             f"{path}: no clip log of the tile: reset the run from 'tile'"
         )
     columns = [("input", "i4"), ("x", "i4"), ("y", "i4"), ("sigma", "f4")]
-    with named_errors(path), warnings.catch_warnings():
+    with warnings.catch_warnings():
         # a coadd without a rejected pixel
         warnings.filterwarnings("ignore", ".*input contained no data", UserWarning)
-        lines = np.loadtxt(path, dtype=columns, ndmin=1)
-    return lines[np.argsort(lines["input"], kind="stable")]
+        try:
+            lines = np.loadtxt(path, dtype=columns, ndmin=1)
+        except ValueError as e:
+            raise PipelineValueError(f"{path}: damaged: {e}: {CLIP_RESET}") from e
+    lines = lines[np.argsort(lines["input"], kind="stable")]
+    other = lines["input"][(lines["input"] < 0) | (lines["input"] >= n_inputs)]
+    if len(other):
+        raise PipelineValueError(
+            f"{path}: names input {other[0]}, the exposures of the tile are the inputs 0 to "
+            f"{n_inputs - 1}: {CLIP_RESET}"
+        )
+    return np.split(lines, np.searchsorted(lines["input"], np.arange(1, n_inputs)))
 
 
-def _reject(weight: np.ndarray, s: DetectorHdu, lines: np.ndarray) -> int:
-    """Set the weight of a detector to 0 where the coadd rejected it (lines of the clip
-    log). Returns the number of lines on pixels that had no weight."""
-    row, column = lines["y"] - 1 - s.y0, lines["x"] - 1 - s.x0
-    on = (row >= 0) & (row < s.shape[0]) & (column >= 0) & (column < s.shape[1])
-    on[on] = weight[row[on], column[on]] > 0
+def _reject(weight: np.ndarray, x0: int, y0: int, lines: np.ndarray) -> None:
+    """Set the weight of a detector to 0 where the coadd rejected it (its lines of the clip
+    log). Its first pixel is at column x0 and row y0 of the tile, 0-based."""
+    row, column = lines["y"] - 1 - y0, lines["x"] - 1 - x0
+    on = (row >= 0) & (row < weight.shape[0])
+    on &= (column >= 0) & (column < weight.shape[1])
     weight[row[on], column[on]] = 0
-    return int((~on).sum())
+
+
+def _check_sum(total: np.ndarray, path_weight: str, path_cliplog: str) -> None:
+    """Stops if the sum of the exposure weights is not the weight of the tile: then the clip
+    log is not complete or not that of these exposures in this order. ``total`` is changed
+    (a tile takes 1 GB)."""
+    tile = read_pixels(path_weight)
+    on = tile > 0
+    np.divide(total, tile, out=total, where=on)
+    ratio = total[on]
+    del tile, on
+    off = float(((ratio < 0.99) | (ratio > 1.01)).mean())
+    median = float(np.median(ratio, overwrite_input=True))
+    if not (abs(median - 1) <= 0.01 and off <= SUM_OFF_MAX):
+        raise PipelineValueError(
+            f"{path_cliplog}: without the pixels of this clip log the weights of the "
+            f"exposures do not add up to {path_weight}: median ratio {median:.4f}, "
+            f"{off:.3%} of the pixels more than 1 % off (limit {SUM_OFF_MAX:.2%}): "
+            f"{CLIP_RESET}"
+        )
 
 
 def _pack_weight(weight: np.ndarray, where: str) -> fits.CompImageHDU:
@@ -205,8 +238,8 @@ def write_mix(
     Write the kept file of a tile; an existing one is replaced once the new one is
     complete and verified.
 
-    Stops if more than CLIP_OFF_MAX of the lines of the clip log name no input, or a pixel
-    that has no weight there: then it belongs to other exposures or to another order.
+    Stops if the weights, without the pixels of the clip log, do not add up to the weight of
+    the tile (SUM_OFF_MAX).
 
     Parameters
     ----------
@@ -222,12 +255,9 @@ def write_mix(
     path_cliplog : str
         Clip log of the coadd of the tile, made from the same exposures in the same order.
     """
-    lines = _read_clip_log(path_cliplog)
-    # the lines of input k: first[k] to first[k + 1]
-    first = np.searchsorted(lines["input"], np.arange(len(inputs.detectors) + 1))
-    n_off = len(lines) - (first[-1] - first[0])
-    models, weights = [], []
-    for k, s in enumerate(inputs.detectors):
+    clipped = _read_clip_log(path_cliplog, len(inputs.detectors))
+    models, weights, total = [], [], np.zeros(inputs.shape, "f4")
+    for s, lines in zip(inputs.detectors, clipped, strict=True):
         key = f"{s.exposure:03d}_{s.detector:02d}"
         name = os.path.basename(s.path).removesuffix(".fits") + ".psf"
         path_model = os.path.join(folder_models, name)
@@ -245,8 +275,13 @@ def write_mix(
             models.append(f[s.hdu].copy())
         models[-1].name = f"PSF_{key}"
         weight = read_pixels(s.path_weight, s.hdu)
-        n_off += _reject(weight, s, lines[first[k] : first[k + 1]])
+        _reject(weight, s.x0, s.y0, lines)
         hdu = _pack_weight(weight, f"{s.path_weight}[{s.hdu}]")
+        # as it is in the file
+        ya, yb = max(s.y0, 0), min(s.y0 + s.shape[0], inputs.shape[0])
+        xa, xb = max(s.x0, 0), min(s.x0 + s.shape[1], inputs.shape[1])
+        part = np.s_[ya - s.y0 : yb - s.y0, xa - s.x0 : xb - s.x0]
+        total[ya:yb, xa:xb] += hdu.data[part] * np.float32(hdu.header["BSCALE"])
         with named_errors(f"{s.path}[{s.hdu}]"):
             header = fits.getheader(s.path, s.hdu)
             for card in (*WCS_CARDS, "SATURATE", "GAIN"):
@@ -254,12 +289,8 @@ def write_mix(
         hdu.header["EXPOSURE"], hdu.header["DETECTOR"] = s.exposure, s.detector
         hdu.name = f"WEIGHT_{key}"
         weights.append(_compressed(hdu))
-    if n_off > CLIP_OFF_MAX * len(lines):
-        raise PipelineValueError(
-            f"{path_cliplog}: {n_off} of {len(lines)} rejected pixels have no weight in "
-            f"the exposure they name: not the clip log of these exposures in this order: "
-            f"reset the run from 'tile'"
-        )
+    _check_sum(total, inputs.path_weight, path_cliplog)
+    del total
     hdul = fits.HDUList([fits.PrimaryHDU(), *(h.copy() for h in wings)])
     hdul += [*models, *weights]
     h = hdul[0].header
