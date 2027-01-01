@@ -1880,13 +1880,18 @@ class Pipeline:
         """Stop at once, not after hours, if the PSF of the tile cannot be used: the kept
         file is missing, damaged or of another version and will not be made in this run,
         or the tile was made without the clip log that it is made with. The pixels of the
-        kept file are compared with those of the tile in ``psf_mix_tile``."""
+        kept file are compared with those of the tile in ``psf_mix_tile``. All of the file
+        (0.4 to 1 GB) is read only if the fit is still to run."""
         if not (self.setup.build_psf_photometry and self.status.resampled):
             return
         if self.status.psf_mix_tile or not self._psf_from_exposures():
             from vircampype.tools.psfmix import verify_mix
 
-            verify_mix(self.setup.path_coadd_psfmix, self.setup.name)
+            verify_mix(
+                self.setup.path_coadd_psfmix,
+                self.setup.name,
+                whole=not self.status.psf_photometry_tile,
+            )
         elif self.status.tile and not os.path.isfile(self.setup.path_coadd_cliplog):
             raise PipelineFileNotFoundError(
                 f"{self.setup.path_coadd} has no clip log "

@@ -109,6 +109,25 @@ class TestPsfMix(StepCase):
         self.setup.build_psf_photometry = False
         check()
 
+    def test_kept_file_of_a_finished_run(self):
+        """Only its header is read: there, of this tile and version."""
+        check, status = self.pipeline.check_psf_mix, self.pipeline.status
+        status.psf_mix_tile = status.psf_photometry_tile = True
+        with self.assertRaisesRegex(PipelineFileNotFoundError, "psfmix.fits"):
+            check()
+        for cards, message in (
+            ({"TILE": "U", "MIXVERS": 1}, "psfmix.fits: of tile U, not "),
+            ({}, "another version"),
+        ):
+            self.write_mix(**cards)
+            with self.assertRaisesRegex(PipelineValueError, message):
+                check()
+        self.write_mix(MIXVERS=1)
+        check()
+        status.psf_photometry_tile = False  # the fit is still to run
+        with self.assertRaisesRegex(PipelineValueError, "needs one table"):
+            check()
+
     def test_tile_without_clip_log(self):
         check = self.pipeline.check_psf_mix
         check()

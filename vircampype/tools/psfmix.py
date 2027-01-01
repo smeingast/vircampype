@@ -269,9 +269,10 @@ def write_mix(
         read_mix(tmp, inputs.path_tile)  # everything there and usable
 
 
-def verify_mix(path: str, tile: str) -> None:
+def verify_mix(path: str, tile: str, whole: bool = True) -> None:
     """Stops if the file is not of ``tile``, of another version, not the one that was
-    written (reads all of it), or without a table or weight that is needed."""
+    written (reads all of it), or without a table or weight that is needed. Only the
+    first header is read, for tile and version, if not ``whole``."""
     if not os.path.isfile(path):
         raise PipelineFileNotFoundError(f"{path}: no PSF mix file")
     try:
@@ -282,6 +283,8 @@ def verify_mix(path: str, tile: str) -> None:
         raise PipelineValueError(f"{path}: of tile {of}, not {tile}")
     with named_errors(path):
         _check_version(header)
+    if not whole:
+        return
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error")  # a wrong checksum is only a warning
