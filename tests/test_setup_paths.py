@@ -51,6 +51,7 @@ class TestLocalCacheRouting(unittest.TestCase):
         base = setup.path_coadd.removesuffix(".fits")
         self.assertEqual(setup.path_coadd_psfmix, f"{base}.psfmix.fits")
         self.assertEqual(setup.path_coadd_psf_sources, f"{base}.psf.sources.fits")
+        self.assertEqual(setup.path_coadd_psf_qc, f"{base}.psf.qc.fits")
         self.assertEqual(
             os.path.dirname(setup.path_coadd_psf_images),
             os.path.dirname(setup.path_coadd_det_rms),

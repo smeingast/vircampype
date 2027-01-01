@@ -38,6 +38,7 @@ from vircampype.tools.psfinputs import (
 from vircampype.tools.psfrows import (
     FLUX_SCALE,
     ISO_SHARE,
+    MIN_CALIBRATORS,
     ZP_SUPPORT,
     Reference,
     _wcs,
@@ -59,6 +60,7 @@ __all__ = [
     "PositionErrors",
     "build_catalog",
     "calibrate_positions",
+    "check_inputs",
     "halo_level",
     "magnitude_errors",
     "photometric_floor",
@@ -83,6 +85,7 @@ MAG_SNR = 2.5 / np.log(10)
 FLAGS = "ABCDEHX"  # QFLG
 HALO_MAX = 1.0  # QFLG H from here: the halo is as bright as the noise of the sky
 SPREAD_MAX = 0.01  # QFLG E above; 20 times the scatter of stars
+IMAGE_CARDS = ("PHOTSYS", "PSF_FWHM", "ELLIPTIC")  # of the tile, copied to the table
 STATISTICS = ("RCHI2", "FRACFLUX", "SPREAD_MODEL", "DSPREAD_MODEL")  # of crowdsource
 
 _AS_SX = {c[0]: c for c in SOURCE_COLUMNS}
@@ -184,13 +187,36 @@ PSF_COLUMNS = (
 )
 
 
+# ---------------------------------------------------------------------- inputs
+
+
+def check_inputs(path_tile: str, reference: Reference, law: Wing) -> None:
+    """Stops before the fit for what would stop ``zero_point``, ``build_catalog`` or
+    ``write_catalog`` after it, as far as it does not depend on the fitted rows: cards of
+    the tile, the number of 2MASS stars, and the inputs of HALO."""
+    name, header = os.path.basename(path_tile), fits.getheader(path_tile)
+    if missing := [c for c in IMAGE_CARDS if c not in header]:
+        raise PipelineValueError(f"{path_tile}: no card {', '.join(missing)}")
+    low, high = reference.limits
+    n = int(((reference.mag >= low) & (reference.mag <= high)).sum())
+    if n < MIN_CALIBRATORS:
+        raise PipelineValueError(
+            f"{name}: zero point needs {MIN_CALIBRATORS} stars, 2MASS has {n} at "
+            f"{low}-{high} mag"
+        )
+    halo_level(name, Table({"X_TILE": [], "Y_TILE": []}), header, reference, 0.0, law)
+
+
 # ---------------------------------------------------------------------- errors
 
 
 def photometric_floor(floor: float | None, band: str) -> float:
     """Photometric error floor (mag): that of the setup, or without one that of the
     band."""
-    return PHOT_FLOOR[band] if floor is None else floor
+    if floor is None:
+        return PHOT_FLOOR[band]
+    check_error_floor(floor, "psf_photometric_error_floor")
+    return floor
 
 
 def magnitude_errors(snr: np.ndarray, floor: float) -> np.ndarray:
@@ -637,7 +663,7 @@ def write_catalog(
             [("PHOTIERR", float(floor), "Internal photometric error (mag)")],
             cards,
             columns=PSF_COLUMNS,
-            image_cards=("PHOTSYS", "PSF_FWHM", "ELLIPTIC"),
+            image_cards=IMAGE_CARDS,
         )
     log.info(f"Written: {path}")
 

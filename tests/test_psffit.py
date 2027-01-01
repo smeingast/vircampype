@@ -996,6 +996,23 @@ class TestTileFit(unittest.TestCase):
         with self.assertRaisesRegex(PipelineFileNotFoundError, "none.fits"):
             read_window(fit.blocks[0])
 
+    def test_statistics_images_before_the_fit(self):
+        """They are read after the fit; missing, damaged or of another tile they stop it
+        before."""
+        for kind in ("mjd.eff", "exptime", "nimg"):
+            path, away = (self.tile.path(f"{k}.fits") for k in (f"T.{kind}", "away"))
+            os.rename(path, away)
+            self.addCleanup(os.rename, away, path)
+            with self.assertRaisesRegex(PipelineFileNotFoundError, f"T.{kind}.fits"):
+                self.tile.fit()
+            with open(away, "rb") as f:
+                half = f.read()[:5760]
+            with open(path, "wb") as f:
+                f.write(half)
+            with self.assertRaisesRegex(PipelineValueError, f"T.{kind}.fits"):
+                self.tile.fit()
+            self.doCleanups()
+
     def test_kept_file_is_checked(self):
         with fits.open(self.tile.path_tile) as f:
             data, header = f[0].data.copy(), f[0].header.copy()

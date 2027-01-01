@@ -12,12 +12,17 @@
 - ``<tile>.psf.quality.pdf``: RCHI2 and FRACFLUX against the magnitude.
 
 The figures have short labels only; README.md says what they show. A panel whose sample is
-too small says so. The rows of ``TileFit.fit`` and of the catalog are the same, in the same
-order. The clean sample of the plots is QFLG A, B or C, see ``_clean``.
+too small says so. The clean sample of the plots is QFLG A, B or C, see ``_clean``.
+
+All plots are made from files on disk, so they can be made again without a fit. Positions,
+fluxes and links of the rows come from the catalog (``fitted_rows``). Only what needs the
+model and sky of the fit is not in a product: ``<tile>.psf.qc.fits`` keeps it
+(``write_residuals``), with the numbers that are drawn and no pixels of single stars.
 """
 
 import logging
 import os
+from dataclasses import dataclass
 
 import numpy as np
 from astropy.coordinates import SkyCoord
@@ -28,12 +33,14 @@ from scipy.spatial import cKDTree
 
 from vircampype.pipeline.errors import PipelineFileNotFoundError, PipelineValueError
 from vircampype.tools.plottools import draw_phot_reference
-from vircampype.tools.psfinputs import PsfInputs, named_errors
+from vircampype.tools.psfinputs import PsfInputs, named_errors, replacing
 from vircampype.tools.psfrows import (
+    FLUX_SCALE,
     ISO_SHARE,
     MATCH_ARCSEC,
     ZP_SUPPORT,
     Reference,
+    _wcs,
     match_window,
 )
 from vircampype.tools.tabletools import quality_grade
@@ -42,7 +49,9 @@ from vircampype.tools.wcstools import binned_median_sigma, gaia_refscatter
 log = logging.getLogger(__name__)
 
 __all__ = [
+    "Residuals",
     "binned_residual",
+    "fitted_rows",
     "plot_astrometry",
     "plot_compare",
     "plot_detections",
@@ -52,9 +61,17 @@ __all__ = [
     "plot_quality",
     "plot_reference",
     "plot_residuals",
+    "read_catalog",
     "read_gaia",
+    "read_residuals",
     "read_sources",
+    "write_residuals",
 ]
+
+# Columns of the PSF catalog that the plots use
+CATALOG_COLUMNS = ("RA_ICRS", "DEC_ICRS", "RAERR", "DECERR", "MAG", "MAGERR", "SNR")
+CATALOG_COLUMNS += ("QFLG", "SX_ID", "SX_MATCH", "SX_MAGTOT", "SUPPORT", "FRACFLUX")
+CATALOG_COLUMNS += ("RCHI2", "SPREAD_MODEL", "SPREADERR", "MJD")
 
 BIN = 32  # px of the tile per pixel of the residual image
 MIN_SHARE = 0.25  # of the pixels of a bin that must be usable
@@ -130,23 +147,23 @@ def _note_if_empty(ax, n: int) -> None:
         _too_few(ax, n)
 
 
-def _has_flag(catalog: QTable, flags: str) -> np.ndarray:
+def _has_flag(catalog: Table, flags: str) -> np.ndarray:
     """Rows whose QFLG is one of ``flags``; a table read from a file has bytes."""
     return np.isin(np.asarray(catalog["QFLG"]).astype(str), list(flags))
 
 
-def _usable(catalog: QTable) -> np.ndarray:
+def _usable(catalog: Table) -> np.ndarray:
     """Rows with a measurement."""
     return ~_has_flag(catalog, "X")
 
 
-def _clean(catalog: QTable) -> np.ndarray:
+def _clean(catalog: Table) -> np.ndarray:
     """Point sources of S/N 5 or more that are not in the halo of a bright star."""
     return _has_flag(catalog, "ABC")
 
 
 def _match_reference(
-    catalog: QTable, ref: Reference
+    catalog: Table, ref: Reference
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Usable rows with a 2MASS star, its magnitude, and 2MASS minus PSF magnitude."""
     use = np.flatnonzero(_usable(catalog))
@@ -174,6 +191,57 @@ def read_sources(path: str) -> Table:
         t["CLEAN"] = ~np.asarray(d["CFLG"], bool)
     if len(t) == 0:
         raise PipelineValueError(f"{path}: no sources")
+    return t
+
+
+def read_catalog(path: str) -> Table:
+    """The columns of the PSF catalog that the plots use."""
+    with named_errors(path):
+        d = fits.getdata(path, 1)
+        columns = {c: np.asarray(d[c]) for c in CATALOG_COLUMNS}
+        return Table(
+            {c: v.astype(v.dtype.newbyteorder("=")) for c, v in columns.items()}
+        )
+
+
+def fitted_rows(
+    path: str, catalog: Table, sources: Table, header: fits.Header, zp: float
+) -> Table:
+    """
+    The rows of ``TileFit.fit`` as far as the plots and ``zero_point`` use them, from the
+    catalog in the same order.
+
+    Parameters
+    ----------
+    path : str
+        PSF catalog, for errors.
+    catalog : Table
+        ``read_catalog``.
+    sources : Table
+        ``read_sources`` of the list that the catalog is linked to.
+    header : fits.Header
+        Of the tile image.
+    zp : float
+        Zero point of the PSF fluxes (PSFZP).
+    """
+    ra, dec, mag, snr = (
+        np.asarray(catalog[c], float) for c in ("RA_ICRS", "DEC_ICRS", "MAG", "SNR")
+    )
+    t = Table({"RA": ra, "DEC": dec, "FLUX": 10 ** (-0.4 * (mag - zp))})
+    t["X_TILE"], t["Y_TILE"] = _wcs(header).all_world2pix(ra, dec, 0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t["DFLUX"] = t["FLUX"] / (FLUX_SCALE * snr)
+    t["VALID"], t["SUPPORT"] = _usable(catalog), catalog["SUPPORT"]
+    linked = np.flatnonzero(np.asarray(catalog["SX_MATCH"]) > 0)
+    ids, wanted = np.asarray(sources["ID"]), np.asarray(catalog["SX_ID"])[linked]
+    order = np.argsort(ids)
+    row = order[np.searchsorted(ids, wanted, sorter=order) % len(ids)]
+    if not (ids[row] == wanted).all():
+        raise PipelineValueError(
+            f"{path}: SX_ID of sources that are not in the SX list"
+        )
+    t["SX_ROW"] = -1
+    t["SX_ROW"][linked] = row
     return t
 
 
@@ -223,7 +291,7 @@ def _density(
     fig.colorbar(drawn, ax=ax, label="Sources per bin")
 
 
-def _isolated(catalog: QTable, share: np.ndarray) -> np.ndarray:
+def _isolated(catalog: Table, share: np.ndarray) -> np.ndarray:
     """Rows without a masked pixel and without a neighbor, as for the zero point."""
     return (np.asarray(catalog["SUPPORT"]) > ZP_SUPPORT) & (share < ISO_SHARE)
 
@@ -261,7 +329,7 @@ def _inside(
 
 
 def plot_reference(
-    path: str, catalog: QTable, ref: Reference, band: str, dpi: int
+    path: str, catalog: Table, ref: Reference, band: str, dpi: int
 ) -> None:
     """
     2MASS minus PSF magnitude of the usable rows, against the 2MASS magnitude.
@@ -270,8 +338,8 @@ def plot_reference(
     ----------
     path : str
         Output (PDF).
-    catalog : QTable
-        ``build_catalog``.
+    catalog : Table
+        ``read_catalog``.
     ref : Reference
         ``read_reference``.
     band : str
@@ -288,6 +356,18 @@ def plot_reference(
     ax.set_ylabel(rf"$\Delta${band} (2MASS $-$ PSF, mag)")
     _ticks(ax)
     _save(fig, path, dpi)
+
+
+@dataclass(frozen=True)
+class Residuals:
+    """What the fit leaves in the image: all that the plots need of model and sky. Star,
+    rest and profiles are NaN for less than MIN_SOURCES stars."""
+
+    tile: np.ndarray  # ``binned_residual``, ADU
+    n_stars: int
+    star: np.ndarray  # median stamp without the sky, flux fraction per pixel
+    rest: np.ndarray  # median stamp without sky and model, % of the peak of the star
+    profiles: np.ndarray  # of both, same %; percentiles 16, 50, 84 in rings of 1 px
 
 
 def binned_residual(inputs: PsfInputs, path_images: str) -> np.ndarray:
@@ -322,11 +402,12 @@ def binned_residual(inputs: PsfInputs, path_images: str) -> np.ndarray:
 
 def plot_compare(
     path: str,
-    catalog: QTable,
-    path_sources: str,
+    catalog: Table,
+    fitted: Table,
+    sources: Table,
     ref: Reference,
     inputs: PsfInputs,
-    path_images: str,
+    residuals: Residuals,
     dpi: int,
 ) -> None:
     """
@@ -337,29 +418,27 @@ def plot_compare(
     ----------
     path : str
         Output (PDF).
-    catalog : QTable
-        ``build_catalog``.
-    path_sources : str
-        SX source list of the tile.
+    catalog : Table
+        ``read_catalog``.
+    fitted : Table
+        ``fitted_rows``.
+    sources : Table
+        ``read_sources``.
     ref : Reference
         ``read_reference``; its magnitude limits are drawn.
     inputs : PsfInputs
         Of the tile.
-    path_images : str
-        Model and sky written by ``TileFit.fit``.
+    residuals : Residuals
+        ``read_residuals``.
     dpi : int
         Resolution of points and image.
     """
     import matplotlib.pyplot as plt
 
-    sources = read_sources(path_sources)
-    ids, mag = np.asarray(sources["ID"]), np.asarray(sources["MAG"])
+    mag = np.asarray(sources["MAG"])
     star = np.asarray(sources["CLEAN"] & (sources["CLS"] > CLS_STAR))
     use = _usable(catalog) & (np.asarray(catalog["SX_MATCH"]) == 1)
-    order = np.argsort(ids)
-    row = order[np.searchsorted(ids, catalog["SX_ID"][use], sorter=order) % len(ids)]
-    if not (ids[row] == catalog["SX_ID"][use]).all():
-        raise PipelineValueError(f"{path_sources}: without sources of the PSF catalog")
+    row = np.asarray(fitted["SX_ROW"])[use]
     x, y = mag[row], np.asarray(catalog["MAG"], float)[use] - mag[row]
     x, y = x[star[row]], y[star[row]]
 
@@ -375,7 +454,7 @@ def plot_compare(
     left.set_title(f"{len(x)} stars found by both")
     _ticks(left)
 
-    residual = binned_residual(inputs, path_images)
+    residual = residuals.tile
     found = np.abs(residual[np.isfinite(residual)])
     limit = float(np.percentile(found, SCALE_PERCENTILE)) if len(found) else 1.0
     ny, nx = residual.shape
@@ -415,7 +494,7 @@ def _profiles(stamps: np.ndarray, dx: np.ndarray, dy: np.ndarray) -> np.ndarray:
         return (total / count).reshape(n, -1)[:, :-1]
 
 
-def plot_residuals(
+def write_residuals(
     path: str,
     catalog: QTable,
     fitted: Table,
@@ -423,16 +502,15 @@ def plot_residuals(
     ref: Reference,
     inputs: PsfInputs,
     path_images: str,
-    dpi: int,
 ) -> None:
     """
-    Does the tile PSF describe the stars? Median stamp and radial profile of isolated
-    stars in the calibration window, before and after the model is subtracted.
+    Measure ``Residuals`` and write them, one image per array. The stars are isolated point
+    sources in the calibration window; the error floor has no part in their choice.
 
     Parameters
     ----------
     path : str
-        Output (PDF).
+        Output, replaced if there.
     catalog : QTable
         ``build_catalog``.
     fitted : Table
@@ -445,15 +523,10 @@ def plot_residuals(
         Of the tile.
     path_images : str
         Model and sky written by ``TileFit.fit``.
-    dpi : int
-        Resolution of the images.
     """
-    import matplotlib.pyplot as plt
-    from matplotlib.colors import LogNorm
-
     x, y, flux = (np.asarray(fitted[c], float) for c in ("X_TILE", "Y_TILE", "FLUX"))
     mag = np.asarray(catalog["MAG"], float)
-    use = _clean(catalog) & _isolated(catalog, share)
+    use = _has_flag(catalog, "ABCD") & _isolated(catalog, share)
     use &= (mag >= ref.limits[0]) & (mag <= ref.limits[1])
     use = np.flatnonzero(use & _inside(x, y, inputs.shape, STAR_HALF))
     if len(use) > STAR_MAX:
@@ -466,24 +539,66 @@ def plot_residuals(
     )
     good = (np.isfinite(image) & (weight > 0) & ~(sat > 0)).all(axis=(1, 2))
     use, scale = use[good], flux[use[good]][:, None, None]
-    observed = (image - sky)[good] / scale
-    residual = (image - sky - model)[good] / scale
+    size = 2 * STAR_HALF + 1
+    star, rest = (np.full((size, size), np.nan) for _ in range(2))
+    profiles = np.full((2, 3, STAR_HALF), np.nan)
+    if len(use) >= MIN_SOURCES:
+        observed = (image - sky)[good] / scale
+        residual = (image - sky - model)[good] / scale
+        star, rest = np.median(observed, axis=0), np.median(residual, axis=0)
+        peak = star.max()
+        rest = 100 * rest / peak
+        dx, dy = (v[use] - np.rint(v[use]) for v in (x, y))
+        for k, stamps in enumerate((observed, residual)):
+            profile = 100 * _profiles(stamps, dx, dy) / peak
+            profiles[k] = np.nanpercentile(profile, [16, 50, 84], axis=0)
+    hdus = [fits.PrimaryHDU(binned_residual(inputs, path_images).astype("f4"))]
+    hdus[0].header["NSTARS"] = len(use), "Stars of the other images"
+    arrays = {"STAR": star, "REST": rest, "PROFILES": profiles}
+    hdus += [fits.ImageHDU(a.astype("f4"), name=n) for n, a in arrays.items()]
+    with replacing(path) as tmp:
+        fits.HDUList(hdus).writeto(tmp)
+    log.info(f"Written: {path}")
 
+
+def read_residuals(path: str) -> Residuals:
+    """The file of ``write_residuals``."""
+    with named_errors(path), fits.open(path, memmap=False) as f:
+        names = (0, "STAR", "REST", "PROFILES")
+        tile, *others = (f[n].data.astype("f4") for n in names)
+        return Residuals(tile, f[0].header["NSTARS"], *others)
+
+
+def plot_residuals(path: str, residuals: Residuals, dpi: int) -> None:
+    """
+    Does the tile PSF describe the stars? Median stamp and radial profile of isolated
+    stars in the calibration window, before and after the model is subtracted.
+
+    Parameters
+    ----------
+    path : str
+        Output (PDF).
+    residuals : Residuals
+        ``read_residuals``.
+    dpi : int
+        Resolution of the images.
+    """
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import LogNorm
+
+    star, rest, n = residuals.star, residuals.rest, residuals.n_stars
     fig = plt.figure(figsize=(16, 5), layout="constrained")
     fig.get_layout_engine().set(wspace=0.06)  # labels of the color scales
     grid = fig.add_gridspec(2, 3)
     left, middle = (fig.add_subplot(grid[:, k]) for k in range(2))
     top = fig.add_subplot(grid[0, 2])
     low = fig.add_subplot(grid[1, 2], sharex=top)
-    if len(use) < MIN_SOURCES:
+    if n < MIN_SOURCES:
         for ax in (left, middle, top, low):
-            _too_few(ax, len(use))
+            _too_few(ax, n)
         _save(fig, path, dpi)
         return
-    star, rest = np.median(observed, axis=0), np.median(residual, axis=0)
-    peak = star.max()
-    rest = 100 * rest / peak
-    limit = max(STAR_LIMIT, np.abs(rest).max())
+    peak, limit = star.max(), max(STAR_LIMIT, np.abs(rest).max())
     edge = STAR_HALF + 0.5
     kw = {"origin": "lower", "extent": (-edge, edge, -edge, edge)}
     drawn = left.imshow(
@@ -500,18 +615,15 @@ def plot_residuals(
         ax.set_ylabel("Y (px)")
         _ticks(ax)
 
-    dx, dy = (v[use] - np.rint(v[use]) for v in (x, y))
     radius = np.arange(STAR_HALF) + 0.5
-    for ax, stamps in ((top, observed), (low, residual)):
-        profile = 100 * _profiles(stamps, dx, dy) / peak
-        lo, mid, hi = np.nanpercentile(profile, [16, 50, 84], axis=0)
+    for ax, (lo, mid, hi) in zip((top, low), residuals.profiles, strict=True):
         ax.fill_between(radius, lo, hi, color=BLUE, alpha=0.25, lw=0)
         ax.plot(radius, mid, color=BLUE, lw=1.5, marker="o", ms=3)
     top.set_yscale("log")
     top.set_ylim(1e-2, 200)
     top.set_ylabel("Star (% of peak)")
     top.tick_params(labelbottom=False)
-    _corner(top, f"{len(use)} stars", 0.97, 0.94)
+    _corner(top, f"{n} stars", 0.97, 0.94)
     low.axhline(0, color=INK, lw=0.8, zorder=0)
     low.set_xlim(0, STAR_HALF)
     low.set_xlabel("Radius (px)")
@@ -545,7 +657,7 @@ def _median_map(
 
 def plot_phot2d(
     path: str,
-    catalog: QTable,
+    catalog: Table,
     fitted: Table,
     share: np.ndarray,
     sources: Table,
@@ -562,10 +674,10 @@ def plot_phot2d(
     ----------
     path : str
         Output (PDF).
-    catalog : QTable
-        ``build_catalog``.
+    catalog : Table
+        ``read_catalog``.
     fitted : Table
-        ``TileFit.fit`` after ``assign_sources``.
+        ``fitted_rows``.
     share : ndarray
         Neighbor share of the rows of ``fitted`` from ``zero_point``.
     sources : Table
@@ -629,7 +741,7 @@ def plot_phot2d(
 
 def plot_detections(
     path: str,
-    catalog: QTable,
+    catalog: Table,
     fitted: Table,
     sources: Table,
     inputs: PsfInputs,
@@ -643,10 +755,10 @@ def plot_detections(
     ----------
     path : str
         Output (PDF).
-    catalog : QTable
-        ``build_catalog``.
+    catalog : Table
+        ``read_catalog``.
     fitted : Table
-        ``TileFit.fit``.
+        ``fitted_rows``.
     sources : Table
         ``read_sources``.
     inputs : PsfInputs
@@ -742,7 +854,7 @@ def _ring_density(
 
 def plot_neighbors(
     path: str,
-    catalog: QTable,
+    catalog: Table,
     fitted: Table,
     share: np.ndarray,
     calibrators: np.ndarray,
@@ -761,10 +873,10 @@ def plot_neighbors(
     ----------
     path : str
         Output (PDF).
-    catalog : QTable
-        ``build_catalog``.
+    catalog : Table
+        ``read_catalog``.
     fitted : Table
-        ``TileFit.fit``.
+        ``fitted_rows``.
     share, calibrators : ndarray
         Neighbor share of the rows of ``fitted`` and mask of those in the zero point,
         from ``zero_point``.
@@ -894,7 +1006,7 @@ def plot_neighbors(
 
 def plot_morphology(
     path: str,
-    catalog: QTable,
+    catalog: Table,
     fitted: Table,
     sources: Table,
     inputs: PsfInputs,
@@ -910,10 +1022,10 @@ def plot_morphology(
     ----------
     path : str
         Output (PDF).
-    catalog : QTable
-        ``build_catalog``.
+    catalog : Table
+        ``read_catalog``.
     fitted : Table
-        ``TileFit.fit`` after ``assign_sources``.
+        ``fitted_rows``.
     sources : Table
         ``read_sources``.
     inputs : PsfInputs
@@ -999,7 +1111,7 @@ def read_gaia(master) -> tuple[SkyCoord, np.ndarray, np.ndarray]:
 
 def plot_astrometry(
     path: str,
-    catalog: QTable,
+    catalog: Table,
     fitted: Table,
     sources: Table,
     gaia: tuple[SkyCoord, np.ndarray, np.ndarray],
@@ -1016,10 +1128,10 @@ def plot_astrometry(
     ----------
     path : str
         Output (PDF).
-    catalog : QTable
-        ``build_catalog``.
+    catalog : Table
+        ``read_catalog``.
     fitted : Table
-        ``TileFit.fit`` after ``assign_sources``.
+        ``fitted_rows``.
     sources : Table
         ``read_sources``.
     gaia : tuple[SkyCoord, ndarray, ndarray]
@@ -1100,7 +1212,7 @@ def plot_astrometry(
 
 
 def plot_quality(
-    path: str, catalog: QTable, ref: Reference, inputs: PsfInputs, dpi: int
+    path: str, catalog: Table, ref: Reference, inputs: PsfInputs, dpi: int
 ) -> None:
     """
     Where does the fit go wrong? RCHI2 (left) and FRACFLUX (right) of the clean rows
@@ -1110,8 +1222,8 @@ def plot_quality(
     ----------
     path : str
         Output (PDF).
-    catalog : QTable
-        ``build_catalog``.
+    catalog : Table
+        ``read_catalog``.
     ref : Reference
         ``read_reference``; its bright limit is drawn.
     inputs : PsfInputs

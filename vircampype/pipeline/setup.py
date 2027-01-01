@@ -564,12 +564,13 @@ class Setup:
         self.path_coadd_det_rms = f"{_det_base}.det.rms.fits"
         self.path_coadd_expmap = self.path_coadd.replace(".fits", ".expmap.fits")
         self.path_coadd_sources = self.path_coadd.replace(".fits", ".sources.fits")
-        # PSF photometry: the PSF of the tile with all that is needed of the stacks and
-        # the catalog (both durable), temporary model and sky image
+        # PSF photometry: the PSF of the tile with all that is needed of the stacks, the
+        # catalog and the data of its QC plots (all durable), temporary model and sky image
         self.path_coadd_psfmix = self.path_coadd.replace(".fits", ".psfmix.fits")
         self.path_coadd_psf_sources = self.path_coadd.replace(
             ".fits", ".psf.sources.fits"
         )
+        self.path_coadd_psf_qc = self.path_coadd.replace(".fits", ".psf.qc.fits")
         self.path_coadd_psf_images = f"{_det_base}.psf.images.fits"
 
         # Other

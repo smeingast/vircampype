@@ -826,6 +826,7 @@ class TileFit:
             cat = f[2].data
             xy = catalog_positions(cat)
             flux_max = np.asarray(cat["FLUX_MAX"], "f4")
+        _epochs(inputs.path_tile, [], [])  # read after the fit: stop here if not usable
         with named_errors(inputs.path_tile):
             scale = pixel_scale(fits.getheader(inputs.path_tile, 0))
             self.blocks = make_blocks(inputs.shape)

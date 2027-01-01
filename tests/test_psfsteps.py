@@ -14,6 +14,7 @@ from tests.test_cube import make_test_setup
 from vircampype.fits.images.sky import Tile
 from vircampype.pipeline.errors import PipelineFileNotFoundError, PipelineValueError
 from vircampype.pipeline.main import Pipeline
+from vircampype.pipeline.status import PipelineStatus
 
 TOOLS = "vircampype.tools"
 
@@ -110,31 +111,22 @@ class TestPsfCatalog(StepCase):
         calls.read_sx.return_value = Table({"X": [1.0, 2.0], "Y": [3.0, 4.0]})
         calls.zero_point.return_value = (24.9, 0.001, 345), "share", "calibrators"
         calls.build_catalog.return_value = "catalog"
+        calls.write_residuals.side_effect = self.residuals
         self.patch("psffit", TileFit=calls.TileFit)
         self.patch("psfinputs", psf_inputs=calls.psf_inputs)
         self.patch("psfmix", read_mix=calls.read_mix, mix_id=lambda path: "ID")
         for n in ("read_reference", "read_sx", "zero_point", "assign_sources"):
             self.patch("psfrows", **{n: getattr(calls, n)})
-        for n in ("calibrate_positions", "build_catalog", "write_catalog"):
+        names = ("check_inputs", "calibrate_positions", "build_catalog")
+        for n in (*names, "write_catalog"):
             self.patch("psfcatalog", **{n: getattr(calls, n)})
-        self.plots = {
-            "plot_reference": "phot.1D",
-            "plot_compare": "compare",
-            "plot_residuals": "residuals",
-            "plot_phot2d": "phot.2D",
-            "plot_detections": "detections",
-            "plot_neighbors": "neighbors",
-            "plot_morphology": "morphology",
-            "plot_astrometry": "astrom",
-            "plot_quality": "quality",
-        }
-        plots = {n: getattr(calls, n) for n in self.plots}
-        for f in plots.values():  # drawn while model and sky are there
-            f.side_effect = lambda **_: self.assertTrue(
-                os.path.exists(self.setup.path_coadd_psf_images)
-            )
-        self.patch("psfqc", read_gaia=calls.read_gaia, **plots)
-        self.patch("psfqc", read_sources=calls.read_sources)
+        for n in ("read_gaia", "write_residuals"):
+            self.patch("psfqc", **{n: getattr(calls, n)})
+
+    def residuals(self, **_):
+        """After the catalog, while model and sky are there."""
+        self.calls.write_catalog.assert_called_once()
+        self.assertTrue(os.path.exists(self.setup.path_coadd_psf_images))
 
     def test_catalog(self):
         calls, setup = self.calls, self.setup
@@ -148,12 +140,12 @@ class TestPsfCatalog(StepCase):
         Tile.build_psf_catalog(self.tile)
         path_ctab = self.path.replace(".fits", ".full.fits.ctab")
         inputs = calls.psf_inputs.return_value
-        stacks = calls.read_mix.return_value.stacks
-        calls.psf_inputs.assert_called_once_with(self.path, [], stacks=stacks)
+        mix = calls.read_mix.return_value
+        calls.psf_inputs.assert_called_once_with(self.path, [], stacks=mix.stacks)
         calls.TileFit.assert_called_once_with(
             inputs=inputs,
             path_background=setup.path_coadd_background,
-            mix=calls.read_mix.return_value,
+            mix=mix,
             n_workers=2,
         )
         calls.read_reference.assert_called_once_with(
@@ -169,10 +161,11 @@ class TestPsfCatalog(StepCase):
         self.assertEqual(args[3:], ("share", calls.read_gaia.return_value))
         calls.assign_sources.assert_called_once()
         reference = calls.read_reference.return_value
+        calls.check_inputs.assert_called_once_with(self.path, reference, mix.tile_law)
         kwargs = calls.build_catalog.call_args[1]
         self.assertEqual(kwargs["rows"], "cat")  # the rows of the fit and no others
         self.assertIs(kwargs["reference"], reference)
-        self.assertIs(kwargs["law"], calls.read_mix.return_value.tile_law)
+        self.assertIs(kwargs["law"], mix.tile_law)
         self.assertEqual(kwargs["positions"], "positions")
         self.assertEqual(kwargs["zp"], 24.9)
         self.assertEqual(kwargs["floor"], 0.014)  # of H, not that of the SX list
@@ -188,16 +181,16 @@ class TestPsfCatalog(StepCase):
             wing_radius=270.0,
             positions="positions",
         )
+        calls.write_residuals.assert_called_once_with(
+            path=setup.path_coadd_psf_qc,
+            catalog="catalog",
+            fitted="cat",
+            share="share",
+            ref=reference,
+            inputs=inputs,
+            path_images=setup.path_coadd_psf_images,
+        )
         self.assertFalse(os.path.exists(setup.path_coadd_psf_images))
-        for name, kind in self.plots.items():
-            kwargs = getattr(calls, name).call_args[1]
-            path = f"{setup.folders['qc_photometry']}{setup.name}.psf.{kind}.pdf"
-            self.assertEqual(kwargs["path"], path)
-            self.assertEqual(kwargs.get("fitted", "cat"), "cat")
-            self.assertEqual(kwargs.get("share", "share"), "share")
-        calls.read_sources.assert_called_once_with(setup.path_coadd_sources)
-        kwargs = calls.plot_neighbors.call_args[1]
-        self.assertEqual(kwargs["calibrators"], "calibrators")
 
     def test_error_floor_of_the_setup(self):
         self.setup.psf_photometric_error_floor = 0.03
@@ -205,21 +198,16 @@ class TestPsfCatalog(StepCase):
         for f in (self.calls.build_catalog, self.calls.write_catalog):
             self.assertEqual(f.call_args[1]["floor"], 0.03)
 
-    def test_no_plots(self):
-        self.setup.qc_plots = False
-        Tile.build_psf_catalog(self.tile)
-        self.calls.write_catalog.assert_called_once()
-        self.calls.read_gaia.assert_called_once()  # for the position errors
-        for name in ("read_sources", *self.plots):
-            getattr(self.calls, name).assert_not_called()
-
     def test_inputs_before_the_fit(self):
-        for name in ("read_reference", "read_sx", "read_gaia"):
+        for name in ("read_reference", "read_sx", "read_gaia", "check_inputs"):
             f = getattr(self.calls, name)
             f.side_effect = PipelineValueError(name)
             with self.assertRaisesRegex(PipelineValueError, name):
                 Tile.build_psf_catalog(self.tile)
             f.side_effect = None
+        self.setup.psf_photometric_error_floor = -1.0
+        with self.assertRaisesRegex(PipelineValueError, "psf_photometric_error_floor"):
+            Tile.build_psf_catalog(self.tile)
         self.calls.TileFit.assert_not_called()
 
     def test_failure_leaves_no_images(self):
@@ -235,6 +223,92 @@ class TestPsfCatalog(StepCase):
             self.assertRaisesRegex(PermissionError, "images"),
         ):
             Tile.build_psf_catalog(self.tile)
+
+
+class TestPsfPlots(StepCase):
+    PLOTS = {
+        "plot_reference": "phot.1D",
+        "plot_compare": "compare",
+        "plot_residuals": "residuals",
+        "plot_phot2d": "phot.2D",
+        "plot_detections": "detections",
+        "plot_neighbors": "neighbors",
+        "plot_morphology": "morphology",
+        "plot_astrometry": "astrom",
+        "plot_quality": "quality",
+    }
+
+    def test_plots(self):
+        """All from files, the rows of the fit from the catalog."""
+        calls, setup = MagicMock(), self.setup
+        fits.writeto(self.path, np.zeros((2, 2), "f4"))
+        table = fits.BinTableHDU(header=fits.Header({"PSFZP": 24.9}))
+        path = setup.path_coadd_psf_sources
+        fits.HDUList([fits.PrimaryHDU(), table]).writeto(path)
+        calls.zero_point.return_value = "zp", "share", "calibrators"
+        calls.read_background.return_value = {"FWHMPIX": 2.4}, None, None
+        self.patch("detection", read_background=calls.read_background)
+        self.patch("psfinputs", psf_inputs=calls.psf_inputs)
+        self.patch("psfmix", read_mix=calls.read_mix)
+        for n in ("read_reference", "zero_point"):
+            self.patch("psfrows", **{n: getattr(calls, n)})
+        readers = ("read_catalog", "read_gaia", "read_residuals", "read_sources")
+        for n in (*readers, "fitted_rows", *self.PLOTS):
+            self.patch("psfqc", **{n: getattr(calls, n)})
+        Tile.plot_qc_psf_photometry(self.tile)
+        args = calls.fitted_rows.call_args[0]
+        catalog, sources = (
+            f.return_value for f in (calls.read_catalog, calls.read_sources)
+        )
+        self.assertEqual(args[:3], (path, catalog, sources))
+        self.assertEqual(args[4], 24.9)
+        calls.read_sources.assert_called_once_with(setup.path_coadd_sources)
+        calls.read_residuals.assert_called_once_with(setup.path_coadd_psf_qc)
+        fitted = calls.fitted_rows.return_value
+        self.assertIs(calls.zero_point.call_args[0][1], fitted)
+        for name, kind in self.PLOTS.items():
+            kwargs = getattr(calls, name).call_args[1]
+            path = f"{setup.folders['qc_photometry']}{setup.name}.psf.{kind}.pdf"
+            self.assertEqual(kwargs["path"], path)
+            self.assertIs(kwargs.get("fitted", fitted), fitted)
+            self.assertIs(kwargs.get("catalog", catalog), catalog)
+            self.assertEqual(kwargs.get("share", "share"), "share")
+        kwargs = calls.plot_neighbors.call_args[1]
+        self.assertEqual((kwargs["calibrators"], kwargs["fwhm"]), ("calibrators", 2.4))
+
+
+class TestStatus(StepCase):
+    """The real steps and status file of a pipeline."""
+
+    def pipeline(self, tile) -> Pipeline:
+        """As ``Pipeline(setup)``, without the test of SExtractor."""
+        pipeline = Pipeline.__new__(Pipeline)
+        pipeline.setup, pipeline.status = self.setup, PipelineStatus()
+        pipeline.path_status = os.path.join(self.setup.folders["temp"], "status.p")
+        if os.path.exists(pipeline.path_status):
+            pipeline.status.load(pipeline.path_status)
+        p = patch.object(Pipeline, "tile", tile)
+        p.start()
+        self.addCleanup(p.stop)
+        return pipeline
+
+    def test_plot_that_fails(self):
+        """It stops the run; the next run makes the plots and no new fit."""
+        tile = Mock()
+        tile.plot_qc_psf_photometry.side_effect = ValueError("plot")
+        for run in range(2):
+            pipeline = self.pipeline(tile)
+            self.assertEqual(pipeline.status.psf_photometry_tile, run == 1)
+            pipeline.psf_photometry_tile()
+            with self.assertRaisesRegex(ValueError, "plot"):
+                pipeline.qc_psf_photometry_tile()
+        tile.build_psf_catalog.assert_called_once()
+        self.assertEqual(tile.plot_qc_psf_photometry.call_count, 2)
+        self.setup.qc_plots = False
+        pipeline = self.pipeline(tile)
+        pipeline.qc_psf_photometry_tile()
+        self.assertEqual(tile.plot_qc_psf_photometry.call_count, 2)
+        self.assertTrue(pipeline.status.qc_psf_photometry_tile)
 
 
 if __name__ == "__main__":

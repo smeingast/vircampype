@@ -4328,7 +4328,8 @@ class Tile(SkyImages):
         """
         PSF photometry of the tile with the PSF of ``<tile>.psfmix.fits``: fit, zero
         point, links to the source list, and the catalog ``<tile>.psf.sources.fits``
-        (tools/psffit.py, psfrows.py, psfcatalog.py), and its QC plots (tools/psfqc.py).
+        (tools/psffit.py, psfrows.py, psfcatalog.py). ``<tile>.psf.qc.fits`` keeps what
+        the QC plots need of the model and sky of the fit, which are deleted.
         """
         from vircampype.tools import psfcatalog, psfqc, psfrows
         from vircampype.tools.psffit import TileFit
@@ -4341,7 +4342,7 @@ class Tile(SkyImages):
         path_images = setup.path_coadd_psf_images
         path_ctab = path_tile.removesuffix(".fits") + ".full.fits.ctab"
 
-        # All inputs before the fit, which takes long
+        # All inputs are read and checked before the fit, which takes long
         mix, identity = read_mix(path_mix, path_tile), mix_id(path_mix)
         logging.getLogger(__name__).info(f"PSF from {path_mix}, ID {identity}")
         inputs = psf_inputs(path_tile, [], stacks=mix.stacks)
@@ -4350,6 +4351,10 @@ class Tile(SkyImages):
         reference = psfrows.read_reference(master, inputs.band, path_ctab)
         sx = psfrows.read_sx(setup.path_coadd_sources, path_ctab, header)
         gaia = psfqc.read_gaia(self.get_master_astrometry())
+        floor = psfcatalog.photometric_floor(
+            setup.psf_photometric_error_floor, inputs.band
+        )
+        psfcatalog.check_inputs(path_tile, reference, mix.tile_law)
         fit = TileFit(
             inputs=inputs,
             path_background=setup.path_coadd_background,
@@ -4361,15 +4366,10 @@ class Tile(SkyImages):
                 k_sigma, blocks = fit.noise()
                 cat = fit.fit(k_sigma, blocks, path_images)
             # without the processes of the fit, which keep their memory
-            zp, share, calibrators = psfrows.zero_point(
-                fit.tile.name, cat, header, reference
-            )
+            zp, share, _ = psfrows.zero_point(fit.tile.name, cat, header, reference)
             psfrows.assign_sources(sx, cat, fit.tile.fwhm, fit.match_px)
             positions = psfcatalog.calibrate_positions(
                 fit.tile.name, cat, header, share, gaia
-            )
-            floor = psfcatalog.photometric_floor(
-                setup.psf_photometric_error_floor, inputs.band
             )
             catalog = psfcatalog.build_catalog(
                 rows=cat,
@@ -4394,79 +4394,96 @@ class Tile(SkyImages):
                 wing_radius=mix.wing_radius,
                 positions=positions,
             )
-            if setup.qc_plots:
-                base = f"{setup.folders['qc_photometry']}{fit.tile.name}.psf"
-                psfqc.plot_reference(
-                    path=f"{base}.phot.1D.pdf",
-                    catalog=catalog,
-                    ref=reference,
-                    band=inputs.band,
-                    dpi=setup.qc_plot_dpi,
-                )
-                psfqc.plot_compare(
-                    path=f"{base}.compare.pdf",
-                    catalog=catalog,
-                    path_sources=setup.path_coadd_sources,
-                    ref=reference,
-                    inputs=inputs,
-                    path_images=path_images,
-                    dpi=setup.qc_plot_dpi,
-                )
-                rows = {
-                    "catalog": catalog,
-                    "fitted": cat,
-                    "inputs": inputs,
-                    "dpi": setup.qc_plot_dpi,
-                }
-                sources = psfqc.read_sources(setup.path_coadd_sources)
-                psfqc.plot_residuals(
-                    path=f"{base}.residuals.pdf",
-                    share=share,
-                    ref=reference,
-                    path_images=path_images,
-                    **rows,
-                )
-                psfqc.plot_phot2d(
-                    path=f"{base}.phot.2D.pdf",
-                    share=share,
-                    ref=reference,
-                    sources=sources,
-                    **rows,
-                )
-                psfqc.plot_detections(
-                    path=f"{base}.detections.pdf",
-                    sources=sources,
-                    **rows,
-                )
-                psfqc.plot_neighbors(
-                    path=f"{base}.neighbors.pdf",
-                    share=share,
-                    calibrators=calibrators,
-                    ref=reference,
-                    fwhm=fit.tile.fwhm,
-                    **rows,
-                )
-                psfqc.plot_morphology(
-                    path=f"{base}.morphology.pdf",
-                    sources=sources,
-                    **rows,
-                )
-                psfqc.plot_astrometry(
-                    path=f"{base}.astrom.pdf",
-                    sources=sources,
-                    gaia=gaia,
-                    **rows,
-                )
-                psfqc.plot_quality(
-                    path=f"{base}.quality.pdf",
-                    catalog=catalog,
-                    ref=reference,
-                    inputs=inputs,
-                    dpi=setup.qc_plot_dpi,
-                )
+            psfqc.write_residuals(
+                path=setup.path_coadd_psf_qc,
+                catalog=catalog,
+                fitted=cat,
+                share=share,
+                ref=reference,
+                inputs=inputs,
+                path_images=path_images,
+            )
         finally:
             with contextlib.suppress(FileNotFoundError):
                 os.remove(path_images)
+
+    def plot_qc_psf_photometry(self) -> None:
+        """QC plots of the PSF catalog (tools/psfqc.py), all from files on disk."""
+        from vircampype.tools import psfqc, psfrows
+        from vircampype.tools.detection import read_background
+        from vircampype.tools.psfinputs import positive_card, psf_inputs
+        from vircampype.tools.psfmix import read_mix
+
+        setup = self.setup
+        print_header(header="TILE QC PSF PHOTOMETRY", silent=setup.silent, right=None)
+        path_tile, path = self.paths_full[0], setup.path_coadd_psf_sources
+        mix = read_mix(setup.path_coadd_psfmix, path_tile)
+        inputs = psf_inputs(path_tile, [], stacks=mix.stacks)
+        header = fits.getheader(path_tile)
+        reference = psfrows.read_reference(
+            self.get_master_photometry(),
+            inputs.band,
+            path_tile.removesuffix(".fits") + ".full.fits.ctab",
+        )
+        gaia = psfqc.read_gaia(self.get_master_astrometry())
+        sources = psfqc.read_sources(setup.path_coadd_sources)
+        residuals = psfqc.read_residuals(setup.path_coadd_psf_qc)
+        background = read_background(setup.path_coadd_background)[0]
+        fwhm = positive_card(background, "FWHMPIX", setup.path_coadd_background)
+
+        # the rows of the fit from the catalog; share and calibrators are not in it
+        catalog = psfqc.read_catalog(path)
+        zp = positive_card(fits.getheader(path, 1), "PSFZP", path)
+        fitted = psfqc.fitted_rows(path, catalog, sources, header, zp)
+        _, share, calibrators = psfrows.zero_point(
+            setup.name, fitted, header, reference
+        )
+
+        base = f"{setup.folders['qc_photometry']}{setup.name}.psf"
+        dpi = setup.qc_plot_dpi
+        rows = {"catalog": catalog, "fitted": fitted, "inputs": inputs, "dpi": dpi}
+        psfqc.plot_reference(
+            path=f"{base}.phot.1D.pdf",
+            catalog=catalog,
+            ref=reference,
+            band=inputs.band,
+            dpi=dpi,
+        )
+        psfqc.plot_compare(
+            path=f"{base}.compare.pdf",
+            sources=sources,
+            ref=reference,
+            residuals=residuals,
+            **rows,
+        )
+        psfqc.plot_residuals(path=f"{base}.residuals.pdf", residuals=residuals, dpi=dpi)
+        psfqc.plot_phot2d(
+            path=f"{base}.phot.2D.pdf",
+            share=share,
+            ref=reference,
+            sources=sources,
+            **rows,
+        )
+        psfqc.plot_detections(path=f"{base}.detections.pdf", sources=sources, **rows)
+        psfqc.plot_neighbors(
+            path=f"{base}.neighbors.pdf",
+            share=share,
+            calibrators=calibrators,
+            ref=reference,
+            fwhm=fwhm,
+            **rows,
+        )
+        psfqc.plot_morphology(path=f"{base}.morphology.pdf", sources=sources, **rows)
+        psfqc.plot_astrometry(
+            path=f"{base}.astrom.pdf", sources=sources, gaia=gaia, **rows
+        )
+        psfqc.plot_quality(
+            path=f"{base}.quality.pdf",
+            catalog=catalog,
+            ref=reference,
+            inputs=inputs,
+            dpi=dpi,
+        )
 
 
 class MasterSky(MasterImages):

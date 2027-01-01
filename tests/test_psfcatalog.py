@@ -441,6 +441,29 @@ class TestCatalog(unittest.TestCase):
         with self.assertRaisesRegex(PipelineValueError, "T.fits: 1 IDs not unique"):
             self.files.build(rows)
 
+    def test_inputs_before_the_fit(self):
+        """What would stop the catalog after the fit, without any row of it."""
+        files, path = self.files, self.files.inputs.path_tile
+        sky = SkyCoord(np.full(100, 280.0), np.full(100, -37.0), unit="deg")
+        mag = np.full(100, 13.0)
+        ref = replace(files.reference, sky=sky, mag=mag, err=mag)
+        psfcatalog.check_inputs(path, ref, files.law)
+        few = replace(ref, mag=np.append(mag[1:], 15.0))
+        with self.assertRaisesRegex(PipelineValueError, "T.fits: .*2MASS has 99 at"):
+            psfcatalog.check_inputs(path, few, files.law)
+        lost = replace(ref, bright_sky=SkyCoord([np.nan], [0.0], unit="deg"))
+        with self.assertRaisesRegex(PipelineValueError, "T.fits: 1 bright 2MASS"):
+            psfcatalog.check_inputs(path, lost, files.law)
+        for card in ("BACKSIG", "PHOTSYS", "PSF_FWHM", "ELLIPTIC"):
+            with fits.open(path) as f:
+                value = f[0].header.pop(card)
+                f.writeto(path, overwrite=True)
+            with self.assertRaisesRegex(PipelineValueError, f"T.fits: .*{card}"):
+                psfcatalog.check_inputs(path, ref, files.law)
+            fits.setval(path, card, value=value)
+        with self.assertRaisesRegex(PipelineValueError, "psf_photometric_error_floor"):
+            psfcatalog.photometric_floor(-0.01, "H")
+
     def test_written_catalog(self):
         files = self.files
         path = f"{files.base}.psf.sources.fits"

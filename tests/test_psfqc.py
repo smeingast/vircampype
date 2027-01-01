@@ -15,12 +15,13 @@ from astropy.table import QTable, Table
 from astropy.time import Time
 from matplotlib.text import Text
 
+from tests import test_psfrows
 from vircampype.pipeline.errors import (
     PipelineError,
     PipelineFileNotFoundError,
     PipelineValueError,
 )
-from vircampype.tools import psfqc
+from vircampype.tools import psfqc, psfrows
 from vircampype.tools.psfrows import Reference
 
 
@@ -67,16 +68,21 @@ class TestPlots(unittest.TestCase):
         self.catalog["QFLG"][:2] = "X"  # S59, S58
         self.catalog["QFLG"][3:6] = ["H", "E", "D"]  # usable
         self.catalog["SX_ID"][2], self.catalog["SX_MATCH"][2] = "", 0  # S57
+        self.catalog["SNR"], self.catalog["SUPPORT"] = 100.0, 1.0
 
     def compare(self, name="compare.pdf"):
         self.sources.write(self.path("T.sources.fits"), overwrite=True)
+        sources = psfqc.read_sources(self.path("T.sources.fits"))
+        header = test_psfrows._header()
+        left = psfqc.binned_residual(self.inputs, self.path("images.fits"))
         psfqc.plot_compare(
             self.path(name),
             self.catalog,
-            self.path("T.sources.fits"),
+            psfqc.fitted_rows("T.psf.sources.fits", self.catalog, sources, header, 25),
+            sources,
             self.ref,
             self.inputs,
-            self.path("images.fits"),
+            psfqc.Residuals(left, 0, *[np.zeros(0)] * 3),
             50,
         )
 
@@ -105,13 +111,55 @@ class TestPlots(unittest.TestCase):
 
     def test_other_source_list(self):
         self.sources["ID"][10] = "other"
-        with self.assertRaisesRegex(PipelineValueError, "T.sources.fits: without"):
+        with self.assertRaisesRegex(PipelineValueError, "T.psf.sources.fits: SX_ID of"):
             self.compare()
 
     def test_empty_source_list(self):
         self.sources = self.sources[:0]
         with self.assertRaisesRegex(PipelineValueError, "T.sources.fits: no sources"):
             self.compare()
+
+
+class TestRowsFromDisk(unittest.TestCase):
+    """The plots get what the fit had from the file of the catalog."""
+
+    ZP = test_psfrows.TestZeroPoint.ZP
+    setUp = test_psfrows.TestZeroPoint.setUp
+
+    def test_share_and_calibrators(self):
+        cat = self.cat
+        cat["FLUX"][5] *= 3  # clipped
+        for k, (i, f) in enumerate(((0, 0.02), (1, 0.005), (2, 0.02)), 10):
+            cat["X_TILE"][k], cat["Y_TILE"][k] = cat["X_TILE"][i] + 5, cat["Y_TILE"][i]
+            cat["FLUX"][k] = f * cat["FLUX"][i]
+        cat["VALID"][20], cat["SUPPORT"][21], cat["FLUX"][22] = False, 0.99, -3.0
+        cat["VALID"][22] = False
+        header = test_psfrows._header()
+        cat["RA"], cat["DEC"] = psfrows._wcs(header).all_pix2world(
+            cat["X_TILE"], cat["Y_TILE"], 0
+        )
+        zp, share, calibrators = psfrows.zero_point("T", cat, header, self.ref)
+        c = Table({n: np.zeros(len(cat), "f4") for n in psfqc.CATALOG_COLUMNS})
+        c["RA_ICRS"], c["DEC_ICRS"] = cat["RA"], cat["DEC"]
+        c["MAG"] = psfrows.magnitude(cat["FLUX"], zp[0]).astype("f4")
+        snr = cat["FLUX"] / cat["DFLUX"] / psfrows.FLUX_SCALE
+        c["SNR"], c["SUPPORT"] = snr.astype("f4"), cat["SUPPORT"].astype("f4")
+        c["QFLG"] = np.where(cat["VALID"], "A", "X")
+        c["SX_MATCH"], c["SX_ID"] = np.zeros(len(cat), "i2"), np.zeros(len(cat), "U20")
+        c["SX_MATCH"][[7, 9]], c["SX_ID"][[7, 9]] = [1, 2], ["S3", "S1"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "T.psf.sources.fits")
+            c.write(path)
+            catalog = psfqc.read_catalog(path)
+        sources = Table({"ID": ["S3", "S2", "S1"]})
+        rows = psfqc.fitted_rows(path, catalog, sources, header, zp[0])
+        again, share_2, calibrators_2 = psfrows.zero_point("T", rows, header, self.ref)
+        np.testing.assert_allclose(again, zp, atol=1e-5)
+        np.testing.assert_allclose(share_2, share, rtol=1e-5, atol=1e-9)
+        np.testing.assert_array_equal(calibrators_2, calibrators)
+        self.assertEqual(rows["SX_ROW"][[6, 7, 8, 9]].tolist(), [-1, 0, -1, 2])
+        for name in ("X_TILE", "Y_TILE"):
+            np.testing.assert_allclose(rows[name], cat[name], atol=1e-5)
 
 
 class TestNewPlots(unittest.TestCase):
@@ -193,8 +241,12 @@ class TestNewPlots(unittest.TestCase):
         catalog, common = self.catalog, {"fitted": self.fitted, "inputs": self.inputs}
         zp = {"share": self.share, "ref": self.ref}
         sources = {"sources": psfqc.read_sources(self.path("T.sources.fits"))}
+        if name == "residuals":
+            path, images = self.path("T.psf.qc.fits"), self.path("images.fits")
+            psfqc.write_residuals(path, catalog, **common, **zp, path_images=images)
+            catalog, common = None, {"residuals": psfqc.read_residuals(path)}
         extra = {
-            "residuals": zp | {"path_images": self.path("images.fits")},
+            "residuals": {},
             "phot2d": zp | sources,
             "detections": sources,
             "neighbors": zp | {"calibrators": self.calibrators, "fwhm": 2.4},
@@ -211,10 +263,10 @@ class TestNewPlots(unittest.TestCase):
             figures.append(fig)
             save(fig, *args)
 
+        if catalog is not None:
+            common["catalog"] = catalog
         with mock.patch.object(psfqc, "_save", kept):
-            getattr(psfqc, f"plot_{name}")(
-                path=path, catalog=catalog, dpi=50, **common, **extra
-            )
+            getattr(psfqc, f"plot_{name}")(path=path, dpi=50, **common, **extra)
         self.assertGreater(os.path.getsize(path), 5000)
         return figures[0].axes
 
@@ -231,6 +283,15 @@ class TestNewPlots(unittest.TestCase):
         self.assertLess(abs(low.lines[0].get_ydata()[-1]), 0.01)
         # the star next to the saturated pixel is not used
         self.assertEqual(self.texts([top]), ["99 stars"])
+
+    def test_residuals_without_the_error_floor(self):
+        """The stars of the kept file do not depend on the grade, so that it is right
+        also after a refresh with another floor. It is small."""
+        self.catalog["QFLG"][:40] = "D"
+        self.assertEqual(self.texts(self.plot("residuals")[2:3]), ["99 stars"])
+        self.catalog["QFLG"][1:4] = ["X", "H", "E"]
+        self.assertEqual(self.texts(self.plot("residuals")[2:3]), ["96 stars"])
+        self.assertLess(os.path.getsize(self.path("T.psf.qc.fits")), 40000)
 
     def test_stamps(self):
         rng = np.random.default_rng(1)

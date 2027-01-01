@@ -93,7 +93,13 @@ _TILE_STEPS = (
     "public_catalog",
 )
 # The PSF photometry (4.0) needs everything of the tile and the stacks
-_TAIL = ("psf_mix_tile", "psf_photometry_tile", "qc_summary", "archive")
+_TAIL = (
+    "psf_mix_tile",
+    "psf_photometry_tile",
+    "qc_psf_photometry_tile",
+    "qc_summary",
+    "archive",
+)
 
 
 @dataclasses.dataclass
@@ -171,6 +177,8 @@ class PipelineStatus:
         Status of the kept file with the PSF of the tile (4.0), defaults to False.
     psf_photometry_tile : bool
         Status of the PSF catalog of the tile (4.0), defaults to False.
+    qc_psf_photometry_tile : bool
+        Status of the QC plots of the PSF catalog (4.0), defaults to False.
 
     Methods
     -------
@@ -235,6 +243,7 @@ class PipelineStatus:
     public_catalog: bool = False
     psf_mix_tile: bool = False
     psf_photometry_tile: bool = False
+    qc_psf_photometry_tile: bool = False
     archive: bool = False
 
     def update(self, **kwargs):

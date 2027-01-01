@@ -206,17 +206,20 @@ class TestPipelineStatus(unittest.TestCase):
         self.assertFalse(status.public_catalog)
 
     def test_reset_from_psf_photometry(self):
-        """Any step before clears both PSF steps; the catalog can be made again alone."""
-        psf = {"psf_mix_tile", "psf_photometry_tile"}
+        """Any step before clears the PSF steps; the catalog can be made again alone, and
+        its plots too."""
+        plots = {"qc_psf_photometry_tile", "qc_summary", "archive"}
+        psf = {"psf_mix_tile", "psf_photometry_tile", "qc_psf_photometry_tile"}
         for step in ("stacks", "psf_models_stacks", "tile", "public_catalog"):
             status = self._all_true()
             status.reset_from(step)
             self.assertLessEqual(psf, self._false_names(status), step)
         status = self._all_true()
         status.reset_from("psf_photometry_tile")
-        self.assertEqual(
-            self._false_names(status), {"psf_photometry_tile", "qc_summary", "archive"}
-        )
+        self.assertEqual(self._false_names(status), {"psf_photometry_tile"} | plots)
+        status = self._all_true()
+        status.reset_from("qc_psf_photometry_tile")
+        self.assertEqual(self._false_names(status), plots)
 
     def test_reset_from_tail(self):
         status = self._all_true()

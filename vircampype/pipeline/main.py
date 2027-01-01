@@ -1863,6 +1863,12 @@ class Pipeline:
         """PSF photometry and PSF catalog of the tile."""
         self.tile.build_psf_catalog()
 
+    @pipeline_step("qc_psf_photometry_tile", message="TILE QC PSF PHOTOMETRY")
+    def qc_psf_photometry_tile(self):
+        """QC plots of the PSF catalog, from files: they can fail without a new fit."""
+        if self.setup.qc_plots:
+            self.tile.plot_qc_psf_photometry()
+
     # =========================================================================== #
     # Cleaning/archiving
     def shallow_clean(self):
@@ -2104,6 +2110,7 @@ class Pipeline:
             if self.setup.build_psf_photometry:
                 self.psf_mix_tile()
                 self.psf_photometry_tile()
+                self.qc_psf_photometry_tile()
 
         # Build QC summary table
         self.build_qc_summary()
