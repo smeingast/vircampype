@@ -348,7 +348,9 @@ class TestSelectStack(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.folder = tmp.name
         image = os.path.join(self.folder, "T_01.stack.fits")
-        self.files = pm._stack_files(image, self.folder, self.folder)
+        self.files = pm._stack_files(
+            image, pm.saturation_map_path(image), self.folder, self.folder
+        )
         for key in ("image", "weight", "satmap", "background"):
             value = 1 if key == "weight" else 0
             data = np.full((500, 500), value, "u1" if key == "satmap" else "f4")

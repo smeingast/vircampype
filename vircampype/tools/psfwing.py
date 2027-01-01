@@ -1,6 +1,6 @@
 """Radial wing laws of the PSF for the tile PSF photometry (4.0).
 
-The PSFEx models of the stack detectors end at 12 px and are used to 7 px. The light
+The PSFEx models of the detectors end at 12 px and are used to 7 px. The light
 farther out comes from a radial law S(r) = surface brightness per pixel / flux inside
 r <= 6 px, measured from the azimuthal medians (neighbors masked) around
 
@@ -16,14 +16,14 @@ median of (profile - c) / F over the stars that are bright enough in a ring; rep
 until stable. The azimuthal median leaves out diffraction spikes.
 
 A model with unit flux inside 6 px loses the light it has farther out, and that share
-depends on the seeing. So every stack gets its own law, measured on the stack pasted on
-the tile grid with the catalog and the saturated stars of the tile, and every detector a
-scale g that gives all of them the same flux inside R_TOTAL:
+depends on the seeing. So every exposure gets its own law, measured on the exposure
+pasted on the tile grid with the catalog and the saturated stars of the tile, and every
+detector a scale g that gives all of them the same flux inside R_TOTAL:
 
-    g = (1 + W_tile) / (1 + W_stack + dev)
+    g = (1 + W_tile) / (1 + W_exposure + dev)
 
 W is the flux in 6-30 px in units of the flux inside 6 px, dev the difference between the
-detector and its stack in the light at 6.5-12 px (median of the unsaturated stars).
+detector and its exposure in the light at 6.5-12 px (median of the unsaturated stars).
 Beyond R_TOTAL the halo does not depend on the seeing: law of the tile / g. A star that
 sees the mean PSF of the tile keeps the flux unit (r <= 6 px).
 
@@ -78,7 +78,7 @@ R_NEAR = 3.5  # inner end of the tables (px)
 R_FAR = 290.0  # outer end of the tile table; power law beyond (S there is 1e-8)
 MIN_SIGNAL = 2.0  # a star counts in a ring above this expected surface brightness (adu)
 N_UNSAT = 600  # unsaturated stars used at most
-R_TOTAL = 30.0  # px; the laws of the stacks agree there
+R_TOTAL = 30.0  # px; the laws of the exposures agree there
 R_LIGHT = (6.4, 11.9)  # median radii of the rings used for single detectors (px)
 MIN_STARS = 15  # per detector, else dev = 0
 # Pixels above this x SATURATE are a part of a saturated star if they touch a saturated
@@ -465,8 +465,8 @@ def _tile_law(t: _Field) -> tuple[Wing, float]:
 def _paste(
     stacks: list[StackHdu], shape: tuple[int, int]
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Image and weight of the detectors of one stack on the tile grid, and the pixels
-    that are good there: covered, finite, not saturated in any exposure of the stack."""
+    """Image and weight of the detectors of one exposure on the tile grid, and the
+    pixels that are good there: covered, finite, not saturated."""
     image, weight = np.zeros(shape, "f4"), np.zeros(shape, "f4")
     good = np.zeros(shape, bool)
     for s in stacks:
@@ -485,8 +485,8 @@ def _drop_bad_stars(
     d: dict[str, np.ndarray], good: np.ndarray
 ) -> dict[str, np.ndarray]:
     """Without the unsaturated stars that have a pixel inside r <= 6 px that is not good
-    in the stack, or no positive flux there above the sky at 19-30 px: their flux sets
-    the law."""
+    in the exposure, or no positive flux there above the sky at 19-30 px: their flux
+    sets the law."""
     k = np.arange(-7, 8)
     sky = (EDGES[:-1] >= 19) & (EDGES[1:] <= 30)
     keep = np.ones(len(d["x"]), bool)
@@ -502,7 +502,7 @@ def _drop_bad_stars(
 def _detector_light(
     d: dict[str, np.ndarray], flux: np.ndarray, sky: np.ndarray, stacks: list[StackHdu]
 ) -> list[tuple[int, float, float]]:
-    """(stars, dev, error of dev) per detector from the unsaturated stars of a stack."""
+    """(stars, dev, error of dev) per detector, unsaturated stars of an exposure."""
     area = np.pi * (EDGES[1:] ** 2 - EDGES[:-1] ** 2)
     ring = (RADII > R_LIGHT[0]) & (RADII < R_LIGHT[1])
     sb = d["profile"] - sky[:, None]
@@ -522,12 +522,13 @@ def _detector_light(
 
 def measure_wings(inputs: PsfInputs, path_2mass: str) -> list[fits.BinTableHDU]:
     """
-    Measure the wing laws of the stacks of a tile and the flux scales of its detectors.
+    Measure the wing laws of the exposures of a tile and the flux scales of their
+    detectors.
 
     Parameters
     ----------
     inputs : PsfInputs
-        Tile and stacks, with saturation maps.
+        Tile and exposures, with saturation maps.
     path_2mass : str
         2MASS master of the tile (columns RAJ2000, DEJ2000 and the magnitude in the
         band of the tile, in extension 1).
@@ -536,12 +537,12 @@ def measure_wings(inputs: PsfInputs, path_2mass: str) -> list[fits.BinTableHDU]:
     -------
     list[astropy.io.fits.BinTableHDU]
         SCALE, one row per detector with its scale G, TILE_LAW, the law (R, S) of the
-        tile, and ``I_<offset>``, that of every stack; see ``load_wings``. The card
+        tile, and ``I_<eee>``, that of every exposure; see ``load_wings``. The card
         PSFWINGR of SCALE is the radius (px) out to which the law of the tile is
         measured; it is extrapolated beyond.
     """
     if not inputs.stacks:
-        raise PipelineValueError(f"{inputs.path_tile}: no stacks")
+        raise PipelineValueError(f"{inputs.path_tile}: no exposures")
     if None in (s.path_satmap for s in inputs.stacks):
         raise PipelineValueError(f"{inputs.path_tile}: no saturation maps given")
     field = _read_field(inputs, path_2mass)
@@ -550,8 +551,8 @@ def measure_wings(inputs: PsfInputs, path_2mass: str) -> list[fits.BinTableHDU]:
     log.info(f"{inputs.path_tile}: wing law measured out to {radius:g} px")
     w_tile = tile_law.flux(RNORM, R_TOTAL)
     rows, laws = [], []
-    for offset in sorted({s.offset for s in inputs.stacks}):
-        own = [s for s in inputs.stacks if s.offset == offset]
+    for number in sorted({s.exposure for s in inputs.stacks}):
+        own = [s for s in inputs.stacks if s.exposure == number]
         image, weight, good = _paste(own, inputs.shape)
         with named_errors(own[0].path):
             found = _measure_profiles(replace(field, image=image, weight=weight))
@@ -579,21 +580,21 @@ def measure_wings(inputs: PsfInputs, path_2mass: str) -> list[fits.BinTableHDU]:
                 "S": np.r_[s[near], tile_law.s[far] / g],
             }
         )
-        laws.append(fits.BinTableHDU(table, name=f"I_{offset}"))
+        laws.append(fits.BinTableHDU(table, name=f"I_{number:03d}"))
         for one, (n, dev, err) in zip(own, _detector_light(d, flux, sky, own)):
             scale = (1 + w_tile) / (1 + w_stack + dev)
-            rows.append((offset, one.detector, scale, w_stack, n, dev, err))
+            rows.append((number, one.detector, scale, w_stack, n, dev, err))
         dropped = len(found["x"]) - len(d["x"])
         log.info(
-            f"Wing law of stack {offset}: {n_unsat} unsaturated stars, {dropped} dropped, "
-            f"flux in 6-30 px {w_stack:.4f} (tile {w_tile:.4f})"
+            f"Wing law of exposure {number}: {n_unsat} unsaturated stars, "
+            f"{dropped} dropped, flux in 6-30 px {w_stack:.4f} (tile {w_tile:.4f})"
         )
     few = sum(r[4] < MIN_STARS for r in rows)
     log.info(
         f"{few} of {len(rows)} detectors have fewer than {MIN_STARS} unsaturated stars "
-        f"and get the flux scale of their stack"
+        f"and get the flux scale of their exposure"
     )
-    names = ("OFFSET", "DETECTOR", "G", "W_STACK", "NSTARS", "DEV", "DEV_ERR")
+    names = ("EXPOSURE", "DETECTOR", "G", "W_STACK", "NSTARS", "DEV", "DEV_ERR")
     scales = fits.BinTableHDU(Table(rows=rows, names=names), name="SCALE")
     scales.header["W_TILE"], scales.header["R_TOTAL"] = w_tile, R_TOTAL
     scales.header["PSFWINGR"] = radius
@@ -604,14 +605,14 @@ def measure_wings(inputs: PsfInputs, path_2mass: str) -> list[fits.BinTableHDU]:
 def load_wings(
     hdul: fits.HDUList | list[fits.BinTableHDU], where: str
 ) -> tuple[dict[int, Wing], dict[tuple[int, int], float], Wing]:
-    """({offset: law}, {(offset, detector): scale}, law of the tile) from the tables of
-    ``measure_wings``; ``where`` is the file named in errors."""
+    """({exposure: law}, {(exposure, detector): scale}, law of the tile) from the tables
+    of ``measure_wings``; ``where`` is the file named in errors."""
     tables = [h for h in hdul if h.name in ("SCALE", "TILE_LAW") or h.name[:2] == "I_"]
     for name in ("SCALE", "TILE_LAW"):
         if (n := [h.name for h in tables].count(name)) != 1:
             raise PipelineValueError(
                 f"{where}: needs one table {name}, has {n}; make the file again with the "
-                f"stacks"
+                f"exposures"
             )
     wings, scale = {}, {}
     for h in tables:
@@ -620,17 +621,19 @@ def load_wings(
                 tile_law = Wing(np.array(h.data["R"]), np.array(h.data["S"]))
                 continue
             if h.name != "SCALE":
-                offset = int(h.name.removeprefix("I_"))
-                if offset in wings:
-                    raise PipelineValueError(f"second wing law of stack {offset}")
-                wings[offset] = Wing(np.array(h.data["R"]), np.array(h.data["S"]))
+                number = int(h.name.removeprefix("I_"))
+                if number in wings:
+                    raise PipelineValueError(f"second wing law of exposure {number}")
+                wings[number] = Wing(np.array(h.data["R"]), np.array(h.data["S"]))
                 continue
-            for a, b, g in zip(h.data["OFFSET"], h.data["DETECTOR"], h.data["G"]):
+            for a, b, g in zip(h.data["EXPOSURE"], h.data["DETECTOR"], h.data["G"]):
                 if (int(a), int(b)) in scale or not (np.isfinite(g) and g > 0):
-                    raise PipelineValueError(f"stack {a}, detector {b}: twice or bad G")
+                    raise PipelineValueError(
+                        f"exposure {a}, detector {b}: twice or bad G"
+                    )
                 scale[int(a), int(b)] = float(g)
-    if set(wings) != {offset for offset, _ in scale}:
+    if set(wings) != {number for number, _ in scale}:
         raise PipelineValueError(
-            f"{where}: wing laws of stacks {sorted(wings)}, scales of other stacks"
+            f"{where}: wing laws of exposures {sorted(wings)}, scales of others"
         )
     return wings, scale, tile_law

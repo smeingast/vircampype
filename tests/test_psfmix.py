@@ -71,8 +71,8 @@ def _model(sigma: float) -> fits.BinTableHDU:
 def _wings() -> list[fits.BinTableHDU]:
     r = np.geomspace(4, 300, 20)
     rows = [(*k, g) for k, g in SCALE.items()]
-    scale = Table(rows=rows, names=("OFFSET", "DETECTOR", "G"))
-    factors = {"TILE_LAW": 1.5, "I_1": 1, "I_2": 2}
+    scale = Table(rows=rows, names=("EXPOSURE", "DETECTOR", "G"))
+    factors = {"TILE_LAW": 1.5, "I_001": 1, "I_002": 2}
     laws = {
         k: Table({"R": r, "S": 2e-4 * f * (r / 6) ** -3}) for k, f in factors.items()
     }
@@ -109,7 +109,7 @@ class Files(unittest.TestCase):
             ):
                 hdul = fits.HDUList([fits.PrimaryHDU(header=header)])
                 for k in keys:
-                    h = _header(*PLACE[k][:2], SATURATE=5e3, GAIN=40.0, OFFSET_I=offset)
+                    h = _header(*PLACE[k][:2], SATURATE=5e3, GAIN=40.0)
                     data = _weight(k) if weight else np.zeros(PLACE[k][2], "f4")
                     hdul.append(fits.ImageHDU(data, h))
                 hdul.writeto(path)
@@ -151,8 +151,16 @@ class TestKeptFile(Files):
         np.testing.assert_allclose(mix.tile_law(r), 3e-4 * (r / 6) ** -3)
         self.assertEqual(len(mix.stacks), 3)
         for s, old, (header, planes) in zip(mix.stacks, self.inputs.stacks, mix.models):
-            key = (s.offset, s.detector)
-            for name in ("offset", "detector", "x0", "y0", "shape", "saturate", "gain"):
+            key = (s.exposure, s.detector)
+            for name in (
+                "exposure",
+                "detector",
+                "x0",
+                "y0",
+                "shape",
+                "saturate",
+                "gain",
+            ):
                 self.assertEqual(getattr(s, name), getattr(old, name))
             self.assertEqual((s.x0, s.y0, s.shape), PLACE[key])
             model = _model(SIGMA[key])
@@ -173,7 +181,7 @@ class TestKeptFile(Files):
         first = mix_id(self.mix)
         self.write(stacks=self.inputs.stacks[::-1])
         self.assertEqual(mix_id(self.mix), first)
-        keys = [(s.offset, s.detector) for s in read_mix(self.mix, self.tile).stacks]
+        keys = [(s.exposure, s.detector) for s in read_mix(self.mix, self.tile).stacks]
         self.assertEqual(keys, sorted(keys))
 
     def test_content_that_is_not_complete(self):
@@ -186,20 +194,20 @@ class TestKeptFile(Files):
                 f.writeto(self.mix, overwrite=True, checksum=True)
 
         for change, message in (
-            (lambda f: f.pop(f.index_of("I_2")), "psfmix.fits: .* laws of stacks"),
+            (lambda f: f.pop(f.index_of("I_002")), "psfmix.fits: .* laws of exposures"),
             (lambda f: f.pop(f.index_of("SCALE")), "psfmix.fits: .*one table SCALE"),
             (lambda f: f.pop(f.index_of("TILE_LAW")), "fits: .*one table TILE_LAW"),
             (lambda f: f["SCALE"].header.remove("PSFWINGR"), "fits: SCALE: PSFWINGR"),
             (
-                lambda f: f.append(fits.BinTableHDU(f["I_1"].data, name="I_01")),
-                r"\[I_01\]: second wing law of stack 1",
+                lambda f: f.append(fits.BinTableHDU(f["I_001"].data, name="I_1")),
+                r"\[I_1\]: second wing law of exposure 1",
             ),
             (
-                lambda f: f.pop(f.index_of("PSF_01_02")),
-                "fits: WEIGHT_01_02: .*PSF_01_02",
+                lambda f: f.pop(f.index_of("PSF_001_02")),
+                "fits: WEIGHT_001_02: .*PSF_001_02",
             ),
-            (lambda f: f.pop(f.index_of("WEIGHT_02_01")), "scales of other detectors"),
-            (lambda f: f["WEIGHT_01_01"].header.remove("GAIN"), "_01_01.*GAIN"),
+            (lambda f: f.pop(f.index_of("WEIGHT_002_01")), "scales of other detectors"),
+            (lambda f: f["WEIGHT_001_01"].header.remove("GAIN"), "_001_01.*GAIN"),
             (lambda f: f[0].header.remove("BAND"), "psfmix.fits: .*BAND"),
         ):
             with self.subTest(message):
@@ -258,7 +266,7 @@ class TestKeptFile(Files):
                 self.check()
 
         damaged(whole[: len(whole) - 2880], "T.psfmix.fits: damaged")
-        k = whole.index(b"PSF_01_02") + 2880 * 3
+        k = whole.index(b"PSF_001_02") + 2880 * 3
         damaged(whole[:k] + bytes([whole[k] ^ 1]) + whole[k + 1 :], "damaged")
         with fits.open(io.BytesIO(whole), disable_image_compression=True) as f:
             last = f[-1].fileinfo()["hdrLoc"]
@@ -273,9 +281,9 @@ class TestKeptFile(Files):
         for name, message in (
             ("TILE_LAW", "needs one table TILE_LAW, has 0"),
             ("SCALE", "needs one table SCALE, has 0"),
-            ("I_2", "wing laws of stacks"),
-            ("PSF_01_02", "needs one HDU PSF_01_02"),
-            ("WEIGHT_02_01", "needs one HDU WEIGHT_02_01"),
+            ("I_002", "wing laws of exposures"),
+            ("PSF_001_02", "needs one HDU PSF_001_02"),
+            ("WEIGHT_002_01", "needs one HDU WEIGHT_002_01"),
         ):
             with self.subTest(name):
                 self.write()
@@ -293,10 +301,10 @@ class TestKeptFile(Files):
         """``read_mix`` would take the first one."""
         self.write()
         with fits.open(self.mix, disable_image_compression=True) as f:
-            f.append(f["PSF_01_02"].copy())
+            f.append(f["PSF_001_02"].copy())
             f[0].header["NHDU"] = len(f)
             f.writeto(self.mix, checksum=True, overwrite=True)
-        with self.assertRaisesRegex(PipelineValueError, "needs one HDU PSF_01_02$"):
+        with self.assertRaisesRegex(PipelineValueError, "needs one HDU PSF_001_02$"):
             psfmix.verify_mix(self.mix, "T")
 
     def test_damaged_weight_is_named(self):
@@ -340,7 +348,7 @@ class TestKeptFile(Files):
         data = fits.getdata(self.tile)
         for header, message in (
             (_header(FILTER="J"), "of T H"),
-            (_header(x0=0.3, FILTER="H"), "fits: WEIGHT_01_01"),
+            (_header(x0=0.3, FILTER="H"), "fits: WEIGHT_001_01"),
         ):
             fits.writeto(self.tile, data, header, overwrite=True)
             with self.assertRaisesRegex(PipelineValueError, message):
@@ -459,7 +467,7 @@ class TestStackPSF(Files):
         self.assertEqual(self.psf.fallback(np.array([94.0]), np.array([30.0]))[0], 0)
         near, gap = self.psf(94.0, 30.0, 19), self.psf(97.0, 30.0, 19)
         np.testing.assert_allclose(gap, near, atol=1e-6)
-        with self.assertRaisesRegex(PipelineValueError, "no stack at tile window"):
+        with self.assertRaisesRegex(PipelineValueError, "no exposure at tile window"):
             StackPSF(self.read, 10000, 0, SIZE, "T window")
 
     def test_arguments(self):

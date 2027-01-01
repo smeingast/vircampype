@@ -1,7 +1,8 @@
 """Inputs of the tile PSF photometry (4.0): the tile, its weight, saturation map and
-'full' catalog, and the detector stacks the PSF models are built from.
+'full' catalog, and the exposures (resampled pawprints) the PSF models are built from.
+One with several exposures in it, a stack, is used in the same way.
 
-Every stack extension must lie on the tile grid at an integer pixel offset, carry its
+Every extension must lie on the tile grid at an integer pixel offset, carry its
 own SATURATE and GAIN, and have the band of the tile. Anything missing or inconsistent
 raises, naming the file.
 """
@@ -48,16 +49,16 @@ CATALOG_COLUMNS = ("NUMBER", "XWIN_IMAGE", "YWIN_IMAGE", "IMAFLAGS_ISO")
 
 @dataclass(frozen=True)
 class StackHdu:
-    """One detector of one stack, placed on the tile grid."""
+    """One detector of one exposure, placed on the tile grid."""
 
     path: str
     hdu: int
     path_weight: str
     path_satmap: str | None  # None: read from the kept file, which has none
-    offset: int
+    exposure: int  # 1, 2, ... in the order of the files given
     detector: int
-    x0: int  # 0-based tile column of the stack pixel (1, 1)
-    y0: int  # 0-based tile row of the stack pixel (1, 1)
+    x0: int  # 0-based tile column of pixel (1, 1)
+    y0: int  # 0-based tile row of pixel (1, 1)
     shape: tuple[int, int]  # (rows, columns)
     saturate: float
     gain: float
@@ -76,11 +77,11 @@ class PsfInputs:
     saturate: float
     gain: float
     n_sources: int
-    stacks: tuple[StackHdu, ...]  # by offset and detector, in whatever order given
+    stacks: tuple[StackHdu, ...]  # by exposure and detector, in whatever order given
 
     def __post_init__(self):
-        # sums over the stacks depend on their order in the last digit
-        stacks = tuple(sorted(self.stacks, key=lambda s: (s.offset, s.detector)))
+        # sums over the exposures depend on their order in the last digit
+        stacks = tuple(sorted(self.stacks, key=lambda s: (s.exposure, s.detector)))
         object.__setattr__(self, "stacks", stacks)
 
 
@@ -193,7 +194,7 @@ def same_grid(reference: fits.Header, header: fits.Header, name: str) -> None:
 
 
 def _stack_headers(path: str) -> list[fits.Header]:
-    """Headers of a stack or one of its maps, which must have detector extensions."""
+    """Headers of an exposure or one of its maps, which must have detector extensions."""
     headers = read_headers(path)
     if len(headers) < 2:
         raise PipelineValueError(f"{os.path.basename(path)}: no detector extensions")
@@ -201,22 +202,31 @@ def _stack_headers(path: str) -> list[fits.Header]:
 
 
 def stack_hdus(
-    paths_stacks: list[str], tile_header: fits.Header, band: str
+    paths_stacks: list[str],
+    tile_header: fits.Header,
+    band: str,
+    paths_satmaps: list[str] | None = None,
 ) -> tuple[StackHdu, ...]:
     """
-    All detector extensions of the stack MEFs (``<name>_NN.stack.fits``, NN = offset;
-    extension k = detector k) with their weights (``.weight.fits``) and saturation maps
-    (``.satmap.fits``), placed on the tile grid.
+    All detector extensions of the exposures (extension k = detector k) with their
+    weights (``.weight.fits``) and saturation maps (``paths_satmaps``, default
+    ``.satmap.fits`` next to them), placed on the tile grid. Exposure k is file k.
     """
+    if paths_satmaps is None:
+        paths_satmaps = [saturation_map_path(p) for p in paths_stacks]
+    if len(paths_satmaps) != len(paths_stacks):
+        raise PipelineValueError(
+            f"{len(paths_satmaps)} saturation maps for {len(paths_stacks)} exposures"
+        )
+    if len(set(paths_stacks)) != len(paths_stacks):
+        raise PipelineValueError("an exposure is given twice")
     out = []
-    for path in paths_stacks:
+    for number, (path, path_satmap) in enumerate(
+        zip(paths_stacks, paths_satmaps), start=1
+    ):
         name = os.path.basename(path)
-        try:
-            offset = int(name.removesuffix(".stack.fits").rsplit("_", 1)[1])
-        except (IndexError, ValueError):
-            raise PipelineValueError(f"{name}: no offset index in the name") from None
         path_weight = _require(path.removesuffix(".fits") + ".weight.fits")
-        path_satmap = _require(saturation_map_path(path))
+        _require(path_satmap)
         primary, *headers = _stack_headers(_require(path))
         if read_band(primary, name) != band:
             raise PipelineValueError(f"{name}: band differs from the tile ({band})")
@@ -229,8 +239,6 @@ def stack_hdus(
                 same_grid(header, other, f"{name} {kind}[{idx}]")
         for idx, header in enumerate(headers, start=1):
             label = f"{name}[{idx}]"
-            if header.get("OFFSET_I") != offset:
-                raise PipelineValueError(f"{label}: OFFSET_I differs from the name")
             x0, y0 = _offset(tile_header, header, label)
             out.append(
                 StackHdu(
@@ -238,7 +246,7 @@ def stack_hdus(
                     hdu=idx,
                     path_weight=path_weight,
                     path_satmap=path_satmap,
-                    offset=offset,
+                    exposure=number,
                     detector=idx,
                     x0=x0,
                     y0=y0,
@@ -247,8 +255,6 @@ def stack_hdus(
                     gain=positive_card(header, "GAIN", label),
                 )
             )
-    if len({s.offset for s in out}) != len(paths_stacks):
-        raise PipelineValueError("Stacks: one file per offset expected")
     return tuple(out)
 
 
@@ -256,12 +262,14 @@ def psf_inputs(
     path_tile: str,
     paths_stacks: list[str],
     stacks: tuple[StackHdu, ...] | None = None,
+    paths_satmaps: list[str] | None = None,
 ) -> PsfInputs:
     """
     Collect and check the inputs of one tile: ``<tile>.fits`` with ``.weight.fits``,
-    ``.satmap.fits`` and ``.full.fits.tab`` next to it, and the stacks. The catalog is
+    ``.satmap.fits`` and ``.full.fits.tab`` next to it, and the exposures with their
+    saturation maps (see ``stack_hdus``). The catalog is
     the one before the calibration, which sets bad values (e.g. a negative ellipticity)
-    to NaN. ``stacks`` replaces the stack MEFs by an explicit list (those of the kept
+    to NaN. ``stacks`` replaces the files by an explicit list (those of the kept
     file).
     """
     name = os.path.basename(path_tile)
@@ -280,11 +288,11 @@ def psf_inputs(
     if missing:
         raise PipelineValueError(f"{os.path.basename(path_catalog)}: no {missing}")
     if stacks is not None and paths_stacks:
-        raise PipelineValueError("Give either stack files or a stack list, not both")
+        raise PipelineValueError("Give either files of exposures or a list, not both")
     if stacks is None:
-        stacks = stack_hdus(paths_stacks, header, band)
+        stacks = stack_hdus(paths_stacks, header, band, paths_satmaps)
     if not stacks:
-        raise PipelineValueError(f"{name}: no stacks")
+        raise PipelineValueError(f"{name}: no exposures")
     return PsfInputs(
         band=band,
         path_tile=path_tile,

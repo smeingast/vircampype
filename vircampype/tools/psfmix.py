@@ -1,23 +1,24 @@
-"""Stack-mixed PSF of the tile PSF photometry (4.0) and the file that keeps its inputs.
+"""PSF of the tile PSF photometry (4.0), mixed from the exposures, and the file that
+keeps its inputs.
 
-A tile is a mean of stacks with different seeing, so its PSF jumps where stack detectors
-begin and end. Here every source gets the PSF at its own position: the PSFEx models of
-the detectors that cover it, mixed by the stack weights there.
+A tile is a mean of exposures with different seeing, so its PSF jumps where their
+detectors begin and end. Here every source gets the PSF at its own position: the PSFEx
+models of the detectors that cover it, mixed by their weights there.
 
-A model is the PSFEx stamp inside 5 px, the wing law of its stack outside 7 px and a
+A model is the PSFEx stamp inside 5 px, the wing law of its exposure outside 7 px and a
 cosine blend between them, with unit flux inside r <= 6 px, times the flux scale of its
 detector (``psfwing``). From 149 to 199 px the wing goes to zero with a cosine: a step at the
 edge of a stamp would be found as sources, and a model that falls earlier leaves more light
 of spikes to be found.
 
-``<tile>.psfmix.fits`` keeps everything needed of the stacks, so that a tile can be fitted
-again after they are gone:
+``<tile>.psfmix.fits`` keeps everything needed of the exposures, so that a tile can be
+fitted again after they are gone:
 
     PRIMARY           TILE, BAND, NHDU, SHA_IMG, SHA_WHT (pixels of the tile and its weight)
-    SCALE, I_<o>      flux scales and wing laws, see ``psfwing.measure_wings``
+    SCALE, I_<eee>    flux scales and wing laws, see ``psfwing.measure_wings``
     TILE_LAW          wing law of the tile
-    PSF_<oo>_<dd>     PSFEx model of detector d of stack o
-    WEIGHT_<oo>_<dd>  its weight on the pixels of the stack, with the WCS of the stack
+    PSF_<eee>_<dd>    PSFEx model of detector d of exposure e
+    WEIGHT_<eee>_<dd> its weight on the pixels of the exposure, with its WCS
 
 Weights are integers in steps of 1/LEVELS of the median weight of the detector (Rice), so
 they are off by at most 0.25 % of it, weights below half a step by up to one step. A
@@ -77,9 +78,9 @@ class PsfMix:
     path: str
     stacks: tuple[StackHdu, ...]  # path and HDU are those of the weight in this file
     models: tuple[tuple[fits.Header, np.ndarray], ...]  # header and PSFEx planes
-    wings: dict[int, Wing]  # by offset
+    wings: dict[int, Wing]  # by exposure
     tile_law: Wing
-    scale: dict[tuple[int, int], float]  # by offset and detector
+    scale: dict[tuple[int, int], float]  # by exposure and detector
     wing_radius: float  # px, the law of the tile is measured to here
 
 
@@ -152,22 +153,25 @@ def write_mix(
     path : str
         Output file.
     inputs : PsfInputs
-        Tile and stacks.
+        Tile and exposures.
     folder_models : str
-        Folder with ``<name>_NN.stack.psf`` of every stack, one model per detector.
+        Folder with ``<name>.psf`` of every exposure ``<name>.fits``, one model per
+        detector.
     wings : list[astropy.io.fits.BinTableHDU]
         Tables of ``psfwing.measure_wings``.
     """
     models, weights = [], []
     for s in inputs.stacks:
-        key = f"{s.offset:02d}_{s.detector:02d}"
-        name = os.path.basename(s.path).replace(".stack.fits", ".stack.psf")
+        key = f"{s.exposure:03d}_{s.detector:02d}"
+        name = os.path.basename(s.path).removesuffix(".fits") + ".psf"
         path_model = os.path.join(folder_models, name)
         if not os.path.isfile(path_model):
             raise PipelineFileNotFoundError(f"{path_model}: no PSF model for {s.path}")
         with named_errors(path_model), fits.open(path_model) as f:
             if len(f) - 1 != sum(o.path == s.path for o in inputs.stacks):
-                raise PipelineValueError(f"{len(f) - 1} models, other than its stack")
+                raise PipelineValueError(
+                    f"{len(f) - 1} models, other than its exposure"
+                )
             _read_model(f[s.hdu], f"HDU {s.hdu}")
             models.append(f[s.hdu].copy())
         models[-1].name = f"PSF_{key}"
@@ -177,7 +181,7 @@ def write_mix(
             header = fits.getheader(s.path, s.hdu)
             for card in (*WCS_CARDS, "SATURATE", "GAIN"):
                 hdu.header[card] = header[card]
-        hdu.header["OFFSET_I"], hdu.header["DETECTOR"] = s.offset, s.detector
+        hdu.header["EXPOSURE"], hdu.header["DETECTOR"] = s.exposure, s.detector
         hdu.name = f"WEIGHT_{key}"
         weights.append(hdu)
     hdul = fits.HDUList([fits.PrimaryHDU(), *(h.copy() for h in wings)])
@@ -224,7 +228,7 @@ def verify_mix(path: str, tile: str) -> None:
     with fits.open(path, disable_image_compression=True) as f:
         # astropy finds an HDU by its name in any case
         names, scale = [h.name.upper() for h in f], load_wings(f, path)[1]
-    keys = [f"{k}_{o:02d}_{d:02d}" for o, d in scale for k in ("PSF", "WEIGHT")]
+    keys = [f"{k}_{e:03d}_{d:02d}" for e, d in scale for k in ("PSF", "WEIGHT")]
     if bad := [k for k in keys if names.count(k) != 1]:
         raise PipelineValueError(f"{path}: needs one HDU {', '.join(bad[:5])}")
 
@@ -252,7 +256,7 @@ def mix_id(path: str) -> str:
 
 
 def read_mix(path: str, path_tile: str) -> PsfMix:
-    """Stack detectors, PSF models and wing laws for the grid of a tile. The pixels of
+    """Detectors, PSF models and wing laws for the grid of a tile. The pixels of
     the file and of the tile are not tested here: ``check_mix`` must have run before
     (once per step, it reads everything)."""
     tile = _tile_name(path_tile)
@@ -274,7 +278,7 @@ def read_mix(path: str, path_tile: str) -> PsfMix:
                     hdu=k,
                     path_weight=path,
                     path_satmap=None,
-                    offset=h["OFFSET_I"],
+                    exposure=h["EXPOSURE"],
                     detector=h["DETECTOR"],
                     x0=x0,
                     y0=y0,
@@ -287,9 +291,9 @@ def read_mix(path: str, path_tile: str) -> PsfMix:
             models.append(_read_model(model, model.name))
         wings, scale, tile_law = load_wings(f, "wing laws")
         radius = positive_card(f["SCALE"].header, "PSFWINGR", "SCALE")
-    keys = [(s.offset, s.detector) for s in stacks]
+    keys = [(s.exposure, s.detector) for s in stacks]
     if not keys or len(set(keys)) != len(keys):
-        raise PipelineValueError(f"{path}: needs one weight per stack detector")
+        raise PipelineValueError(f"{path}: needs one weight per detector")
     if set(scale) != set(keys):
         raise PipelineValueError(f"{path}: flux scales of other detectors")
     if radius < R_TOTAL:
@@ -320,7 +324,7 @@ def _open_weights(path: str) -> fits.HDUList:
 
 
 def _read_weight(s: StackHdu, x0: int, y0: int, size: int) -> np.ndarray | None:
-    """Weight of a stack detector on a tile window, None if it does not reach it."""
+    """Weight of a detector on a tile window, None if it does not reach it."""
     xa, ya = max(s.x0, x0), max(s.y0, y0)
     xb, yb = min(s.x0 + s.shape[1], x0 + size), min(s.y0 + s.shape[0], y0 + size)
     if xa >= xb or ya >= yb:
@@ -508,13 +512,15 @@ class StackPSF:
             if w is not None:
                 self.parts.append((s, m, w))
         if not self.parts:
-            raise PipelineValueError(f"{where}: no stack at tile window {x0}, {y0}")
-        offsets = sorted({s.offset for s, *_ in self.parts})
-        self.ren = {o: _Renderer(mix.wings[o], f"{where}, stack {o}") for o in offsets}
-        self.wing = {o: GridPSF(r.outer) for o, r in self.ren.items()}
+            raise PipelineValueError(f"{where}: no exposure at tile window {x0}, {y0}")
+        exposures = sorted({s.exposure for s, *_ in self.parts})
+        self.ren = {
+            e: _Renderer(mix.wings[e], f"{where}, exposure {e}") for e in exposures
+        }
+        self.wing = {e: GridPSF(r.outer) for e, r in self.ren.items()}
         self.scale = mix.scale
         self.total = np.sum([w for *_, w in self.parts], axis=0)
-        # a pixel without any stack takes the mixture of the nearest pixel that has one
+        # a pixel without data takes the mixture of the nearest pixel that has some
         self.nearest = distance_transform_edt(
             self.total == 0, return_distances=False, return_indices=True
         )
@@ -523,10 +529,10 @@ class StackPSF:
         use = self.total[r, c] > 0
         if use.any():
             r, c = r[use], c[use]
-        else:  # a thin strip of data: the PSF at the nearest pixels that have a stack
+        else:  # a thin strip of data: the PSF at the nearest pixels that have data
             r, c = self.nearest[0][r, c], self.nearest[1][r, c]
         core, share = self.mixture(r, c)
-        grid = np.sum([v.mean() * self.ren[o].outer for o, v in share.items()], axis=0)
+        grid = np.sum([v.mean() * self.ren[e].outer for e, v in share.items()], axis=0)
         sl = slice(GRID_HALF - CORE, GRID_HALF + CORE + 1)
         grid[sl, sl] += core.mean(0)
         # crowdsource finds peaks with one PSF per image
@@ -544,11 +550,11 @@ class StackPSF:
     def mixture(
         self, x: np.ndarray, y: np.ndarray
     ) -> tuple[np.ndarray, dict[int, np.ndarray]]:
-        """Mixed core grids at the positions and, per stack, the factor of its wing."""
+        """Mixed core grids at the positions and, per exposure, the factor of its wing."""
         i, j = self._pixel(x, y)
         i, j = self.nearest[0][i, j], self.nearest[1][i, j]
         core = np.zeros((len(x), 2 * CORE + 1, 2 * CORE + 1))
-        share = {o: np.zeros(len(x)) for o in self.ren}
+        share = {e: np.zeros(len(x)) for e in self.ren}
         for s, (h, planes), w in self.parts:
             k = np.flatnonzero(w[i, j] > 0)
             if len(k) == 0:
@@ -558,10 +564,10 @@ class StackPSF:
             f = (
                 w[i[k], j[k]]
                 / self.total[i[k], j[k]]
-                * self.scale[s.offset, s.detector]
+                * self.scale[s.exposure, s.detector]
             )
-            core[k] += f[:, None, None] * self.ren[s.offset].cores(p)
-            share[s.offset][k] += f
+            core[k] += f[:, None, None] * self.ren[s.exposure].cores(p)
+            share[s.exposure][k] += f
         return core, share
 
     def __call__(self, x, y, stampsz: int | None = None, deriv: bool = False):
@@ -574,11 +580,11 @@ class StackPSF:
         for k in range(0, max(len(a), 1), CHUNK):
             m = slice(k, k + CHUNK)
             core, share = self.mixture(a[m], b[m])
-            for o, f in share.items():
+            for e, f in share.items():
                 q = np.flatnonzero(f > 0)
                 if len(q) == 0:
                     continue
-                st = self.wing[o](a[m][q], b[m][q], stampsz=size, deriv=deriv)
+                st = self.wing[e](a[m][q], b[m][q], stampsz=size, deriv=deriv)
                 for s, v in zip(out, st if deriv else (st,), strict=True):
                     s[k + q] += f[q, None, None].astype("f4") * v
             for s, v in zip(out, some.stamps(core, a[m], b[m], n, deriv), strict=True):

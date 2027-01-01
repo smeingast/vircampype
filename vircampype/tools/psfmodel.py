@@ -219,13 +219,15 @@ def _write_ldac(path: str, path_source: str, hdus: list) -> None:
             fout.write(block)
 
 
-def _stack_files(path_stack: str, folder: str, cache: str) -> dict[str, str]:
-    """Inputs and outputs of one stack (``<name>.stack.fits``)."""
+def _stack_files(
+    path_stack: str, path_satmap: str, folder: str, cache: str
+) -> dict[str, str]:
+    """Inputs and outputs of one exposure or stack."""
     base = os.path.basename(path_stack).removesuffix(".fits")
     return dict(
         image=path_stack,
         weight=path_stack.removesuffix(".fits") + ".weight.fits",
-        satmap=saturation_map_path(path_stack),
+        satmap=path_satmap,
         sex=os.path.join(cache, f"{base}.psf_stars.cat"),
         background=os.path.join(cache, f"{base}.psf_stars.back.fits"),
         stars=os.path.join(folder, f"{base}.cat"),
@@ -712,11 +714,14 @@ def _check_model(hdu: fits.BinTableHDU, label: str, info: dict) -> None:
     )
 
 
-def build_stack_psf_models(paths_stacks: list[str], setup) -> dict[str, list[dict]]:
+def build_stack_psf_models(
+    paths_stacks: list[str], setup, paths_satmaps: list[str] | None = None
+) -> dict[str, list[dict]]:
     """
-    PSF models of all detector stacks: ``<folders['psf']>/<stack>.psf`` (PSFEx, one
-    extension per detector) and ``<stack>.cat`` (the PSF stars given to PSFEx); with
-    ``qc_plots`` also ``<stack>.{selection,models,fwhm,ellipticity}.png`` in
+    PSF models of all detectors of exposures or stacks (``paths_stacks``, with their
+    saturation maps, default ``.satmap.fits`` next to them): ``<folders['psf']>/<name>.psf``
+    (PSFEx, one extension per detector) and ``<name>.cat`` (the PSF stars given to PSFEx);
+    with ``qc_plots`` also ``<name>.{selection,models,fwhm,ellipticity}.png`` in
     ``<folders['qc_psf']>/stacks/`` and ``stack_models.png`` in ``qc_psf``. Existing
     outputs are replaced.
 
@@ -727,7 +732,12 @@ def build_stack_psf_models(paths_stacks: list[str], setup) -> dict[str, list[dic
     cache = setup.local_cache_dir or setup.folders["temp"]
     for f in (folder, folder_qc, cache):
         make_folder(f)
-    stacks = [_stack_files(p, folder, cache) for p in paths_stacks]
+    if paths_satmaps is None:
+        paths_satmaps = [saturation_map_path(p) for p in paths_stacks]
+    stacks = [
+        _stack_files(p, m, folder, cache)
+        for p, m in zip(paths_stacks, paths_satmaps, strict=True)
+    ]
     for path in (p for files in stacks for p in files.values()):
         if re.search(r"[^\w@%+:./~-]", path):  # they split it, even if it is in quotes
             raise PipelineValueError(

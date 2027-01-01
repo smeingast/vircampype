@@ -84,7 +84,7 @@ class TestPsfInputs(unittest.TestCase):
         for suffix in suffixes:
             hdus = [fits.PrimaryHDU(header=fits.Header({"FILTER": band}))]
             for cx, cy in crpixes:
-                h = _header(cx, cy, SATURATE=5000.0, GAIN=40.0, OFFSET_I=offset)
+                h = _header(cx, cy, SATURATE=5000.0, GAIN=40.0)
                 hdus.append(fits.ImageHDU(np.zeros((20, 30), "f4"), header=h))
             fits.HDUList(hdus).writeto(path.replace(".fits", suffix), overwrite=True)
         return path
@@ -95,7 +95,7 @@ class TestPsfInputs(unittest.TestCase):
         self.assertEqual((inp.saturate, inp.gain), (3000.0, 200.0))
         self.assertEqual(len(inp.stacks), 2)
         s = inp.stacks[1]
-        self.assertEqual((s.offset, s.detector, s.hdu), (1, 2, 2))
+        self.assertEqual((s.exposure, s.detector, s.hdu), (1, 2, 2))
         self.assertEqual((s.x0, s.y0, s.shape), (40, 20, (20, 30)))
         self.assertEqual((s.saturate, s.gain), (5000.0, 40.0))
         self.assertTrue(s.path_satmap.endswith("T_01.stack.satmap.fits"))
@@ -165,12 +165,12 @@ class TestPsfInputs(unittest.TestCase):
             psf_inputs(self.tile, [self._stack(2, [(1.5, 1.5)], band="H")])
         with self.assertRaisesRegex(PipelineValueError, "T_03"):  # non-integer offset
             psf_inputs(self.tile, [self._stack(3, [(1.25, 1.5)])])
-        with self.assertRaisesRegex(PipelineValueError, "one file per offset"):
+        with self.assertRaisesRegex(PipelineValueError, "given twice"):
             psf_inputs(self.tile, [self.stack, self.stack])
         stack = self._stack(4, [(1.5, 1.5)], suffixes=(".fits", ".weight.fits"))
         with self.assertRaises(PipelineFileNotFoundError):  # no stack satmap
             psf_inputs(self.tile, [stack])
-        with self.assertRaisesRegex(PipelineValueError, "no stacks"):
+        with self.assertRaisesRegex(PipelineValueError, "no exposures"):
             psf_inputs(self.tile, [])
 
     def test_grids_and_cards(self):
@@ -202,9 +202,11 @@ class TestPsfInputs(unittest.TestCase):
             psf_inputs(self.tile, [stack])
         with fits.open(stack, mode="update") as hdul:
             hdul[1].header["SATURATE"] = 5000.0
-            hdul[1].header["OFFSET_I"] = 6
-        with self.assertRaisesRegex(PipelineValueError, "OFFSET_I"):
-            psf_inputs(self.tile, [stack])
+        maps = [os.path.join(self.d, f"map_{k}.fits") for k in (1, 2)]
+        for old, new in zip((stack, self.stack), maps):
+            os.rename(old.replace(".fits", ".satmap.fits"), new)
+        with self.assertRaises(PipelineFileNotFoundError):
+            psf_inputs(self.tile, [stack, self.stack])
 
     def test_read_band(self):
         self.assertEqual(read_band(fits.Header({"FILTER": "Ks"}), "x"), "Ks")
