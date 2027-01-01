@@ -31,7 +31,7 @@ from vircampype.tools.psfcatalog import (
 from vircampype.tools.psfinputs import PsfInputs
 from vircampype.tools.psfrows import Reference
 from vircampype.tools.psfwing import Wing
-from vircampype.tools.sdpcheck import check_product, verify_checksums
+from vircampype.tools.sdpcheck import check_product
 from vircampype.tools.tabletools import SOURCE_COLUMNS, quality_grade
 
 SIZE = 400
@@ -528,12 +528,6 @@ class TestCatalog(unittest.TestCase):
         halo = 10 ** (-0.4 * (12 - h["PSFZP"])) * 0.2 * r**-3 / 5
         np.testing.assert_allclose(t["HALO"], halo, rtol=1e-4)
 
-    @staticmethod
-    def write_half(hdul, path, *args, **kwargs):
-        with open(path, "w") as f:
-            f.write("half")
-        raise OSError("disk full")
-
     def test_refresh(self):
         """Another floor: as if written with it, however often; back: the first file."""
         files = self.files
@@ -558,7 +552,7 @@ class TestCatalog(unittest.TestCase):
         self.assertEqual(content(path), first)
         # a write that fails: nothing changes, nothing is left
         with (
-            patch.object(fits.HDUList, "writeto", self.write_half),
+            patch.object(psfcatalog, "set_cards", side_effect=OSError("disk full")),
             self.assertRaisesRegex(PipelineValueError, "sources.fits: disk full"),
         ):
             psfcatalog.refresh_catalog(path, 0.07)
@@ -584,21 +578,27 @@ class TestCatalog(unittest.TestCase):
         self.assertEqual(fits.getheader(path)["PHOTIERR"], 0.01)
 
     def test_refresh_of_a_sealed_file(self):
+        """It loses its checksums, for the finalizer to write new ones. Damaged: refused."""
         files, floor = self.files, 0.070049
         path = f"{files.base}.psf.sources.fits"
         files.write(path, files.build())
-        with fits.open(path) as f:
-            f.writeto(path, checksum=True, overwrite=True)
-        psfcatalog.refresh_catalog(path, floor)
-        self.assertEqual(verify_checksums(path), [])
-        self.assertEqual(fits.getheader(path)["PHOTIERR"], floor)
-        with fits.open(path) as f:  # DATASUM alone
+        size = os.path.getsize(path)
+        with fits.open(path, mode="update") as f:
             for hdu in f:
-                del hdu.header["CHECKSUM"]
-            f.writeto(path, checksum="datasum", overwrite=True)
-        psfcatalog.refresh_catalog(path, 0.01)
-        with fits.open(path) as f:
-            self.assertEqual([hdu.verify_datasum() for hdu in f], [1, 1])
+                hdu.add_checksum()
+        psfcatalog.refresh_catalog(path, floor)
+        self.assertEqual(fits.getheader(path)["PHOTIERR"], floor)
+        with fits.open(path, mode="update") as f:
+            for hdu in f:
+                self.assertFalse({"CHECKSUM", "DATASUM"} & set(hdu.header))
+                hdu.add_checksum()
+            start = f.fileinfo(1)["datLoc"]
+        self.assertEqual(os.path.getsize(path), size)
+        with open(path, "r+b") as f:
+            f.seek(start)
+            f.write(b"Z")  # of the first ID
+        with self.assertRaisesRegex(PipelineValueError, "DATASUM does not match"):
+            psfcatalog.refresh_catalog(path, 0.01)
 
     def test_error_floor_that_is_no_floor(self):
         """The rule of the setup, also without it."""

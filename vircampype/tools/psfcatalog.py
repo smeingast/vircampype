@@ -14,6 +14,7 @@ All rows of the fit in the layout of an ESO source list, with
 
 import logging
 import os
+import shutil
 from dataclasses import dataclass
 
 import numpy as np
@@ -26,6 +27,7 @@ from vircampype.external.crowdsource import CSCOMMIT
 from vircampype.pipeline.errors import PipelineValueError
 from vircampype.tools.miscellaneous import skycoord2visionsid
 from vircampype.tools.photometry import check_error_floor
+from vircampype.tools.productmeta import set_cards
 from vircampype.tools.psffit import SHAPES
 from vircampype.tools.psfinputs import (
     PsfInputs,
@@ -45,6 +47,7 @@ from vircampype.tools.psfrows import (
     magnitude,
 )
 from vircampype.tools.psfwing import R_NEAR, Wing
+from vircampype.tools.sdpcheck import verify_checksums
 from vircampype.tools.tabletools import (
     SOURCE_COLUMNS,
     estimate_astrms_floor,
@@ -87,6 +90,8 @@ HALO_MAX = 1.0  # QFLG H from here: the halo is as bright as the noise of the sk
 SPREAD_MAX = 0.01  # QFLG E above; 20 times the scatter of stars
 IMAGE_CARDS = ("PHOTSYS", "PSF_FWHM", "ELLIPTIC")  # of the tile, copied to the table
 STATISTICS = ("RCHI2", "FRACFLUX", "SPREAD_MODEL", "DSPREAD_MODEL")  # of crowdsource
+
+PHOTIERR_COMMENT = "Internal photometric error (mag)"
 
 _AS_SX = {c[0]: c for c in SOURCE_COLUMNS}
 
@@ -660,7 +665,7 @@ def write_catalog(
             os.path.basename(inputs.path_tile),
             fits.getheader(inputs.path_tile),
             inputs.band,
-            [("PHOTIERR", float(floor), "Internal photometric error (mag)")],
+            [("PHOTIERR", float(floor), PHOTIERR_COMMENT)],
             cards,
             columns=PSF_COLUMNS,
             image_cards=IMAGE_CARDS,
@@ -672,8 +677,12 @@ def refresh_catalog(path: str, floor: float | None) -> None:
     """
     Bring the error model of a finished catalog up to date for another photometric error
     floor: PHOTIERR, MAGERR and the grades of QFLG. All else stays. All comes from the
-    columns of the file, so that a repeated refresh gives the same. A file with checksums
-    gets new ones.
+    columns of the file, so that a repeated refresh gives the same.
+
+    Only the two columns and the card are written, into a copy of the file, so that no
+    card or other column can change, whatever the version of astropy. Another floor and
+    back gives the same data, cards and values. CHECKSUM and DATASUM are removed;
+    ``finalize_files`` writes new ones, and a new DATE.
 
     Parameters
     ----------
@@ -682,26 +691,28 @@ def refresh_catalog(path: str, floor: float | None) -> None:
     floor : float | None
         Photometric error floor (mag), None: that of the band, see ``photometric_floor``.
     """
-    with (
-        replacing(path) as tmp,
-        named_errors(path),
-        fits.open(path, memmap=False) as hdul,
-    ):
-        sealed = any(k in h.header for h in hdul for k in ("CHECKSUM", "DATASUM"))
-        data = hdul[1].data
-        if other := set(data["QFLG"]) - set(FLAGS):
-            raise PipelineValueError(f"QFLG {sorted(other)}, not one of {FLAGS}")
-        usable = data["QFLG"] != "X"
-        if (version := hdul[1].header.get("PSFERRV")) != ERROR_MODEL:
-            raise PipelineValueError(
-                f"error model {version} (PSFERRV), this version has {ERROR_MODEL}: "
-                f"build the catalog again"
-            )
-        floor = photometric_floor(floor, read_band(hdul[0].header, path))
-        err = magnitude_errors(data["SNR"], floor)
-        if bad := (usable & ~np.isfinite(err)).sum():
-            raise PipelineValueError(f"{bad} usable rows without a positive SNR")
-        hdul[0].header["PHOTIERR"], data["MAGERR"] = float(floor), err
-        data["QFLG"] = quality_flag(err, usable, data["HALO"], data["SPREAD_MODEL"])
-        hdul.writeto(tmp, checksum=sealed)
+    with replacing(path) as tmp, named_errors(path):
+        with fits.open(path, memmap=False) as hdul:
+            if problems := verify_checksums(path):
+                raise PipelineValueError("; ".join(problems))
+            data, start = hdul[1].data, hdul.fileinfo(1)["datLoc"]
+            if other := set(data["QFLG"]) - set(FLAGS):
+                raise PipelineValueError(f"QFLG {sorted(other)}, not one of {FLAGS}")
+            usable = data["QFLG"] != "X"
+            if (version := hdul[1].header.get("PSFERRV")) != ERROR_MODEL:
+                raise PipelineValueError(
+                    f"error model {version} (PSFERRV), this version has {ERROR_MODEL}: "
+                    f"build the catalog again"
+                )
+            floor = photometric_floor(floor, read_band(hdul[0].header, path))
+            err = magnitude_errors(data["SNR"], floor)
+            if bad := (usable & ~np.isfinite(err)).sum():
+                raise PipelineValueError(f"{bad} usable rows without a positive SNR")
+            flag = quality_flag(err, usable, data["HALO"], data["SPREAD_MODEL"])
+            dtype, n = data.dtype, len(data)
+        shutil.copyfile(path, tmp)
+        table = np.memmap(tmp, dtype, mode="r+", offset=start, shape=n)
+        table["MAGERR"], table["QFLG"] = err, flag
+        table.flush()
+        set_cards(tmp, [("PHOTIERR", float(floor), PHOTIERR_COMMENT)])
     log.info(f"Refreshed: {path}, floor {floor:g} mag")
