@@ -93,7 +93,7 @@ class TestPsfMix(StepCase):
                     check()
                 self.write_mix()
                 with self.assertRaisesRegex(
-                    PipelineValueError, "older version: reset the run from 'tile'"
+                    PipelineValueError, "another version: reset the run from 'tile'"
                 ):
                     check()
                 self.write_mix(MIXVERS=1)

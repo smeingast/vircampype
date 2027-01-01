@@ -120,7 +120,7 @@ def _pixel_hash(path: str) -> str:
 def _check_version(header: fits.Header) -> None:
     if header.get("MIXVERS") != MIX_VERSION:
         raise PipelineValueError(
-            "is of an older version: reset the run from 'tile' (this needs the resampled "
+            "is of another version: reset the run from 'tile' (this needs the resampled "
             "exposures)"
         )
 
@@ -270,7 +270,7 @@ def write_mix(
 
 
 def verify_mix(path: str, tile: str) -> None:
-    """Stops if the file is not of ``tile``, of an older version, not the one that was
+    """Stops if the file is not of ``tile``, of another version, not the one that was
     written (reads all of it), or without a table or weight that is needed."""
     if not os.path.isfile(path):
         raise PipelineFileNotFoundError(f"{path}: no PSF mix file")
@@ -321,7 +321,7 @@ def check_mix(path: str, path_tile: str, path_weight: str) -> None:
 def mix_id(path: str) -> str:
     """Identity of the content of a kept file: SHA-256 of the cards and the data sums of
     its HDUs, without the time stamps, so a file written twice has the same. Stops if it
-    is of an older version."""
+    is of another version."""
     digest = hashlib.sha256()
     with named_errors(path), fits.open(path, disable_image_compression=True) as f:
         _check_version(f[0].header)

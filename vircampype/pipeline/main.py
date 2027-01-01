@@ -1878,7 +1878,7 @@ class Pipeline:
 
     def check_psf_mix(self):
         """Stop at once, not after hours, if the PSF of the tile cannot be used: the kept
-        file is missing, damaged or of an older version and will not be made in this run,
+        file is missing, damaged or of another version and will not be made in this run,
         or the tile was made without the clip log that it is made with. The pixels of the
         kept file are compared with those of the tile in ``psf_mix_tile``."""
         if not (self.setup.build_psf_photometry and self.status.resampled):

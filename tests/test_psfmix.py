@@ -311,11 +311,12 @@ class TestKeptFile(Files):
         )
         damaged(bare, "no CHECKSUM or DATASUM in 11 HDUs")
 
-    def test_file_of_an_older_version(self):
+    def test_file_of_another_version(self):
         """Refused by all that read it, with the step to start from."""
         for change in (
             lambda h: h.remove("MIXVERS"),
             lambda h: h.set("MIXVERS", psfmix.MIX_VERSION - 1),
+            lambda h: h.set("MIXVERS", psfmix.MIX_VERSION + 1),
         ):
             self.write()
             with fits.open(self.mix, disable_image_compression=True) as f:
@@ -327,7 +328,7 @@ class TestKeptFile(Files):
                 lambda: read_mix(self.mix, self.tile),
                 lambda: mix_id(self.mix),
             ):
-                message = "T.psfmix.fits: is of an older version: reset .* from 'tile'"
+                message = "T.psfmix.fits: is of another version: reset .* from 'tile'"
                 with self.assertRaisesRegex(PipelineValueError, message):
                     read()
 
@@ -339,7 +340,7 @@ class TestKeptFile(Files):
         hdus[1].header["OFFSET_I"] = 1
         fits.HDUList(hdus).writeto(self.mix, checksum=True)
         for read in (self.check, lambda: read_mix(self.mix, self.tile)):
-            with self.assertRaisesRegex(PipelineValueError, "of an older version"):
+            with self.assertRaisesRegex(PipelineValueError, "of another version"):
                 read()
 
     def test_names_of_the_exposures(self):

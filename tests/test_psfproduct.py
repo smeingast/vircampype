@@ -253,7 +253,7 @@ class TestResume(CatalogCase):
         """Made with the PSF of the stacks: refused by a run and by a refresh."""
         with fits.open(self.setup.path_coadd_psfmix, mode="update") as f:
             del f[0].header["MIXVERS"]
-        message = "psfmix.fits: is of an older version: reset the run from 'tile'"
+        message = "psfmix.fits: is of another version: reset the run from 'tile'"
         self.assertStopped(PipelineValueError, message)
         self.pipeline.status.public_catalog = True
         self.pipeline.status.qc_psf_photometry_tile = True
