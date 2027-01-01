@@ -1863,8 +1863,8 @@ class Pipeline:
     # PSF photometry of the tile (4.0)
     def _psf_from_exposures(self) -> bool:
         """The PSF of the tile is made from the resampled exposures if the run has them
-        (True). If all of them are gone (archived or cleaned run), the kept file is used
-        (False). Stops if only some are gone: a PSF is never made from a part of them."""
+        (True). If all of them are gone (archived run), the kept file is used (False).
+        Stops if only some are gone: a PSF is never made from a part of them."""
         paths = self._paths_resampled
         missing = [p for p in paths if not os.path.isfile(p)]
         if missing and len(missing) < len(paths):

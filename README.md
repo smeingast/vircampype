@@ -379,15 +379,19 @@ Clean sources are those with `QFLG` A, B or C. The other plots use all rows with
 their weights in the coadd. It is made from the exposures and not from stacks of them, because a pixel of a stack can have
 fewer exposures than the pixels next to it and then another PSF, which one smooth model per detector of a stack does not
 follow. Stacks are not needed (`build_stacks` can be off). The coadd rejects outlying pixels of single exposures. SWarp lists
-them in the clip log, `processing/resampled/<name>.clip.log`, and their weight in the PSF is 0. The fit stops if the weights
-of the exposures do not add up to the weight of the tile.
+them in the clip log, `processing/resampled/<name>.clip.log`, and their weight in the PSF is 0. Without these pixels the
+weights of the exposures must add up to the weight of the tile. The step `psf_mix_tile` checks it on the whole tile: at most
+0.05 % of the pixels may be off by more than 1 %. If more are, the clip log is not complete or is that of other exposures,
+and the run stops: delete the clip log and reset the run from `tile`, which makes the tile and its log again. The fit checks
+the weights once more in every window.
 
 The step `psf_models_resampled` makes the PSF models, and `psf_mix_tile` makes the `psfmix` file, both from the resampled
-exposures. If these are gone (after `archive` or a clean-up), the `psfmix` file of the run is checked and used; it must
-belong to the tile. If only some of them are gone, the run stops. A tile without clip log, or a `psfmix` file of an older
-version, stops the run at its start: reset it from `tile`.
+exposures. In an archived run these are gone, and its `psfmix` file is checked and used; it must belong to the tile. If only
+some of them are gone, the run stops. A finished tile without clip log whose `psfmix` file is still to be made, or a `psfmix`
+file of another version, stops the run at its start: reset it from `tile`.
 
-`archive` keeps uncompressed all that is needed to make the catalog and its plots
+`archive` deletes the resampled exposures with their clip log and their PSF models (`processing/psf`); the `psfmix` file
+holds the models. It keeps uncompressed all that is needed to make the catalog and its plots
 again from that file: the three FITS files above, the tile with its weight, its detection background, saturation map and
 maps of epoch, exposure time and number of exposures (`.mjd.eff`, `.exptime`, `.nimg`), and the source list.
 
