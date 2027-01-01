@@ -508,6 +508,12 @@ class TestMeasureWings(unittest.TestCase):
         for a in (image, weight, good):
             self.assertFalse(a[y, x].any())
         self.assertEqual((weight == 0).sum(), len(set(zip(x, y))))
+        # a detector outside of the tile, as in a mosaic of a fixed region, adds nothing
+        for x0, y0 in ((SHAPE[1] + 1, 0), (0, -detectors[0].shape[0] - 1)):
+            outside = replace(detectors[0], x0=x0, y0=y0)
+            more = psfwing._paste([*detectors, outside], SHAPE, log)
+            for a, b in zip((image, weight, good), more):
+                np.testing.assert_array_equal(a, b)
         with_hits = _measure(inputs, self.path_2mass)[0]
         without = measure_wings(inputs, self.path_2mass, log)[0]
         self.assertTrue((without.data["NSTARS"] < 0.5 * clean.data["NSTARS"]).all())

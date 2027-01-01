@@ -169,8 +169,10 @@ def read_clip_log(path: str, inputs: PsfInputs) -> ClipLog:
         warnings.filterwarnings("ignore", ".*input contained no data", UserWarning)
         try:
             lines = np.loadtxt(path, dtype=columns, ndmin=1)
-        except ValueError as e:
-            raise PipelineValueError(f"{path}: damaged: {e}: {CLIP_RESET}") from e
+        except (OSError, ValueError, OverflowError) as e:
+            raise PipelineValueError(
+                f"{path}: damaged or not readable: {e}: {CLIP_RESET}"
+            ) from e
     lines = lines[np.argsort(lines["input"], kind="stable")]
     number, n = lines["input"], len(inputs.detectors)
     if len(other := number[(number < 0) | (number >= n)]):

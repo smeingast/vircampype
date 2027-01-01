@@ -6,6 +6,7 @@ import shutil
 import tempfile
 import unittest
 from dataclasses import replace
+from unittest import mock
 
 import numpy as np
 from astropy.io import fits
@@ -613,13 +614,47 @@ class TestClipLog(Files):
                 else:
                     psfmix._check_sum(total, path, "log")
 
+    def test_sum_of_the_stored_weights(self):
+        """The sum is that of the weights as they are in the file: weights far below a
+        step of the integers are one step there. Rows 100-109 have only exposure 2."""
+        s = self.inputs.detectors[2]
+        with fits.open(s.path_weight, mode="update") as f:
+            f[s.hdu].data[97:107, :30] = 1e-7
+        self.coadd()
+        with self.assertRaisesRegex(PipelineValueError, "do not add up"):
+            self.write()
+
+    def test_detector_outside_of_the_tile(self):
+        """As in a mosaic of a fixed region: it is kept, and is no part of the sum."""
+        first, second, third = self.inputs.detectors
+        for path in (third.path, third.path_weight, third.path_satmap):
+            with fits.open(path, mode="update") as f:
+                f[third.hdu].header["CRPIX1"] = 90 - 250
+        self.inputs = replace(
+            self.inputs, detectors=(first, second, replace(third, x0=250))
+        )
+        self.coadd((0, 1, 1))
+        self.write()
+        kept = read_mix(self.mix, self.tile).detectors
+        self.assertEqual([s.x0 for s in kept], [first.x0, second.x0, 250])
+
     def test_missing_or_damaged(self):
         with open(self.cliplog, "w") as f:
             f.write("0 1 1 3.5\n0 2\n")
         with self.assertRaisesRegex(
-            PipelineValueError, "T.clip.log: damaged: .*: delete the clip log and reset"
+            PipelineValueError,
+            "T.clip.log: damaged or not readable: .*: delete the clip log and reset",
         ):
             self.write()
+        for error in (OverflowError("too large"), PermissionError("denied")):
+            with (
+                self.subTest(error=error),
+                mock.patch("numpy.loadtxt", side_effect=error),
+                self.assertRaisesRegex(
+                    PipelineValueError, "T.clip.log: damaged or not .*: delete the clip"
+                ),
+            ):
+                self.write()
         os.remove(self.cliplog)
         with self.assertRaisesRegex(
             PipelineFileNotFoundError, "T.clip.log: no clip log .* from 'tile'"

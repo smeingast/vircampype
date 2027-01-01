@@ -474,6 +474,8 @@ def _paste(
     for s in detectors:
         ya, yb = max(s.y0, 0), min(s.y0 + s.shape[0], shape[0])
         xa, xb = max(s.x0, 0), min(s.x0 + s.shape[1], shape[1])
+        if ya >= yb or xa >= xb:  # outside of the tile
+            continue
         part = np.s_[ya - s.y0 : yb - s.y0, xa - s.x0 : xb - s.x0]
         paths = (s.path, s.path_weight, s.path_satmap)
         i, w, n = (read_pixels(path, s.hdu, part) for path in paths)

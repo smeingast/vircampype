@@ -239,11 +239,12 @@ def write_mix(
         weight = read_pixels(s.path_weight, s.hdu)
         clip_log.reject(weight, s, s.x0, s.y0)
         hdu = _pack_weight(weight, f"{s.path_weight}[{s.hdu}]")
-        # as it is in the file
+        # as it is in the file; a detector can lie outside of the tile
         ya, yb = max(s.y0, 0), min(s.y0 + s.shape[0], inputs.shape[0])
         xa, xb = max(s.x0, 0), min(s.x0 + s.shape[1], inputs.shape[1])
-        part = np.s_[ya - s.y0 : yb - s.y0, xa - s.x0 : xb - s.x0]
-        total[ya:yb, xa:xb] += hdu.data[part] * np.float32(hdu.header["BSCALE"])
+        if ya < yb and xa < xb:
+            part = np.s_[ya - s.y0 : yb - s.y0, xa - s.x0 : xb - s.x0]
+            total[ya:yb, xa:xb] += hdu.data[part] * np.float32(hdu.header["BSCALE"])
         with named_errors(f"{s.path}[{s.hdu}]"):
             header = fits.getheader(s.path, s.hdu)
             for card in (*WCS_CARDS, "SATURATE", "GAIN"):
