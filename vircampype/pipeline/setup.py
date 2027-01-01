@@ -554,6 +554,9 @@ class Setup:
         self.path_coadd = f"{self.folders['tile']}{self.name}.fits"
         self.path_coadd_header = self.path_coadd.replace(".fits", ".ahead")
         self.path_coadd_weight = self.path_coadd.replace(".fits", ".weight.fits")
+        # Pixels that SWarp rejected in the coadd of the tile, by input exposure and
+        # detector: a run file, it is deleted together with the resampled exposures
+        self.path_coadd_cliplog = f"{self.folders['resampled']}{self.name}.clip.log"
         # Detection background of the tile (durable) and the temporary detection
         # image and RMS map of its dual-image SExtractor runs (tools/detection.py)
         self.path_coadd_background = self.path_coadd.replace(

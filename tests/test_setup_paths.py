@@ -298,6 +298,10 @@ class TestDeprecatedKeys(unittest.TestCase):
         self.assertEqual(setup.path_coadd_sources, f"{tile}TestSetup.sources.fits")
         self.assertEqual(setup.path_coadd_weight, f"{tile}TestSetup.weight.fits")
         self.assertEqual(
+            setup.path_coadd_cliplog,
+            f"{setup.folders['resampled']}TestSetup.clip.log",
+        )
+        self.assertEqual(
             setup.path_coadd_background, f"{tile}TestSetup.background.fits"
         )
         temp = setup.folders["temp"]

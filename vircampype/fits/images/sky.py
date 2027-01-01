@@ -2859,6 +2859,13 @@ class SkyImagesResampled(SkyImagesProcessed):
             for i in range(self.n_files)
         ]
 
+    @property
+    def paths_tile_inputs(self) -> list[str]:
+        """The exposures of the tile in the order of the input list of SWarp. The PSF of
+        the tile uses this list, too: its exposure k is file k, and the inputs in the clip
+        log are the detectors of these files, counted through."""
+        return self.paths_full
+
     def build_saturation_maps(self):
         """0/1 saturation map of every resampled pawprint (``tools/satmap.py``)."""
         from vircampype.tools.satmap import (
@@ -3512,7 +3519,8 @@ class SkyImagesResampled(SkyImagesProcessed):
     #     kind="okblue", end="\n")
 
     def build_tile(self):
-        """Coadd all resampled pawprints into a single deep tile via SWarp."""
+        """Coadd all resampled pawprints into a single deep tile via SWarp, and keep the
+        list of the pixels that it rejects (``Setup.path_coadd_cliplog``)."""
         # Fetch log
         log = logging.getLogger(__name__)
 
@@ -3526,10 +3534,11 @@ class SkyImagesResampled(SkyImagesProcessed):
         tstart = time.time()
         log.info(f"Creating tile with {len(self)} images")
 
-        # Run Swarp (the weight is moved first, so a tile image implies its weight)
+        # Run Swarp (weight and clip log are moved first, so a tile image implies both)
         if not (
             check_file_exists(file_path=self.setup.path_coadd, silent=self.setup.silent)
             and os.path.isfile(self.setup.path_coadd_weight)
+            and os.path.isfile(self.setup.path_coadd_cliplog)
             and not self.setup.overwrite
         ):
             # Load Swarp setup
@@ -3550,6 +3559,11 @@ class SkyImagesResampled(SkyImagesProcessed):
                 suffix=".fits",
                 base_dir=self.setup.local_cache_dir,
             )
+            path_cliplog_tmp = make_path_system_tempfile(
+                prefix="swarp_clip_",
+                suffix=".log",
+                base_dir=self.setup.local_cache_dir,
+            )
             path_coadd_tmp_hdr = path_coadd_tmp.replace(".fits", ".ahead")
 
             # Copy coadd header to temp location
@@ -3559,6 +3573,8 @@ class SkyImagesResampled(SkyImagesProcessed):
                 path_yml=sws.preset_coadd,
                 imageout_name=path_coadd_tmp,
                 weightout_name=path_weight_tmp,
+                clip_writelog="Y",
+                clip_logname=path_cliplog_tmp,
                 fscale_keyword="FSCLTILE",
                 gain_keyword=self.setup.keywords.gain,
                 satlev_keyword=self.setup.keywords.saturate,
@@ -3573,7 +3589,7 @@ class SkyImagesResampled(SkyImagesProcessed):
             # Write all full paths into a text file in the temp folder
             path_list = f"{self.setup.folders['temp']}swarp_input_files.txt"
             with open(path_list, "w") as f:
-                for item in self.paths_full:
+                for item in self.paths_tile_inputs:
                     f.write(f"{item}\n")
 
             # Construct commands for swarping
@@ -3609,6 +3625,11 @@ class SkyImagesResampled(SkyImagesProcessed):
                         f"stderr: {stderr}",
                         logger=log,
                     )
+            if not os.path.isfile(path_cliplog_tmp):
+                raise PipelineError(
+                    f"SWarp wrote no clip log {path_cliplog_tmp}. stderr: {stderr}",
+                    logger=log,
+                )
 
             # Remove temporary file list
             try:
@@ -3715,12 +3736,13 @@ class SkyImagesResampled(SkyImagesProcessed):
             remove_file(path_coadd_tmp)
             remove_file(path_weight_tmp)
 
-            # Old image out, then the new weight, then the new image: an interrupted
-            # replacement never leaves a resumable pair of old image and new weight;
+            # Old image out, then the new clip log and weight, then the new image: an
+            # interrupted replacement never leaves an old image with a new weight or log;
             # the setup record goes to qc/
             # (move_file: across filesystems rsync publishes via a temporary name)
             remove_file(self.setup.path_coadd)
             for src, dst in (
+                (path_cliplog_tmp, self.setup.path_coadd_cliplog),
                 (path_weight_out_tmp, self.setup.path_coadd_weight),
                 (path_image_out_tmp, self.setup.path_coadd),
             ):
