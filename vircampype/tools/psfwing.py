@@ -567,6 +567,7 @@ def measure_wings(
         with named_errors(own[0].path):
             found = _measure_profiles(replace(field, image=image, weight=weight))
         d = _drop_bad_stars(found, good)
+        del image, weight, good  # 2 GB for a tile, before the next exposure is read
         n_unsat = int((d["sample"] == 0).sum())
         if n_unsat == 0:
             raise PipelineValueError(
