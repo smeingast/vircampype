@@ -145,7 +145,7 @@ python vircampype/pipeline/worker.py --check-refresh /path/to/copy/<name> --setu
 
 The pipeline status records the major.minor version that wrote it. A run started with another minor version (e.g. 3.3 when running 3.5) does not resume and does not accept `--reset progress`; start it fresh with `--reset all`.
 
-`--refresh-photometry` updates a finished run after a change of `photometric_error_floor` or `psf_photometric_error_floor` without reprocessing. It recomputes the photometric header cards from the existing calibrated catalogs (only `PHOTZPER` may change), builds the source lists (`PHOTIERR`, `MAGERR`, `QFLG`), the zero-point and Gaia QC plots and the QC summary again, and seals the products again. `PROCSOFT`/`PROCCOMM` then name the version that ran the refresh, and the original values are kept in `ORIGSOFT`/`ORIGCOMM`. No pixel data are written. The intermediate catalogs must still be present, so pawprint products cannot be refreshed after `archive`. `--check-refresh` compares the result with the copy and exits with 1 on any deviation; it does not compare the PSF catalog.
+`--refresh-photometry` updates a finished run after a change of `photometric_error_floor` or `psf_photometric_error_floor` without reprocessing. It recomputes the photometric header cards from the existing calibrated catalogs (only `PHOTZPER` may change), builds the source lists (`PHOTIERR`, `MAGERR`, `QFLG`), the zero-point and Gaia QC plots, those of the PSF catalog and the QC summary again, and seals the products again. The PSF catalog gets its new `PHOTIERR`, `MAGERR` and `QFLG` without a new fit. `PROCSOFT`/`PROCCOMM` then name the version that ran the refresh, and the original values are kept in `ORIGSOFT`/`ORIGCOMM`. No pixel data are written. The intermediate catalogs must still be present, so pawprint products cannot be refreshed after `archive`. `--check-refresh` compares the result with the copy and exits with 1 on any deviation. In the PSF catalog `MAGERR` must follow from `SNR` and the new floor and `QFLG` from `MAGERR`, where X, H and E stay, and all else must be as before.
 
 ### 4. Cluster batch processing (optional)
 
@@ -196,7 +196,7 @@ Processes raw science frames through to final co-added products:
 15. **Completeness** — artificial star injection/recovery to measure detection completeness per sub-tile (optional, via `build_completeness`). Each finished sub-tile is checkpointed in the completeness `psf/` temp folder, so an interrupted run resumes with the remaining sub-tiles (identical results); the checkpoints are removed once the results are written. After a crash, make sure no worker processes of the old run are left before restarting
 16. **Source lists** — `<product>.sources.fits` (ESO SCIENCE.SRCTBL) for the tile, every stack and every pawprint product (optional tiers), from the catalog, statistics and classification of each; one table per data array (1 for the tile, 16 for stacks and pawprints). For the tile and the stacks, the source list is compared with Gaia in two QC plots in `qc/astrometry/`: `<name>.sources.fits_astr_refscatter.pdf` (catalog minus Gaia offsets) and `<name>.sources.fits_astr_pixerror1d.pdf` (the offsets as a function of pixel X and Y)
 17. **PSF photometry** — `<name>.psf.sources.fits`, a second catalog of the tile from fits of the point spread function (optional, via `build_psf_photometry`; see [PSF photometry of the tile](#psf-photometry-of-the-tile))
-18. **Finalization** — Phase 3 check (`sdpcheck`), then PRODCATG, associations and checksums on every product (tile, stacks and pawprints with their weights, exposure map and source lists)
+18. **Finalization** — Phase 3 check (`sdpcheck`), then PRODCATG, associations and checksums on every product (tile, stacks and pawprints with their weights, exposure map and source lists). The PSF catalog is sealed with them, without PRODCATG (see [PSF photometry of the tile](#psf-photometry-of-the-tile))
 
 ---
 
@@ -284,6 +284,7 @@ path_pype/
     │   ├── basic/                  # Basic-calibrated pawprint images
     │   ├── final/                  # Final-calibrated pawprint images
     │   ├── illumcorr/              # Illumination correction maps
+    │   ├── psf/                    # PSFEx models of the stacks (with build_stacks and build_psf_photometry)
     │   ├── resampled/              # Resampled pawprint images
     │   └── statistics/             # Statistics images (exptime, nimg, astrms, astrms_corr, mjd; WINVAR headers with sex_winpos_cap)
     ├── products/
@@ -359,6 +360,7 @@ A tile must have 1424 px or more in x and in y.
 | File | Content |
 |---|---|
 | `products/tile/<name>.psf.sources.fits` | the catalog, in the layout of an ESO source list |
+| `products/tile/<name>.psf.qc.fits` | what the QC plots need of the model and sky of the fit: map of the tile without sky and fitted sources in bins of 32 px, median image and radial profiles of stars. The full images are deleted after the fit |
 | `products/tile/<name>.psfmix.fits` | the PSF of the tile: PSF models, weights and positions of the stacks and the measured PSF wings of the stacks and the tile. Keep it: the catalog can then be made again without the stacks |
 | `qc/photometry/<name>.psf.phot.1D.pdf` | difference to 2MASS, as for SX |
 | `qc/photometry/<name>.psf.compare.pdf` | difference to the SX magnitudes, and the tile without sky and fitted sources |
@@ -373,7 +375,14 @@ A tile must have 1424 px or more in x and in y.
 Clean sources are those with `QFLG` A, B or C. The other plots use all rows with a measurement (`QFLG` not X).
 
 With `build_stacks: true` the PSF is made anew from the stacks of the run, without it the `psfmix` file of an earlier
-run is used; it must belong to the tile. `archive` keeps both files uncompressed.
+run is used; it must belong to the tile. `archive` keeps uncompressed all that is needed to make the catalog and its plots
+again from that file: the three FITS files above, the tile with its weight, its detection background, saturation map and
+maps of epoch, exposure time and number of exposures (`.mjd.eff`, `.exptime`, `.nimg`), and the source list.
+
+The steps `psf_photometry_tile` (fit and catalog) and `qc_psf_photometry_tile` (plots) have their own status flags. The
+inputs of the catalog are read and checked before the fit, and the plots are made from files, so a plot that fails can be
+made again without a fit. A resumed run stops at its start if a finished catalog is missing, has other columns, or is of
+another tile, PSF (`PSFMIXID`) or version of the error model (`PSFERRV`).
 
 **PSF models.** PSFEx makes one model per detector and stack from unsaturated stars; at least 50 are needed. In sharp
 images (FWHM up to 2.3 px) PSFEx leaves rings around the core. The median difference between the bright stars and the model
@@ -419,12 +428,16 @@ inside 3.5 px), and `BACKSIG` the noise of a sky pixel in the header of the tile
 not X.
 
 **Cards.** The catalog has the cards of its own photometry: zero point (`PSFZP`, `PSFZPERR`, `PSFNZP`), the 2MASS magnitudes
-used for it (`REFMAGLO`, `REFMAGHI`), and the error model with its version (`PSFERRV`), the scale of the flux
+used for it (`REFMAGLO`, `REFMAGHI`), the limiting magnitude (`PSFMAG5`), and the error model with its version (`PSFERRV`), the scale of the flux
 errors (`PSFFSCAL`), the photometric floor (`PHOTIERR`), the scale of the position errors (`PSFPSCAL`) with its number
 of Gaia stars (`PSFNPSCL`), and the astrometric floor in RA and Dec (`ASTRFLRA`, `ASTRFLDE`, in mas) with its correlation
 (`ASTRFLCO`), number of Gaia stars (`ASTRFLN`) and origin (`ASTRFSRC`: `GAIA`, or `DEFAULT` for too few stars).
+`PSFMAG5` is the Vega magnitude at which an isolated star has S/N 5, as the average over the tile: the median of
+`MAG + 2.5 log10(SNR / 5)` of the isolated stars with S/N of 5 to 20. It is not the completeness limit, and not the
+`ABMAGLIM` (AB, SExtractor) of the tile.
 The cards `PHOTZP`, `PHOTZPER`, `ABMAGLIM` and `ABMAGSAT` of the tile belong to the SExtractor photometry and are not in
-this catalog.
+this catalog. An ESO source list (`PRODCATG` SCIENCE.SRCTBL) must have them, with the values of the image, so this
+catalog has no `PRODCATG`. All else is as for the products: `DATE`, `PROCSOFT`, `PROCCOMM` and checksums.
 
 **Sizes.** `FWHM` and `ELLIPTICITY` come from second moments on 19 x 19 px, after sky and the other fitted sources
 are subtracted. The weight W is a circular Gaussian 1.5 times as wide as the PSF of the tile; it is taken out of the moments
@@ -454,7 +467,8 @@ fitted sources, and linear between the centers of the blocks. So it follows the 
 it differs from that of the rest of the tile (the threshold of the detection has one scale for the whole tile,
 `PSFKSIG`). `SNR` is the flux over its error; the error is multiplied by `PSFFSCAL`, a factor from repeated observations.
 `MAGERR` is `sqrt((1.0857 / SNR)^2 + floor^2)` with `psf_photometric_error_floor`; `--refresh-photometry` updates
-it together with `QFLG`. It is a repeat error: it describes the scatter between observations of the same field. Factor and
+it together with `QFLG`, from the columns of the file. Another floor and back gives the same data, cards and values; only
+`DATE`, the checksums and, with another version of vircampype, the software cards are new. It is a repeat error: it describes the scatter between observations of the same field. Factor and
 floor (0.014 mag) were measured in H, on isolated stars in two tiles of the same field. The scatter of such stars agrees with
 `MAGERR` to 3 % from 12 to 19 mag. Two limits: at the edge of a tile, where few exposures overlap, the scatter of bright stars
 is larger, and for J and Ks there were no repeated tiles. They use the factor of H, and as floor the 0.01 mag of the

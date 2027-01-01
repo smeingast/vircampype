@@ -1735,8 +1735,8 @@ class Pipeline:
         are sealed again
         (PROCSOFT/PROCCOMM of this version, the original ones kept in
         ORIGSOFT/ORIGCOMM). The status, SExtractor, the calibrated tables,
-        completeness, statistics and classification are not touched, and no pixel data are written. Safe to run
-        again after an interruption.
+        completeness, statistics and classification are not touched, and no pixel data
+        are written. Safe to run again after an interruption.
 
         Raises
         ------
