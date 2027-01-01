@@ -30,6 +30,7 @@ from vircampype.tools.fitstools import (
 )
 from vircampype.tools.gaiatools import check_gaia_cards
 from vircampype.tools.messaging import print_end, print_stage_skip, print_start
+from vircampype.tools.satmap import saturation_map_path
 from vircampype.tools.systemtools import *
 
 
@@ -1932,12 +1933,16 @@ class Pipeline:
             f"Archive: {n_all - len(fits_files)} product files left uncompressed"
         )
         # Lossy compression would break the exact rebuild of the tile detection
-        # images (background), the WIN window cap (map) and the PSF catalog
+        # images (background), the WIN window cap (map) and the PSF catalog with its
+        # plots (its other inputs are products or no FITS images)
         keep = set()
         if self.setup.build_psf_photometry:
-            keep = {self._path_statistics_tile(m) for m in ("mjd.eff", "exptime")}
-            keep |= {self.setup.path_coadd_psfmix, self.setup.path_coadd_psf_sources}
-            keep = {os.path.realpath(p) for p in keep | {self.setup.path_coadd_sources}}
+            modes = ("mjd.eff", "exptime", "nimg")
+            keep = {self._path_statistics_tile(m) for m in modes}
+            keep |= {saturation_map_path(self.setup.path_coadd)}
+            keep |= {self.setup.path_coadd_psfmix, self.setup.path_coadd_psf_qc}
+            keep |= {self.setup.path_coadd_psf_sources, self.setup.path_coadd_sources}
+            keep = {os.path.realpath(p) for p in keep}
         fits_files = [
             f
             for f in fits_files

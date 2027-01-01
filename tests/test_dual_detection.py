@@ -380,7 +380,8 @@ class TestPhotometryTileFlow(_TileCase):
     def test_archive_keeps_inputs_and_output_of_the_psf_photometry(self):
         """Only with the switch on; the archive of other runs stays as it was."""
         folder, name = self.setup.folders["tile"], self.setup.name
-        kinds = ("psfmix", "psf.sources", "sources", "mjd.eff", "exptime")
+        kinds = ("psfmix", "psf.sources", "sources", "mjd.eff", "exptime", "nimg")
+        kinds += ("satmap", "psf.qc")
         psf = [os.path.join(folder, f"{name}.{k}.fits") for k in kinds]
         other = os.path.join(folder, "other.sources.fits")
         for path in (*psf, other):

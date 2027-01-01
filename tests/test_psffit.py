@@ -136,6 +136,7 @@ class SmallTile:
         build_background(*paths, self.path_background, fwhm_px=2.4, sigfac=1.0)
         cat = Table({"XWIN_IMAGE": self.x + 1, "YWIN_IMAGE": self.y + 1})
         cat["FLUX_MAX"] = (self.flux * 0.15).astype("f4")
+        cat["NUMBER"], cat["IMAFLAGS_ISO"] = np.arange(len(cat)) + 1, 0
         hdus = [fits.PrimaryHDU(), fits.BinTableHDU(), fits.BinTableHDU(cat)]
         fits.HDUList(hdus).writeto(self.inputs.path_catalog)
         self.tables = tables
