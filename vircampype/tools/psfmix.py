@@ -30,6 +30,7 @@ weight above 0 stays above 0. Every HDU has a checksum.
 """
 
 import hashlib
+import io
 import os
 import warnings
 from dataclasses import dataclass
@@ -167,6 +168,15 @@ def _pack_weight(weight: np.ndarray, where: str) -> fits.CompImageHDU:
     return hdu
 
 
+def _compressed(hdu: fits.CompImageHDU) -> fits.BinTableHDU:
+    """The table that is in a file for a compressed image. It takes a tenth of the memory
+    of the image; a tile has several hundred."""
+    file = io.BytesIO()
+    fits.HDUList([fits.PrimaryHDU(), hdu]).writeto(file)
+    file.seek(0)
+    return fits.open(file, disable_image_compression=True)[1]
+
+
 def _read_model(hdu: fits.BinTableHDU, where: str) -> tuple[fits.Header, np.ndarray]:
     with named_errors(where):
         if hdu.header["PSF_SAMP"] != SAMPLING:
@@ -243,7 +253,7 @@ def write_mix(
                 hdu.header[card] = header[card]
         hdu.header["EXPOSURE"], hdu.header["DETECTOR"] = s.exposure, s.detector
         hdu.name = f"WEIGHT_{key}"
-        weights.append(hdu)
+        weights.append(_compressed(hdu))
     if n_off > CLIP_OFF_MAX * len(lines):
         raise PipelineValueError(
             f"{path_cliplog}: {n_off} of {len(lines)} rejected pixels have no weight in "
