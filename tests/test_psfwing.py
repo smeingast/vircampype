@@ -141,7 +141,7 @@ class TestLoadWings(unittest.TestCase):
                 load_wings(tables, "T")
 
 
-class TestStackLaw(unittest.TestCase):
+class TestWingLaw(unittest.TestCase):
     def test_law_of_known_profiles(self):
         law, rng = Law(2.5, beta=2.0), np.random.default_rng(3)
         sample = np.repeat([0, 1, 2], [40, 12, 8])
@@ -154,7 +154,7 @@ class TestStackLaw(unittest.TestCase):
         n6 = np.full(sample.size, 113)
         d = dict(sample=sample, npix=np.where(sample > 0, 100, 0), profile=profile)
         d |= dict(mag=25 - 2.5 * np.log10(flux), f6=flux + n6 * sky, n6=n6)
-        s, found, c = psfwing._stack_law(d)
+        s, found, c = psfwing._wing_law(d)
         r = (RADII > 3.5) & (RADII < 90)
         np.testing.assert_allclose(s[r], law(RADII[r]), rtol=0.01)
         np.testing.assert_allclose(found, flux, rtol=0.01)
@@ -250,7 +250,7 @@ class TestSaturatedRecords(unittest.TestCase):
 
 
 class TestMeasureWings(unittest.TestCase):
-    """A tile, and a stack with another seeing in each of its two detectors."""
+    """A tile, and an exposure with another seeing in each of its two detectors."""
 
     @classmethod
     def setUpClass(cls):
@@ -269,7 +269,7 @@ class TestMeasureWings(unittest.TestCase):
         # the magnitudes must belong to the fluxes: the law starts from them
         flux = rng.uniform(1.5e5, 2.5e5, x.size)
         cls.flux = np.r_[flux, 10 ** (-0.4 * (cls.mag - 25))]
-        cls.tile_law, cls.stack_laws = Law(2.6), (Law(2.3), Law(3.2))
+        cls.tile_law, cls.detector_laws = Law(2.6), (Law(2.3), Law(3.2))
 
         path = os.path.join(cls.folder, "T{}")
         cls.path_tile = path.format(".fits")
@@ -300,10 +300,10 @@ class TestMeasureWings(unittest.TestCase):
         table.write(cls.path_2mass)
 
         half = NX // 2
-        images = [_render(law, cls.x, cls.y, cls.flux) for law in cls.stack_laws]
+        images = [_render(law, cls.x, cls.y, cls.flux) for law in cls.detector_laws]
         parts = [images[0][:, :half], images[1][:, half:]]
         maps = [(p > 0.95 * SATURATE).astype("u1") for p in parts]
-        cls.path_stack = path.format("_01.stack.fits")
+        cls.path_exposure = path.format("_01.resamp.fits")
         for data, suffix in (
             (parts, ".fits"),
             ([ones[:, :half]] * 2, ".weight.fits"),
@@ -314,9 +314,9 @@ class TestMeasureWings(unittest.TestCase):
                 h = _header(NX / 2 + 0.5 - k * half)
                 h["SATURATE"], h["GAIN"] = SATURATE, 40.0
                 hdul.append(fits.ImageHDU(d, h))
-            hdul.writeto(cls.path_stack.replace(".fits", suffix))
+            hdul.writeto(cls.path_exposure.replace(".fits", suffix))
         cls.inputs = psf_inputs(
-            cls.path_tile, [cls.path_stack], [saturation_map_path(cls.path_stack)]
+            cls.path_tile, [cls.path_exposure], [saturation_map_path(cls.path_exposure)]
         )
 
     def test_records_and_magnitudes(self):
@@ -440,43 +440,43 @@ class TestMeasureWings(unittest.TestCase):
         s[(RADII > 100) & (RADII < 120)] = -1e-9
         with (
             mock.patch.object(psfwing, "_measure_profiles"),
-            mock.patch.object(psfwing, "_stack_law", return_value=(s, None, None)),
+            mock.patch.object(psfwing, "_wing_law", return_value=(s, None, None)),
         ):
             law, radius = psfwing._tile_law(None)
         self.assertEqual(radius, 95)
         self.assertTrue(80 < law.r[-1] < radius)
 
-    def test_scales_and_laws_of_a_stack(self):
+    def test_scales_and_laws_of_an_exposure(self):
         hdus = measure_wings(self.inputs, self.path_2mass)
         self.assertEqual([h.name for h in hdus], ["SCALE", "TILE_LAW", "I_001"])
         wings, scale, tile_law = load_wings(hdus, "T")
         self.assertEqual(sorted(scale), [(1, 1), (1, 2)])
-        # flux in 6-30 px: about 0.3 in the tile, between the detectors in the stack
-        w = [law.flux(6, 30) for law in self.stack_laws]
+        # flux in 6-30 px: about 0.3 in the tile, between the detectors in the exposure
+        w = [law.flux(6, 30) for law in self.detector_laws]
         self.assertGreaterEqual(hdus[0].header["PSFWINGR"], 150)
         t, w_tile = hdus[0].data, hdus[0].header["W_TILE"]
         self.assertAlmostEqual(w_tile, self.tile_law.flux(6, 30), delta=0.003)
         self.assertTrue(w[0] < t["W_EXP"][0] < w[1])
         r = RADII[(RADII > 6) & (RADII < 30)]
-        self.assertTrue((wings[1](r) > self.stack_laws[0](r)).all())
-        self.assertTrue((wings[1](r) < self.stack_laws[1](r)).all())
+        self.assertTrue((wings[1](r) > self.detector_laws[0](r)).all())
+        self.assertTrue((wings[1](r) < self.detector_laws[1](r)).all())
         # difference between the detectors: light at 6.5-12 px
-        light = [law.flux(6.5, 12) for law in self.stack_laws]
+        light = [law.flux(6.5, 12) for law in self.detector_laws]
         dev = light[1] - light[0]
         self.assertAlmostEqual(t["DEV"][1] - t["DEV"][0], dev, delta=0.05 * dev)
         self.assertGreater(t["NSTARS"].min(), 15)
         g = (1 + w_tile) / (1 + t["W_EXP"] + t["DEV"])
         np.testing.assert_allclose([scale[1, 1], scale[1, 2]], g, rtol=1e-12)
-        # the measured law of the tile, not that of the stack
+        # the measured law of the tile, not that of the exposure
         r = RADII[(RADII > 4) & (RADII < 50)]
         np.testing.assert_allclose(tile_law(r), self.tile_law(r), rtol=0.012)
         # the outer halo is that of the tile
-        g_stack = (1 + w_tile) / (1 + t["W_EXP"][0])
+        g_exp = (1 + w_tile) / (1 + t["W_EXP"][0])
         r = np.array([35.0, 50.0, 70.0])
-        np.testing.assert_allclose(wings[1](r), self.tile_law(r) / g_stack, rtol=0.025)
+        np.testing.assert_allclose(wings[1](r), self.tile_law(r) / g_exp, rtol=0.025)
 
     def changed_file(self, suffix, change) -> str:
-        """Copy of a file of the tile or stack after ``change(hdul)``."""
+        """Copy of a file of the tile or exposure after ``change(hdul)``."""
         path = os.path.join(self.folder, "changed" + os.path.basename(suffix))
         with fits.open(suffix) as f:
             change(f)
@@ -489,13 +489,13 @@ class TestMeasureWings(unittest.TestCase):
                 h.data = np.ones_like(h.data)
 
         path = self.changed_file(
-            self.path_stack.replace(".fits", ".satmap.fits"), saturated
+            self.path_exposure.replace(".fits", ".satmap.fits"), saturated
         )
-        stacks = tuple(replace(s, path_satmap=path) for s in self.inputs.stacks)
+        detectors = tuple(replace(s, path_satmap=path) for s in self.inputs.detectors)
         with self.assertRaisesRegex(
-            PipelineValueError, "T_01.stack.fits: wing law: no unsaturated star"
+            PipelineValueError, "T_01.resamp.fits: wing law: no unsaturated star"
         ):
-            measure_wings(replace(self.inputs, stacks=stacks), self.path_2mass)
+            measure_wings(replace(self.inputs, detectors=detectors), self.path_2mass)
 
     def test_magnitudes_of_the_band_of_the_tile(self):
         """In Ks the stars are chosen by Kmag; their H is no use then."""
@@ -543,12 +543,12 @@ class TestMeasureWings(unittest.TestCase):
     def test_law_that_grows_outwards_names_the_file(self):
         s = 1e-3 * RADII**-3.0
         s = np.where(RADII > 27, 1e-3 * (27**-3.0) * (RADII / 27), s)
-        law = s, *psfwing._stack_law(self.profiles())[1:]
-        for calls, name in (([law], "T.fits"), ([mock.DEFAULT, law], "T_01.stack")):
+        law = s, *psfwing._wing_law(self.profiles())[1:]
+        for calls, name in (([law], "T.fits"), ([mock.DEFAULT, law], "T_01.resamp")):
             with (
                 self.subTest(name),
                 mock.patch.object(
-                    psfwing, "_stack_law", wraps=psfwing._stack_law, side_effect=calls
+                    psfwing, "_wing_law", wraps=psfwing._wing_law, side_effect=calls
                 ),
                 self.assertRaisesRegex(PipelineValueError, f"{name}.*: outer slope"),
             ):
@@ -564,11 +564,11 @@ class TestMeasureWings(unittest.TestCase):
             hdul[2].columns.del_col("ELLIPTICITY")
 
         catalog = self.changed_file(self.inputs.path_catalog, without)
-        bare = tuple(replace(s, path_satmap=None) for s in self.inputs.stacks)
+        bare = tuple(replace(s, path_satmap=None) for s in self.inputs.detectors)
         for changes, message in (
             ({"path_catalog": catalog}, "changedT.full.fits.tab: .*ELLIPTICITY"),
-            ({"stacks": ()}, "T.fits: no exposures"),
-            ({"stacks": bare}, "T.fits: no saturation maps"),
+            ({"detectors": ()}, "T.fits: no exposures"),
+            ({"detectors": bare}, "T.fits: no saturation maps"),
         ):
             with (
                 self.subTest(message),

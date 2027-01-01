@@ -308,7 +308,7 @@ class TestArchive(ProductCase):
         self.assertTrue(os.path.exists(f"{other}.fz"))
 
         mix = psfmix.read_mix(setup.path_coadd_psfmix, setup.path_coadd)
-        inputs = psf_inputs(setup.path_coadd, stacks=mix.stacks)
+        inputs = psf_inputs(setup.path_coadd, detectors=mix.detectors)
         psffit.TileFit(inputs, setup.path_coadd_background, mix, n_workers=1)
         mjd, exptime = psffit._epochs(setup.path_coadd, [280.0], [-37.0])
         self.assertEqual((mjd[0], exptime[0]), (58000.5, 60))

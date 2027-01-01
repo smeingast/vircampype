@@ -53,8 +53,8 @@ from vircampype.tools.psfinputs import (
 from vircampype.tools.psfmix import (
     STAMP_MAX,
     TAPER,
+    MixedPSF,
     PsfMix,
-    StackPSF,
     check_mix,
     read_mix,
 )
@@ -273,10 +273,10 @@ def read_window(b: Block) -> Window:
     )
 
 
-def window_psf(b: Block, win: Window) -> StackPSF:
+def window_psf(b: Block, win: Window) -> MixedPSF:
     """PSF of a window; stops if it is not normalized or if the weights of the exposures
     do not add up to the weight of the tile, i.e. they are not those of the tile."""
-    psf = StackPSF(_MIX[0], b.x0, b.y0, SIZE, win.where)
+    psf = MixedPSF(_MIX[0], b.x0, b.y0, SIZE, win.where)
     center = psf.nearest[:, SIZE // 2, SIZE // 2]  # or the nearest pixel with data
     stamp = psf(*center, stampsz=STAMP_BRIGHT)
     g = np.arange(STAMP_BRIGHT) - STAMP_BRIGHT // 2
@@ -321,7 +321,7 @@ def _inside(blank: np.ndarray) -> np.ndarray:
     return out
 
 
-def _significance(image: np.ndarray, w: np.ndarray, psf: StackPSF) -> np.ndarray:
+def _significance(image: np.ndarray, w: np.ndarray, psf: MixedPSF) -> np.ndarray:
     """Flux over its error of a star at every pixel, for the PSF of the window."""
     stamp = psf.detection(SIZE // 2, SIZE // 2, deriv=False, stampsz=59)
     return cb.significance_image([image], [np.zeros_like(image)], [w], [stamp], sz=59)[
@@ -361,7 +361,7 @@ def _residual_width(
     w: np.ndarray,
     x: np.ndarray,
     y: np.ndarray,
-    psf: StackPSF,
+    psf: MixedPSF,
     core: tuple[slice, slice],
 ) -> float | None:
     """``_lower_width`` of the significance image of the residual of the fit in the core
@@ -427,7 +427,7 @@ def _fit_errors(
     flux: np.ndarray,
     sizes: np.ndarray,
     w: np.ndarray,
-    psf: StackPSF,
+    psf: MixedPSF,
 ) -> dict[str, np.ndarray]:
     """
     Errors of sources from the pixels of their fit stamps, for the noise 1 / w.
@@ -446,7 +446,7 @@ def _fit_errors(
         Sizes of the stamps (px).
     w : ndarray
         1 / noise of the window, 0 on masked pixels.
-    psf : StackPSF
+    psf : MixedPSF
         PSF of the window.
 
     Returns
@@ -558,7 +558,7 @@ def source_shapes(
 
 
 def _fitted_shapes(
-    residual: np.ndarray, good: np.ndarray, x, y, flux, psf: StackPSF
+    residual: np.ndarray, good: np.ndarray, x, y, flux, psf: MixedPSF
 ) -> tuple[np.ndarray, np.ndarray]:
     """``source_shapes`` of fitted sources: the source is put back on the residual image
     of the window."""
@@ -581,7 +581,7 @@ def _fitted_shapes(
 
 
 def _catalog(
-    b: Block, win: Window, stars: np.ndarray, sizes: np.ndarray, w, psf: StackPSF
+    b: Block, win: Window, stars: np.ndarray, sizes: np.ndarray, w, psf: MixedPSF
 ) -> Table:
     """Table of the sources of a window. x and y of crowdsource are swapped here."""
     cx, cy = stars["x"], stars["y"]
@@ -626,7 +626,7 @@ def keep_output() -> Iterator[None]:
 
 @keep_output()
 def fit_window(
-    b: Block, win: Window, psf: StackPSF, k_sigma: float
+    b: Block, win: Window, psf: MixedPSF, k_sigma: float
 ) -> tuple[Table, np.ndarray, np.ndarray, dict[str, int]]:
     """(sources, model, sky, numbers for the log) of a whole window."""
     w = win.isig(k_sigma)

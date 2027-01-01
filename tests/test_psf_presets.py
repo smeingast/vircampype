@@ -1,4 +1,4 @@
-"""Presets of the 4.0 PSF photometry: PSF star detection on stacks, stack PSF models."""
+"""Presets of the 4.0 PSF photometry: PSF star detection and PSF models of the exposures."""
 
 import sys
 import tempfile
@@ -14,7 +14,9 @@ class TestPsfPresets(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
-        patcher = patch("vircampype.tools.astromatic.which", return_value=sys.executable)
+        patcher = patch(
+            "vircampype.tools.astromatic.which", return_value=sys.executable
+        )
         patcher.start()
         self.addCleanup(patcher.stop)
         self.setup = make_test_setup(self._tmp.name)
@@ -36,8 +38,8 @@ class TestPsfPresets(unittest.TestCase):
         self.assertNotIn("VIGNET(25,25)", params)  # cutouts are made in psfmodel
         self.assertIn("-DEBLEND_MINCONT 0.0001", yml2config(sxs.path_yml("psf_stars")))
 
-    def test_stack_psf(self):
-        cfg = read_yml(PSFExSetup(setup=self.setup).path_yml(preset="stack_psf"))
+    def test_exposure_psf(self):
+        cfg = read_yml(PSFExSetup(setup=self.setup).path_yml(preset="exposure_psf"))
         self.assertEqual(cfg["BASIS_TYPE"], "NONE")
         self.assertEqual(cfg["PSF_SAMPLING"], 0.5)
         self.assertEqual(cfg["PSF_SIZE"], "49,49")

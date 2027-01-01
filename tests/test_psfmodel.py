@@ -304,7 +304,7 @@ class TestPlots(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "s.png")
             with mock.patch("matplotlib.pyplot.close"):
-                pm.plot_stack_summary(infos, path)
+                pm.plot_psf_models(infos, path)
             figure = plt.gcf()
             self.addCleanup(plt.close, figure)
             self.assertGreater(os.path.getsize(path), 0)
@@ -316,16 +316,16 @@ class TestPlots(unittest.TestCase):
         self.assertEqual((accepted[7, 3], accepted[7, 4]), (77, 104))
 
 
-class TestSelectStack(unittest.TestCase):
-    """``_select_stack`` and ``_check_models`` on files as SExtractor and PSFEx write
+class TestSelectStars(unittest.TestCase):
+    """``_select_stars`` and ``_check_models`` on files as SExtractor and PSFEx write
     them."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.folder = tmp.name
-        image = os.path.join(self.folder, "T_01.stack.fits")
-        self.files = pm._stack_files(
+        image = os.path.join(self.folder, "T_01.resamp.fits")
+        self.files = pm._exposure_files(
             image, saturation_map_path(image), self.folder, self.folder
         )
         for key in ("image", "weight", "satmap", "background"):
@@ -339,14 +339,14 @@ class TestSelectStack(unittest.TestCase):
         fits.HDUList([fits.PrimaryHDU(), *hdus]).writeto(self.files["sex"])
 
     def test_selection(self):
-        (info,) = pm._select_stack(self.files)
+        (info,) = pm._select_stars(self.files)
         self.assertGreaterEqual(info["selected"], pm.MIN_STARS)
         with fits.open(self.files["stars"]) as hdul:
             self.assertEqual(hdul[2].data["VIGNET"].shape, (info["selected"], 25, 25))
 
     def fails(self, message):
         with self.assertRaisesRegex(PipelineValueError, message):
-            pm._select_stack(self.files)
+            pm._select_stars(self.files)
 
     def test_source_of_the_ldac_headers_is_named(self):
         with fits.open(self.files["sex"]) as hdul:
@@ -388,7 +388,7 @@ class TestSelectStack(unittest.TestCase):
         """Only what is wrong with a file is a pipeline error that names it."""
         hdu = model_hdu(np.stack([gaussian().astype("f4")] * 6))
         for name, run in (
-            ("select_psf_stars", lambda: pm._select_stack(self.files)),
+            ("select_psf_stars", lambda: pm._select_stars(self.files)),
             ("psf_fwhm", lambda: pm._check_model(hdu, "T", {"hdu": 1})),
             ("psf_ellipticity", lambda: pm._check_model(hdu, "T", {"hdu": 1})),
         ):
@@ -403,7 +403,7 @@ class TestSelectStack(unittest.TestCase):
 class TestFailedPrograms(unittest.TestCase):
     """A program that fails after it wrote readable files stops the step."""
 
-    setUp = TestSelectStack.setUp
+    setUp = TestSelectStars.setUp
 
     def run_step(self, end_sex: str, end_psfex: str) -> None:
         with tempfile.TemporaryDirectory() as d:
@@ -417,7 +417,7 @@ class TestFailedPrograms(unittest.TestCase):
             sex = f'[ -s "$input" ] && cp {self.files["sex"]} "$CATALOG_NAME"\n'
             sex += f'cp {self.files["background"]} "$CHECKIMAGE_NAME"\n{end_sex}'
             psfex = '[ -s "$input" ] || exit 9\n'
-            psfex += f'cp "{model}" "$PSF_DIR/T_01.stack.psf"\n{end_psfex}'
+            psfex += f'cp "{model}" "$PSF_DIR/T_01.resamp.psf"\n{end_psfex}'
             setup = make_test_setup(
                 d,
                 build_psf_photometry=True,
@@ -425,8 +425,8 @@ class TestFailedPrograms(unittest.TestCase):
                 bin_sex=program(d, "sex", sex),
                 bin_psfex=program(d, "psfex", psfex),
             )
-            image = os.path.join(d, "T_01.stack.fits")
-            pm.build_stack_psf_models([image], [saturation_map_path(image)], setup)
+            image = os.path.join(d, "T_01.resamp.fits")
+            pm.build_exposure_psf_models([image], [saturation_map_path(image)], setup)
 
     def test_step_stops(self):
         for ends, name, code in (
@@ -443,7 +443,7 @@ class TestFailedPrograms(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="one tile ") as d:
             setup = make_test_setup(d, build_psf_photometry=True)
             with self.assertRaisesRegex(PipelineValueError, "one tile .*no spaces"):
-                pm.build_stack_psf_models(
+                pm.build_exposure_psf_models(
                     [os.path.join(d, "T.fits")], ["m.fits"], setup
                 )
 
@@ -452,7 +452,7 @@ class TestQcPlots(unittest.TestCase):
     def test_only_with_qc_plots(self):
         """One figure of all exposures. The programs are replaced, SExtractor by one that
         leaves empty files."""
-        names = ("plot_stack_summary", "_correct_stack_models", "_select_stack")
+        names = ("plot_psf_models", "_correct_models", "_select_stars")
         for on in (True, False):
             with self.subTest(qc_plots=on), tempfile.TemporaryDirectory() as d:
                 setup = make_test_setup(
@@ -475,15 +475,15 @@ class TestQcPlots(unittest.TestCase):
                     pm, **dict.fromkeys(names, mock.DEFAULT)
                 ) as mocks:
                     stats = [[{"hdu": 1}], [{"hdu": 2}]]
-                    mocks["_select_stack"].side_effect = stats
-                    out = pm.build_stack_psf_models(images, satmaps, setup)
+                    mocks["_select_stars"].side_effect = stats
+                    out = pm.build_exposure_psf_models(images, satmaps, setup)
                 self.assertEqual(out, stats)
-                files = [c[0][0] for c in mocks["_select_stack"].call_args_list]
+                files = [c[0][0] for c in mocks["_select_stars"].call_args_list]
                 self.assertEqual([f["image"] for f in files], images)
                 self.assertEqual([f["satmap"] for f in files], satmaps)
                 path = f"{setup.folders['qc_psf']}{setup.name}.psf.models.png"
                 calls = [mock.call(stats, path)] if on else []
-                self.assertEqual(mocks["plot_stack_summary"].call_args_list, calls)
+                self.assertEqual(mocks["plot_psf_models"].call_args_list, calls)
 
     def test_missing_satmap(self):
         with tempfile.TemporaryDirectory() as d:
@@ -492,7 +492,7 @@ class TestQcPlots(unittest.TestCase):
             for path in (image, image.replace(".fits", ".weight.fits")):
                 open(path, "w").close()
             with self.assertRaisesRegex(PipelineFileNotFoundError, "none.fits not"):
-                pm.build_stack_psf_models([image], [f"{d}/none.fits"], setup)
+                pm.build_exposure_psf_models([image], [f"{d}/none.fits"], setup)
 
 
 class TestSetupSwitch(unittest.TestCase):
@@ -702,7 +702,7 @@ class TestEmpiricalResidualCorrection(unittest.TestCase):
     def _write(self, folder: str, planes: list[np.ndarray], hdr, cat) -> dict[str, str]:
         """Model file with one detector per entry of ``planes``, all with the same stars
         if ``cat`` is not a list."""
-        files = {k: os.path.join(folder, f"T_01.stack.{k}") for k in ("psf", "cat")}
+        files = {k: os.path.join(folder, f"T_01.resamp.{k}") for k in ("psf", "cat")}
         models, stars = [fits.PrimaryHDU()], [fits.PrimaryHDU()]
         cats = cat if isinstance(cat, list) else [cat] * len(planes)
         for p, c in zip(planes, cats, strict=True):
@@ -713,7 +713,7 @@ class TestEmpiricalResidualCorrection(unittest.TestCase):
         fits.HDUList(stars).writeto(files["cat"], overwrite=True)
         return {"model": files["psf"], "stars": files["cat"]}
 
-    def test_correct_stack_models(self):
+    def test_correct_models(self):
         """The second detector has a wide PSF, the third too few stars."""
         hdr, coeffs, _, cat = self._synthetic_psf_and_stars()
         wide = self._synthetic_psf_and_stars(sigma=1.27)[1]
@@ -722,13 +722,13 @@ class TestEmpiricalResidualCorrection(unittest.TestCase):
             files = self._write(d, [coeffs, wide, coeffs], hdr, stars)
             infos = [{"hdu": 1}, {"hdu": 2}, {"hdu": 3}]
             with self.assertLogs(pm.log) as logs:
-                pm._correct_stack_models(files, infos)
+                pm._correct_models(files, infos)
             self.assertRegex(
                 " ".join(logs.output),
                 r"psf\[2\]: .* not corrected: FWHM 3.*psf\[3\]: .*: 199 stars",
             )
             self.assertEqual(
-                sorted(os.listdir(d)), ["T_01.stack.cat", "T_01.stack.psf"]
+                sorted(os.listdir(d)), ["T_01.resamp.cat", "T_01.resamp.psf"]
             )
             expected = (pm.correct_psf_residuals(hdr, coeffs, cat)[0], wide, coeffs)
             with fits.open(files["model"]) as f:
@@ -754,10 +754,16 @@ class TestEmpiricalResidualCorrection(unittest.TestCase):
         )  # term xy: positive in the center, not in two corners
         no_cutouts = recfunctions.drop_fields(cat, "VIGNET")
         for name, second, cards, stars, message in (
-            ("NaN", nan, {}, cat, r"T_01.stack.psf\[2\]: .*not finite"),
-            ("corner", saddle, {}, cat, r"T_01.stack.psf\[2\]: .*not positive"),
-            ("few", coeffs, {"ACCEPTED": 49}, cat, r"T_01.stack.psf\[1\]: .* 49 stars"),
-            ("cutouts", coeffs, {}, no_cutouts, "^/.*T_01.stack.cat: .*VIGNET"),
+            ("NaN", nan, {}, cat, r"T_01.resamp.psf\[2\]: .*not finite"),
+            ("corner", saddle, {}, cat, r"T_01.resamp.psf\[2\]: .*not positive"),
+            (
+                "few",
+                coeffs,
+                {"ACCEPTED": 49},
+                cat,
+                r"T_01.resamp.psf\[1\]: .* 49 stars",
+            ),
+            ("cutouts", coeffs, {}, no_cutouts, "^/.*T_01.resamp.cat: .*VIGNET"),
         ):
             with self.subTest(name), tempfile.TemporaryDirectory() as d:
                 files = self._write(
@@ -766,7 +772,7 @@ class TestEmpiricalResidualCorrection(unittest.TestCase):
                 with open(files["model"], "rb") as f:
                     before = f.read()
                 with self.assertRaisesRegex(PipelineValueError, message):
-                    pm._correct_stack_models(files, [{"hdu": 1}, {"hdu": 2}])
+                    pm._correct_models(files, [{"hdu": 1}, {"hdu": 2}])
                 with open(files["model"], "rb") as f:
                     self.assertEqual(f.read(), before)
                 self.assertEqual(len(os.listdir(d)), 2)
@@ -778,13 +784,13 @@ class TestEmpiricalResidualCorrection(unittest.TestCase):
             for key in ("model", "stars"):
                 other = os.path.join(d, "none")
                 with self.assertRaisesRegex(PipelineFileNotFoundError, f"^{other}: "):
-                    pm._correct_stack_models({**files, key: other}, [{"hdu": 1}])
+                    pm._correct_models({**files, key: other}, [{"hdu": 1}])
             with self.assertRaisesRegex(PipelineValueError, "1 models for 2 detectors"):
-                pm._correct_stack_models(files, [{"hdu": 1}, {"hdu": 2}])
+                pm._correct_models(files, [{"hdu": 1}, {"hdu": 2}])
             with open(files["model"], "r+b") as f:
                 f.truncate(1000)
             with self.assertRaisesRegex(PipelineValueError, f"^{files['model']}: "):
-                pm._correct_stack_models(files, [{"hdu": 1}])
+                pm._correct_models(files, [{"hdu": 1}])
 
 
 if __name__ == "__main__":

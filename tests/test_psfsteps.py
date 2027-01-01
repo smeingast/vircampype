@@ -170,7 +170,7 @@ class TestPsfMix(StepCase):
         images = self.pipeline.resampled
         images.setup = self.setup
         build = Mock()
-        self.patch("psfmodel", build_stack_psf_models=build)
+        self.patch("psfmodel", build_exposure_psf_models=build)
         SkyImagesResampled.build_psf_models(images)
         build.assert_called_once_with(self.exposures, "m", self.setup)
 
@@ -246,7 +246,7 @@ class TestPsfCatalog(StepCase):
         path_ctab = self.path.replace(".fits", ".full.fits.ctab")
         inputs = calls.psf_inputs.return_value
         mix = calls.read_mix.return_value
-        calls.psf_inputs.assert_called_once_with(self.path, stacks=mix.stacks)
+        calls.psf_inputs.assert_called_once_with(self.path, detectors=mix.detectors)
         calls.TileFit.assert_called_once_with(
             inputs=inputs,
             path_background=setup.path_coadd_background,

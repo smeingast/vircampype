@@ -1,4 +1,4 @@
-"""Kept file and stack-mixed PSF of the tile PSF photometry (tools/psfmix.py)."""
+"""Kept file and mixed PSF of the tile PSF photometry (tools/psfmix.py)."""
 
 import io
 import os
@@ -12,16 +12,16 @@ from astropy.table import Table
 
 from vircampype.pipeline.errors import PipelineFileNotFoundError, PipelineValueError
 from vircampype.tools import psfmix
-from vircampype.tools.psfinputs import PsfInputs, stack_hdus
-from vircampype.tools.psfmix import StackPSF, check_mix, mix_id, read_mix, write_mix
+from vircampype.tools.psfinputs import PsfInputs, detector_hdus
+from vircampype.tools.psfmix import MixedPSF, check_mix, mix_id, read_mix, write_mix
 from vircampype.tools.satmap import saturation_map_path
 
 SHAPE = (190, 200)  # tile
 SIZE = 180  # window
 SIGMA = {(1, 1): 1.0, (1, 2): 1.1, (2, 1): 1.4}  # PSF by offset and detector (px)
 SCALE = {(1, 1): 1.01, (1, 2): 1.0, (2, 1): 0.97}
-# first tile column and row, shape: rows 100-109 have no stack in columns < 100,
-# stack 2 covers columns 100 and up
+# first tile column and row, shape: rows 100-109 have no exposure in columns < 100,
+# exposure 2 covers columns 100 and up
 PLACE = {
     (1, 1): (0, 0, (100, 200)),
     (1, 2): (-5, 110, (80, 205)),
@@ -86,7 +86,7 @@ def _wings() -> list[fits.BinTableHDU]:
 
 
 class Files(unittest.TestCase):
-    """Tile, two stacks (2 and 1 detectors) and their models on disk."""
+    """Tile, two exposures (2 and 1 detectors) and their models on disk."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -102,7 +102,7 @@ class Files(unittest.TestCase):
         paths = []
         for offset in (1, 2):
             keys = [k for k in PLACE if k[0] == offset]
-            paths.append(self.path(f"T_{offset:02d}.stack.fits"))
+            paths.append(self.path(f"T_{offset:02d}.resamp.fits"))
             for path, weight in (
                 (paths[-1], False),
                 (paths[-1].replace(".fits", ".weight.fits"), True),
@@ -115,9 +115,9 @@ class Files(unittest.TestCase):
                     hdul.append(fits.ImageHDU(data, h))
                 hdul.writeto(path)
             models = [fits.PrimaryHDU(), *(_model(SIGMA[k]) for k in keys)]
-            fits.HDUList(models).writeto(self.path(f"T_{offset:02d}.stack.psf"))
+            fits.HDUList(models).writeto(self.path(f"T_{offset:02d}.resamp.psf"))
         satmaps = [saturation_map_path(p) for p in paths]
-        stacks = stack_hdus(paths, header, "H", satmaps)
+        detectors = detector_hdus(paths, header, "H", satmaps)
         self.inputs = PsfInputs(
             band="H",
             path_tile=self.tile,
@@ -128,7 +128,7 @@ class Files(unittest.TestCase):
             saturate=3e3,
             gain=200.0,
             n_sources=0,
-            stacks=stacks,
+            detectors=detectors,
         )
         self.mix = self.path("T.psfmix.fits")
         self.cliplog = self.path("T.clip.log")
@@ -159,8 +159,10 @@ class TestKeptFile(Files):
         r = np.array([5.0, 50.0, 500.0])
         np.testing.assert_allclose(mix.wings[2](r), 4e-4 * (r / 6) ** -3)
         np.testing.assert_allclose(mix.tile_law(r), 3e-4 * (r / 6) ** -3)
-        self.assertEqual(len(mix.stacks), 3)
-        for s, old, (header, planes) in zip(mix.stacks, self.inputs.stacks, mix.models):
+        self.assertEqual(len(mix.detectors), 3)
+        for s, old, (header, planes) in zip(
+            mix.detectors, self.inputs.detectors, mix.models
+        ):
             key = (s.exposure, s.detector)
             for name in (
                 "exposure",
@@ -186,12 +188,14 @@ class TestKeptFile(Files):
             most = np.where(weight < step / 2, step, 0.501 * step)
             self.assertTrue((np.abs(kept - weight) <= most).all())
 
-    def test_order_of_the_stacks_does_not_matter(self):
+    def test_order_of_the_detectors_does_not_matter(self):
         self.write()
         first = mix_id(self.mix)
-        self.write(stacks=self.inputs.stacks[::-1])
+        self.write(detectors=self.inputs.detectors[::-1])
         self.assertEqual(mix_id(self.mix), first)
-        keys = [(s.exposure, s.detector) for s in read_mix(self.mix, self.tile).stacks]
+        keys = [
+            (s.exposure, s.detector) for s in read_mix(self.mix, self.tile).detectors
+        ]
         self.assertEqual(keys, sorted(keys))
 
     def test_content_that_is_not_complete(self):
@@ -256,7 +260,7 @@ class TestKeptFile(Files):
         self.assertEqual(mix_id(self.mix), first)
         self.write()
         self.assertEqual(mix_id(self.mix), first)
-        path = self.path("T_02.stack.weight.fits")
+        path = self.path("T_02.resamp.weight.fits")
         with fits.open(path, mode="update") as f:
             f[1].data *= 2  # same integers, only BSCALE differs
         self.write()
@@ -319,17 +323,17 @@ class TestKeptFile(Files):
 
     def test_names_of_the_exposures(self):
         """Exposure k is file k, also if its name does not fit into a card."""
-        path = self.inputs.stacks[-1].path
+        path = self.inputs.detectors[-1].path
         new = self.path("a" * 90 + ".fits")
         os.rename(path, new)
         os.rename(path.replace(".fits", ".psf"), new.replace(".fits", ".psf"))
-        stacks = [
-            replace(s, path=new) if s.path == path else s for s in self.inputs.stacks
+        detectors = [
+            replace(s, path=new) if s.path == path else s for s in self.inputs.detectors
         ]
-        self.write(stacks=tuple(stacks))
+        self.write(detectors=tuple(detectors))
         self.check()
         header = fits.getheader(self.mix)
-        self.assertEqual(header["EXP001"], "T_01.stack.fits")
+        self.assertEqual(header["EXP001"], "T_01.resamp.fits")
         self.assertEqual(header["EXP002"], os.path.basename(new))
         self.assertNotIn("EXP003", header)
 
@@ -367,16 +371,16 @@ class TestKeptFile(Files):
     def test_damaged_weight_is_named(self):
         """The weights are read window by window, long after the file was checked."""
         self.write()
-        stack = read_mix(self.mix, self.tile).stacks[0]
+        detector = read_mix(self.mix, self.tile).detectors[0]
         with fits.open(self.mix, disable_image_compression=True) as f:
-            where = f[stack.hdu].fileinfo()
+            where = f[detector.hdu].fileinfo()
         with open(self.mix, "r+b") as f:
             f.seek(where["datLoc"] + where["datSpan"] // 2)
             f.write(b"\xff" * 1000)
         with self.assertRaisesRegex(
-            PipelineValueError, rf"psfmix.fits\[{stack.hdu}\]: "
+            PipelineValueError, rf"psfmix.fits\[{detector.hdu}\]: "
         ):
-            psfmix._read_weight(stack, 0, 0, SIZE)
+            psfmix._read_weight(detector, 0, 0, SIZE)
 
     def test_file_of_another_tile(self):
         self.write()
@@ -412,7 +416,7 @@ class TestKeptFile(Files):
                 read_mix(self.mix, self.tile)
 
     def test_weights_that_cannot_be_kept(self):
-        path = self.path("T_02.stack.weight.fits")
+        path = self.path("T_02.resamp.weight.fits")
         self.write()
         before = mix_id(self.mix)
         for value, message in ((5.0, "16-bit"), (np.nan, "no weight above 0")):
@@ -427,7 +431,7 @@ class TestKeptFile(Files):
         self.assertFalse([n for n in os.listdir(self.folder) if n.startswith("tmp")])
 
     def test_models(self):
-        path = self.path("T_01.stack.psf")
+        path = self.path("T_01.resamp.psf")
         with fits.open(path, mode="update") as f:
             f[2].header["PSF_SAMP"] = 0.4
         with self.assertRaisesRegex(PipelineValueError, "psf: HDU 2: PSF_SAMP"):
@@ -458,7 +462,7 @@ class TestKeptFile(Files):
             self.write()
         os.remove(path)
         with self.assertRaisesRegex(
-            PipelineFileNotFoundError, "T_01.stack.psf: .*from 'psf_models_resampled'"
+            PipelineFileNotFoundError, "T_01.resamp.psf: .*from 'psf_models_resampled'"
         ):
             self.write()
 
@@ -471,7 +475,7 @@ class TestClipLog(Files):
         """Weights in the kept file by exposure and detector."""
         out = {}
         with fits.open(self.mix) as f:
-            for s in read_mix(self.mix, self.tile).stacks:
+            for s in read_mix(self.mix, self.tile).detectors:
                 out[s.exposure, s.detector] = np.array(f[s.hdu].data)
         return out
 
@@ -491,7 +495,7 @@ class TestClipLog(Files):
             step = 1e-2 * before[key].max()
             np.testing.assert_allclose(after[key][same], before[key][same], atol=step)
         # the mixture at the pixel is that of the other exposure
-        psf = StackPSF(read_mix(self.mix, self.tile), 10, 5, SIZE, "T")
+        psf = MixedPSF(read_mix(self.mix, self.tile), 10, 5, SIZE, "T")
         _, share = psf.mixture(np.array([75.0, 75.0]), np.array([141.0, 140.0]))
         self.assertEqual(psf.total[75, 140], 0)
         self.assertTrue((share[1][0] > 0) and (share[2][0] > 0))
@@ -552,17 +556,17 @@ class TestClipLog(Files):
         self.assertFalse(os.path.exists(self.mix))
 
 
-class TestStackPSF(Files):
+class TestMixedPSF(Files):
     def setUp(self):
         super().setUp()
         self.write()
         self.read = read_mix(self.mix, self.tile)
-        self.psf = StackPSF(self.read, 10, 5, SIZE, "T window")
+        self.psf = MixedPSF(self.read, 10, 5, SIZE, "T window")
 
     def expected(self, key, row, col, half=9) -> np.ndarray:
         """Stamp of one detector at a window position, core as an analytic Gaussian."""
         x0, y0, _ = PLACE[key]
-        # model at the source: linear mix of two Gaussians, 1-based stack column
+        # model at the source: linear mix of two Gaussians, 1-based detector column
         t = (round(col) + 10 - x0 + 1 + (col - round(col)) - 50) / 100
         g = np.arange(-half, half + 1)
         law = self.read.wings[key[0]]
@@ -592,7 +596,7 @@ class TestStackPSF(Files):
         self.assertAlmostEqual(flux, SCALE[1, 1], places=5)
 
     def test_mixture_by_weight(self):
-        row, col = 30.2, 130.4  # stacks 1 and 2
+        row, col = 30.2, 130.4  # exposures 1 and 2
         w = {k: self._weight_at(k, 30, 130) for k in ((1, 1), (2, 1))}
         total = sum(w.values())
         expected = sum(v / total * self.expected(k, row, col) for k, v in w.items())
@@ -609,14 +613,14 @@ class TestStackPSF(Files):
         x0, y0, _ = PLACE[key]
         return float(_weight(key)[row + 5 - y0, col + 10 - x0])
 
-    def test_position_without_stack_takes_the_nearest_mixture(self):
-        # window row 95 = tile row 100, columns below 90 are without a stack
+    def test_position_without_exposure_takes_the_nearest_mixture(self):
+        # window row 95 = tile row 100, columns below 90 are without an exposure
         self.assertEqual(self.psf.fallback(np.array([97.0]), np.array([30.0]))[0], 3)
         self.assertEqual(self.psf.fallback(np.array([94.0]), np.array([30.0]))[0], 0)
         near, gap = self.psf(94.0, 30.0, 19), self.psf(97.0, 30.0, 19)
         np.testing.assert_allclose(gap, near, atol=1e-6)
         with self.assertRaisesRegex(PipelineValueError, "no exposure at tile window"):
-            StackPSF(self.read, 10000, 0, SIZE, "T window")
+            MixedPSF(self.read, 10000, 0, SIZE, "T window")
 
     def test_arguments(self):
         for x, size, message in (
@@ -665,12 +669,12 @@ class TestStackPSF(Files):
 
     def test_replaced_file_is_read_anew(self):
         before = self.psf(30.0, 130.0, stampsz=19)
-        with fits.open(self.path("T_02.stack.weight.fits"), mode="update") as f:
+        with fits.open(self.path("T_02.resamp.weight.fits"), mode="update") as f:
             f[1].data *= 5
         self.write()
-        again = StackPSF(read_mix(self.mix, self.tile), 10, 5, SIZE, "T window")
+        again = MixedPSF(read_mix(self.mix, self.tile), 10, 5, SIZE, "T window")
         peak = again(30.0, 130.0, stampsz=19)[9, 9]
-        self.assertLess(peak, 0.95 * before[9, 9])  # more of the wide PSF of stack 2
+        self.assertLess(peak, 0.95 * before[9, 9])  # more of the wide PSF of exposure 2
 
 
 if __name__ == "__main__":

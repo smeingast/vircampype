@@ -70,7 +70,7 @@ class TestPsfInputs(unittest.TestCase):
             self.tile.replace(".fits", ".satmap.fits")
         )
         self._catalog(("NUMBER", "XWIN_IMAGE", "YWIN_IMAGE", "IMAFLAGS_ISO"))
-        self.stack = self._stack(1, [(50.5, 40.5), (10.5, 20.5)])
+        self.exposure = self._exposure(1, [(50.5, 40.5), (10.5, 20.5)])
 
     def _catalog(self, names):
         cols = [fits.Column(name=n, format="E", array=np.arange(3.0)) for n in names]
@@ -79,8 +79,8 @@ class TestPsfInputs(unittest.TestCase):
             [fits.PrimaryHDU(), fits.BinTableHDU(), fits.BinTableHDU.from_columns(cols)]
         ).writeto(path, overwrite=True)
 
-    def _stack(self, offset, crpixes, band="J", suffixes=None):
-        path = os.path.join(self.d, f"T_{offset:02d}.stack.fits")
+    def _exposure(self, offset, crpixes, band="J", suffixes=None):
+        path = os.path.join(self.d, f"T_{offset:02d}.resamp.fits")
         suffixes = suffixes or (".fits", ".weight.fits", ".satmap.fits")
         for suffix in suffixes:
             hdus = [fits.PrimaryHDU(header=fits.Header({"FILTER": band}))]
@@ -94,23 +94,23 @@ class TestPsfInputs(unittest.TestCase):
         return psf_inputs(self.tile, paths, [saturation_map_path(p) for p in paths])
 
     def test_inputs(self):
-        inp = self.inputs(self.stack)
+        inp = self.inputs(self.exposure)
         self.assertEqual((inp.band, inp.shape, inp.n_sources), ("J", (80, 100), 3))
         self.assertEqual((inp.saturate, inp.gain), (3000.0, 200.0))
-        self.assertEqual(len(inp.stacks), 2)
-        s = inp.stacks[1]
+        self.assertEqual(len(inp.detectors), 2)
+        s = inp.detectors[1]
         self.assertEqual((s.exposure, s.detector, s.hdu), (1, 2, 2))
         self.assertEqual((s.x0, s.y0, s.shape), (40, 20, (20, 30)))
         self.assertEqual((s.saturate, s.gain), (5000.0, 40.0))
-        self.assertTrue(s.path_satmap.endswith("T_01.stack.satmap.fits"))
+        self.assertTrue(s.path_satmap.endswith("T_01.resamp.satmap.fits"))
 
     def fails(self, message, error=PipelineValueError):
         with self.assertRaisesRegex(error, message):
-            self.inputs(self.stack)
+            self.inputs(self.exposure)
 
     def test_missing_file_is_named(self):
-        os.remove(self.stack.replace(".fits", ".weight.fits"))
-        self.fails("T_01.stack.weight.fits", PipelineFileNotFoundError)
+        os.remove(self.exposure.replace(".fits", ".weight.fits"))
+        self.fails("T_01.resamp.weight.fits", PipelineFileNotFoundError)
         os.remove(self.tile.replace(".fits", ".satmap.fits"))
         self.fails("T.satmap.fits", PipelineFileNotFoundError)
 
@@ -123,7 +123,7 @@ class TestPsfInputs(unittest.TestCase):
 
     def test_no_detectors_is_named(self):
         for suffix in (".satmap.fits", ".weight.fits", ".fits"):
-            path = self.stack.replace(".fits", suffix)
+            path = self.exposure.replace(".fits", suffix)
             fits.PrimaryHDU(header=fits.Header({"FILTER": "J"})).writeto(
                 path, overwrite=True
             )
@@ -131,25 +131,25 @@ class TestPsfInputs(unittest.TestCase):
                 self.fails(f"^{os.path.basename(path)}: no detector")
 
     def test_missing_card_is_named(self):
-        maps = self.stack.replace(".fits", ".satmap.fits")
+        maps = self.exposure.replace(".fits", ".satmap.fits")
         with fits.open(maps, mode="update") as hdul:
             hdul[2] = fits.ImageHDU()  # NAXIS = 0, no NAXIS1 and NAXIS2
-        self.fails(r"T_01.stack.fits satmap\[2\]: .*NAXIS2")
-        with fits.open(self.stack, mode="update") as hdul:
+        self.fails(r"T_01.resamp.fits satmap\[2\]: .*NAXIS2")
+        with fits.open(self.exposure, mode="update") as hdul:
             hdul[2].data = None
-        self.fails(r"T_01.stack.fits\[2\]: .*NAXIS2")
+        self.fails(r"T_01.resamp.fits\[2\]: .*NAXIS2")
         fits.PrimaryHDU(header=fits.Header({"FILTER": "J"})).writeto(
             self.tile, overwrite=True
         )
         self.fails("T.fits: .*NAXIS2")
 
     def test_unreadable_file_is_named(self):
-        tile, stack = (p.removesuffix(".fits") for p in (self.tile, self.stack))
+        tile, exposure = (p.removesuffix(".fits") for p in (self.tile, self.exposure))
         # damaged in the reverse order of reading: the newest one is found first
         for path in (
-            f"{stack}.satmap.fits",
-            f"{stack}.weight.fits",
-            f"{stack}.fits",
+            f"{exposure}.satmap.fits",
+            f"{exposure}.weight.fits",
+            f"{exposure}.fits",
             f"{tile}.full.fits.tab",
             f"{tile}.satmap.fits",
             f"{tile}.weight.fits",
@@ -163,17 +163,17 @@ class TestPsfInputs(unittest.TestCase):
     def test_fail_loud(self):
         self._catalog(("NUMBER", "XWIN_IMAGE", "YWIN_IMAGE"))
         with self.assertRaisesRegex(PipelineValueError, "IMAFLAGS_ISO"):
-            self.inputs(self.stack)
+            self.inputs(self.exposure)
         self._catalog(("NUMBER", "XWIN_IMAGE", "YWIN_IMAGE", "IMAFLAGS_ISO"))
         with self.assertRaisesRegex(PipelineValueError, "band"):
-            self.inputs(self._stack(2, [(1.5, 1.5)], band="H"))
+            self.inputs(self._exposure(2, [(1.5, 1.5)], band="H"))
         with self.assertRaisesRegex(PipelineValueError, "T_03"):  # non-integer offset
-            self.inputs(self._stack(3, [(1.25, 1.5)]))
+            self.inputs(self._exposure(3, [(1.25, 1.5)]))
         with self.assertRaisesRegex(PipelineValueError, "given twice"):
-            self.inputs(self.stack, self.stack)
-        stack = self._stack(4, [(1.5, 1.5)], suffixes=(".fits", ".weight.fits"))
-        with self.assertRaises(PipelineFileNotFoundError):  # no stack satmap
-            self.inputs(stack)
+            self.inputs(self.exposure, self.exposure)
+        exposure = self._exposure(4, [(1.5, 1.5)], suffixes=(".fits", ".weight.fits"))
+        with self.assertRaises(PipelineFileNotFoundError):  # no exposure satmap
+            self.inputs(exposure)
         with self.assertRaisesRegex(PipelineValueError, "no exposures"):
             self.inputs()
 
@@ -183,36 +183,36 @@ class TestPsfInputs(unittest.TestCase):
             weight, overwrite=True
         )
         with self.assertRaisesRegex(PipelineValueError, "T.fits weight"):
-            self.inputs(self.stack)
+            self.inputs(self.exposure)
         fits.PrimaryHDU(np.zeros((80, 100), "f4"), header=_header(51.5, 40.5)).writeto(
             weight, overwrite=True
         )
         with self.assertRaisesRegex(PipelineValueError, "T.fits weight"):
-            self.inputs(self.stack)
+            self.inputs(self.exposure)
         fits.PrimaryHDU(np.zeros((80, 100), "f4"), header=_header(50.5, 40.5)).writeto(
             weight, overwrite=True
         )
-        satmap = self.stack.replace(".fits", ".satmap.fits")
+        satmap = self.exposure.replace(".fits", ".satmap.fits")
         with fits.open(satmap, mode="update") as hdul:
             del hdul[2]
         with self.assertRaisesRegex(PipelineValueError, "satmap has another layout"):
-            self.inputs(self.stack)
-        stack = self._stack(5, [(1.5, 1.5)])
-        with fits.open(stack, mode="update") as hdul:
+            self.inputs(self.exposure)
+        exposure = self._exposure(5, [(1.5, 1.5)])
+        with fits.open(exposure, mode="update") as hdul:
             hdul[1].header["SATURATE"] = 0.0
         with self.assertRaisesRegex(
-            PipelineValueError, r"T_05.stack.fits\[1\]: SATURATE"
+            PipelineValueError, r"T_05.resamp.fits\[1\]: SATURATE"
         ):
-            self.inputs(stack)
-        with fits.open(stack, mode="update") as hdul:
+            self.inputs(exposure)
+        with fits.open(exposure, mode="update") as hdul:
             hdul[1].header["SATURATE"] = 5000.0
         maps = [os.path.join(self.d, f"map_{k}.fits") for k in (1, 2)]
-        for old, new in zip((stack, self.stack), maps):
+        for old, new in zip((exposure, self.exposure), maps):
             os.rename(old.replace(".fits", ".satmap.fits"), new)
         with self.assertRaises(PipelineFileNotFoundError):
-            self.inputs(stack, self.stack)
+            self.inputs(exposure, self.exposure)
         with self.assertRaisesRegex(PipelineValueError, "1 saturation maps for 2 exp"):
-            psf_inputs(self.tile, [stack, self.stack], maps[:1])
+            psf_inputs(self.tile, [exposure, self.exposure], maps[:1])
 
     def test_read_band(self):
         self.assertEqual(read_band(fits.Header({"FILTER": "Ks"}), "x"), "Ks")

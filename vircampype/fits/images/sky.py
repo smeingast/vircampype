@@ -2915,10 +2915,10 @@ class SkyImagesResampled(SkyImagesProcessed):
     def build_psf_models(self) -> None:
         """PSFEx model of every detector of every exposure of the tile (4.0 PSF photometry;
         see tools/psfmodel.py)."""
-        from vircampype.tools.psfmodel import build_stack_psf_models
+        from vircampype.tools.psfmodel import build_exposure_psf_models
 
         print_header(header="PAWPRINT PSF MODELS", silent=self.setup.silent, right=None)
-        build_stack_psf_models(
+        build_exposure_psf_models(
             self.paths_tile_inputs, self.paths_saturation_maps, self.setup
         )
 
@@ -4377,7 +4377,7 @@ class Tile(SkyImages):
         # All inputs are read and checked before the fit, which takes long
         mix, identity = read_mix(path_mix, path_tile), mix_id(path_mix)
         logging.getLogger(__name__).info(f"PSF from {path_mix}, ID {identity}")
-        inputs = psf_inputs(path_tile, stacks=mix.stacks)
+        inputs = psf_inputs(path_tile, detectors=mix.detectors)
         header = fits.getheader(path_tile)
         master = self.get_master_photometry()
         reference = psfrows.read_reference(master, inputs.band, path_ctab)
@@ -4457,7 +4457,7 @@ class Tile(SkyImages):
         print_header(header="TILE QC PSF PHOTOMETRY", silent=setup.silent, right=None)
         path_tile, path = self.paths_full[0], setup.path_coadd_psf_sources
         mix = read_mix(setup.path_coadd_psfmix, path_tile)
-        inputs = psf_inputs(path_tile, stacks=mix.stacks)
+        inputs = psf_inputs(path_tile, detectors=mix.detectors)
         header = fits.getheader(path_tile)
         reference = psfrows.read_reference(
             self.get_master_photometry(),

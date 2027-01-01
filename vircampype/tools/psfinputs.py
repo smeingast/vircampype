@@ -26,7 +26,7 @@ from vircampype.tools.wcstools import integer_wcs_offset
 __all__ = [
     "BANDS",
     "PsfInputs",
-    "StackHdu",
+    "DetectorHdu",
     "catalog_positions",
     "named_errors",
     "pixel_scale",
@@ -37,7 +37,7 @@ __all__ = [
     "read_pixels",
     "replacing",
     "same_grid",
-    "stack_hdus",
+    "detector_hdus",
 ]
 
 BANDS = ("J", "H", "Ks")
@@ -47,7 +47,7 @@ CATALOG_COLUMNS = ("NUMBER", "XWIN_IMAGE", "YWIN_IMAGE", "IMAFLAGS_ISO")
 
 
 @dataclass(frozen=True)
-class StackHdu:
+class DetectorHdu:
     """One detector of one exposure, placed on the tile grid."""
 
     path: str
@@ -76,12 +76,14 @@ class PsfInputs:
     saturate: float
     gain: float
     n_sources: int
-    stacks: tuple[StackHdu, ...]  # by exposure and detector, in whatever order given
+    detectors: tuple[DetectorHdu, ...]  # by exposure and detector, in any order given
 
     def __post_init__(self):
         # sums over the exposures depend on their order in the last digit
-        stacks = tuple(sorted(self.stacks, key=lambda s: (s.exposure, s.detector)))
-        object.__setattr__(self, "stacks", stacks)
+        detectors = tuple(
+            sorted(self.detectors, key=lambda s: (s.exposure, s.detector))
+        )
+        object.__setattr__(self, "detectors", detectors)
 
 
 @contextlib.contextmanager
@@ -192,7 +194,7 @@ def same_grid(reference: fits.Header, header: fits.Header, name: str) -> None:
         raise PipelineValueError(f"{name}: not on the grid of its image")
 
 
-def _stack_headers(path: str) -> list[fits.Header]:
+def _exposure_headers(path: str) -> list[fits.Header]:
     """Headers of an exposure or one of its maps, which must have detector extensions."""
     headers = read_headers(path)
     if len(headers) < 2:
@@ -200,36 +202,36 @@ def _stack_headers(path: str) -> list[fits.Header]:
     return headers
 
 
-def stack_hdus(
-    paths_stacks: Sequence[str],
+def detector_hdus(
+    paths_exposures: Sequence[str],
     tile_header: fits.Header,
     band: str,
     paths_satmaps: Sequence[str],
-) -> tuple[StackHdu, ...]:
+) -> tuple[DetectorHdu, ...]:
     """
     All detector extensions of the exposures (extension k = detector k) with their
     weights (``.weight.fits`` next to them) and saturation maps, placed on the tile grid.
     Exposure k is file k.
     """
-    if len(paths_satmaps) != len(paths_stacks):
+    if len(paths_satmaps) != len(paths_exposures):
         raise PipelineValueError(
-            f"{len(paths_satmaps)} saturation maps for {len(paths_stacks)} exposures"
+            f"{len(paths_satmaps)} saturation maps for {len(paths_exposures)} exposures"
         )
-    if len(set(paths_stacks)) != len(paths_stacks):
+    if len(set(paths_exposures)) != len(paths_exposures):
         raise PipelineValueError("an exposure is given twice")
     out = []
     for number, (path, path_satmap) in enumerate(
-        zip(paths_stacks, paths_satmaps), start=1
+        zip(paths_exposures, paths_satmaps), start=1
     ):
         name = os.path.basename(path)
         path_weight = _require(path.removesuffix(".fits") + ".weight.fits")
         _require(path_satmap)
-        primary, *headers = _stack_headers(_require(path))
+        primary, *headers = _exposure_headers(_require(path))
         if read_band(primary, name) != band:
             raise PipelineValueError(f"{name}: band differs from the tile ({band})")
         shapes = [_shape(h, f"{name}[{k}]") for k, h in enumerate(headers, start=1)]
         for path_other, kind in ((path_weight, "weight"), (path_satmap, "satmap")):
-            others = _stack_headers(path_other)[1:]
+            others = _exposure_headers(path_other)[1:]
             if len(others) != len(headers):
                 raise PipelineValueError(f"{name}: {kind} has another layout")
             for idx, (header, other) in enumerate(zip(headers, others), start=1):
@@ -238,7 +240,7 @@ def stack_hdus(
             label = f"{name}[{idx}]"
             x0, y0 = _offset(tile_header, header, label)
             out.append(
-                StackHdu(
+                DetectorHdu(
                     path=path,
                     hdu=idx,
                     path_weight=path_weight,
@@ -257,15 +259,15 @@ def stack_hdus(
 
 def psf_inputs(
     path_tile: str,
-    paths_stacks: Sequence[str] = (),
+    paths_exposures: Sequence[str] = (),
     paths_satmaps: Sequence[str] = (),
-    stacks: tuple[StackHdu, ...] | None = None,
+    detectors: tuple[DetectorHdu, ...] | None = None,
 ) -> PsfInputs:
     """
     Collect and check the inputs of one tile: ``<tile>.fits`` with ``.weight.fits``,
     ``.satmap.fits`` and ``.full.fits.tab`` next to it, and the exposures with their
-    saturation maps (see ``stack_hdus``). The catalog is the one before the calibration,
-    which sets bad values (e.g. a negative ellipticity) to NaN. ``stacks`` replaces the
+    saturation maps (see ``detector_hdus``). The catalog is the one before the calibration,
+    which sets bad values (e.g. a negative ellipticity) to NaN. ``detectors`` replaces the
     files of the exposures by an explicit list (that of the kept file).
     """
     name = os.path.basename(path_tile)
@@ -283,11 +285,11 @@ def psf_inputs(
     missing = [c for c in CATALOG_COLUMNS if c not in columns]
     if missing:
         raise PipelineValueError(f"{os.path.basename(path_catalog)}: no {missing}")
-    if stacks is not None and paths_stacks:
+    if detectors is not None and paths_exposures:
         raise PipelineValueError("Give either files of exposures or a list, not both")
-    if stacks is None:
-        stacks = stack_hdus(paths_stacks, header, band, paths_satmaps)
-    if not stacks:
+    if detectors is None:
+        detectors = detector_hdus(paths_exposures, header, band, paths_satmaps)
+    if not detectors:
         raise PipelineValueError(f"{name}: no exposures")
     return PsfInputs(
         band=band,
@@ -299,5 +301,5 @@ def psf_inputs(
         saturate=positive_card(header, "SATURATE", name),
         gain=positive_card(header, "GAIN", name),
         n_sources=n_sources,
-        stacks=stacks,
+        detectors=detectors,
     )

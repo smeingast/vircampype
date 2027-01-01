@@ -1,7 +1,7 @@
-# PSFEx models of the detector stacks (4.0 PSF photometry): pixel-sampled models at
+# PSFEx models of the detectors of the exposures (4.0 PSF photometry): pixel-sampled models at
 # half-pixel steps (BASIS_TYPE NONE; PIXEL varied the flux inside r<=6 px by up to
 # 3.5 % with sub-pixel position), stars pre-selected by vircampype (no autoselect).
-# No check plots, images or XML: PSFEx draws each stack extension as a full rectangle
+# No check plots, images or XML: PSFEx draws each extension as a full rectangle
 # (the extensions lie on the rotated tile grid) and ignores the focal plane, so
 # vircampype draws its own QC plots (tools/psfmodel.py).
 

@@ -3,7 +3,7 @@
 For every detector of every exposure: SExtractor (preset ``psf_stars``) finds the sources
 and the background, ``select_psf_stars`` picks unsaturated stars on the stellar FWHM
 locus, their 25 x 25 px cutouts (background subtracted, no pixel masked) replace the
-SExtractor VIGNET, and PSFEx (preset ``stack_psf``) builds one pixel model per detector
+SExtractor VIGNET, and PSFEx (preset ``exposure_psf``) builds one pixel model per detector
 (0.5 px sampling, PSFVAR degree 2). In sharp images these models ring around the core,
 which ``correct_psf_residuals`` removes with the residuals of the bright stars. One
 PSFEx file per exposure holds the 16 detector models, in the extension order of the
@@ -48,9 +48,9 @@ from vircampype.tools.systemtools import (
 
 __all__ = [
     "MIN_STARS",
-    "build_stack_psf_models",
+    "build_exposure_psf_models",
     "correct_psf_residuals",
-    "plot_stack_summary",
+    "plot_psf_models",
     "psf_cutouts",
     "psf_ellipticity",
     "psf_fwhm",
@@ -215,14 +215,14 @@ def _write_ldac(path: str, path_source: str, hdus: list) -> None:
             fout.write(block)
 
 
-def _stack_files(
-    path_stack: str, path_satmap: str, folder: str, cache: str
+def _exposure_files(
+    path_exposure: str, path_satmap: str, folder: str, cache: str
 ) -> dict[str, str]:
     """Inputs and outputs of one exposure."""
-    base = os.path.basename(path_stack).removesuffix(".fits")
+    base = os.path.basename(path_exposure).removesuffix(".fits")
     return dict(
-        image=path_stack,
-        weight=path_stack.removesuffix(".fits") + ".weight.fits",
+        image=path_exposure,
+        weight=path_exposure.removesuffix(".fits") + ".weight.fits",
         satmap=path_satmap,
         sex=os.path.join(cache, f"{base}.psf_stars.cat"),
         background=os.path.join(cache, f"{base}.psf_stars.back.fits"),
@@ -231,7 +231,7 @@ def _stack_files(
     )
 
 
-def _select_stack(files: dict[str, str]) -> list[dict]:
+def _select_stars(files: dict[str, str]) -> list[dict]:
     """Select the PSF stars of every detector of one exposure and write the PSFEx input
     catalog (LDAC, one extension pair per detector, plus a VIGNET column of cutouts)."""
     name = os.path.basename(files["image"])
@@ -308,7 +308,7 @@ def psf_model_at(
     terms 1, x, x^2, ..., y, xy, ..., with x = (x - POLZERO1) / POLSCAL1 and the same
     for y (PSFEx poly.c). PSFEx takes center and size of the box of the PSF stars for
     them; the few places outside of it are extrapolated. Only the XWIN_IMAGE/YWIN_IMAGE
-    context of stack_psf.yml.
+    context of exposure_psf.yml.
     Arrays of n positions give n stamps; one call for all of them is much faster, as
     reading the cards takes longer than the sum."""
     if (
@@ -368,7 +368,7 @@ def _reference_stamp(hdu: fits.BinTableHDU) -> np.ndarray:
     return np.asarray(hdu.data["PSF_MASK"][0][0], dtype=float)
 
 
-def plot_stack_summary(infos: list[list[dict]], path_plot: str) -> None:
+def plot_psf_models(infos: list[list[dict]], path_plot: str) -> None:
     """FWHM, ellipticity and accepted PSF stars of every model of a tile: detector by
     exposure, one panel each. ``infos``: per exposure the statistics of its detectors."""
     import matplotlib
@@ -478,7 +478,7 @@ def correct_psf_residuals(
     return out, ""
 
 
-def _correct_stack_models(files: dict[str, str], infos: list[dict]) -> None:
+def _correct_models(files: dict[str, str], infos: list[dict]) -> None:
     """Check the models of all detectors of an exposure, see ``_check_model``, and correct
     them, see ``correct_psf_residuals``. The file is replaced only if all are good. The
     log names the detectors that are not corrected."""
@@ -545,8 +545,8 @@ def _check_model(hdu: fits.BinTableHDU, label: str, info: dict) -> None:
     )
 
 
-def build_stack_psf_models(
-    paths_stacks: list[str], paths_satmaps: list[str], setup
+def build_exposure_psf_models(
+    paths_exposures: list[str], paths_satmaps: list[str], setup
 ) -> list[list[dict]]:
     """
     PSF models of all detectors of the exposures, with their saturation maps in the same
@@ -560,17 +560,17 @@ def build_stack_psf_models(
     cache = setup.local_cache_dir or setup.folders["temp"]
     for f in (folder, cache):
         make_folder(f)
-    stacks = [
-        _stack_files(p, m, folder, cache)
-        for p, m in zip(paths_stacks, paths_satmaps, strict=True)
+    exposures = [
+        _exposure_files(p, m, folder, cache)
+        for p, m in zip(paths_exposures, paths_satmaps, strict=True)
     ]
-    for path in (p for files in stacks for p in files.values()):
+    for path in (p for files in exposures for p in files.values()):
         if re.search(r"[^\w@%+:./~-]", path):  # they split it, even if it is in quotes
             raise PipelineValueError(
                 f"SExtractor and PSFEx cannot use the path '{path}': only letters, "
                 f"digits and @%+:._~- are possible, no spaces"
             )
-    for files in stacks:
+    for files in exposures:
         for key in ("image", "weight", "satmap"):
             if not os.path.isfile(files[key]):
                 raise PipelineFileNotFoundError(f"PSF models: {files[key]} not found")
@@ -593,7 +593,7 @@ def build_stack_psf_models(
         f"-STARNNW_NAME {sxs.default_nnw} -CATALOG_NAME {s['sex']} "
         f"-WEIGHT_IMAGE {s['weight']} -CHECKIMAGE_NAME {s['background']} "
         f"{sex_config}"
-        for s in stacks
+        for s in exposures
     ]
     run_commands_shell_parallel(
         cmds=cmds,
@@ -604,33 +604,33 @@ def build_stack_psf_models(
 
     # PSF stars per detector, then the SExtractor outputs are no longer needed
     stats = []
-    for files in stacks:
+    for files in exposures:
         for key in ("sex", "background"):
             if not os.path.isfile(files[key]):
                 raise PipelineFileNotFoundError(f"SExtractor wrote no {files[key]}")
-        stats.append(_select_stack(files))
+        stats.append(_select_stars(files))
         for key in ("sex", "background"):
             remove_file(files[key])
 
-    # PSFEx: one model per detector (no check plots, images or XML; see stack_psf.yml)
+    # PSFEx: one model per detector (no check plots, images or XML; see exposure_psf.yml)
     psx = PSFExSetup(setup=setup)
     psfex_config = yml2config(
-        path_yml=psx.path_yml(preset="stack_psf"), skip=["psf_dir", "homokernel_dir"]
+        path_yml=psx.path_yml(preset="exposure_psf"), skip=["psf_dir", "homokernel_dir"]
     )
     cmds = [
         f"{psx.bin} -c {psx.default_config} {files['stars']} "
         f"{psfex_config} -PSF_DIR {folder}"
-        for files in stacks
+        for files in exposures
     ]
     run_commands_shell_parallel(
         cmds=cmds, n_jobs=setup.n_jobs, label="PSF models", raise_on_error=True
     )
-    for files, infos in zip(stacks, stats):
-        _correct_stack_models(files, infos)
+    for files, infos in zip(exposures, stats):
+        _correct_models(files, infos)
         for info in infos:
             name = os.path.basename(files["image"])
             log.info(f"PSF model {name}[{info['hdu']}]: {info}")
     if setup.qc_plots:
         path_plot = f"{setup.folders['qc_psf']}{setup.name}.psf.models.png"
-        plot_stack_summary(stats, path_plot)
+        plot_psf_models(stats, path_plot)
     return stats

@@ -30,7 +30,7 @@ from vircampype.tools import psffit, psfmix
 from vircampype.tools.detection import build_background
 from vircampype.tools.miscellaneous import skycoord2visionsid
 from vircampype.tools.psffit import SIZE, TileFit, make_blocks, read_window, window_psf
-from vircampype.tools.psfinputs import PsfInputs, stack_hdus
+from vircampype.tools.psfinputs import PsfInputs, detector_hdus
 from vircampype.tools.psfmix import write_mix
 
 NOISE, SKY = 5.0, 20.0
@@ -50,7 +50,7 @@ def _send_half_a_result(path: str) -> None:
 
 
 class SmallTile:
-    """Files of a tile of one window (four blocks) with one stack of the same size. The
+    """Files of a tile of one window (four blocks) with one exposure of the same size. The
     PSF is a Gaussian (``fwhm`` in px, ``corr`` = xy / (sx sy)) with a power law wing;
     ``step`` (px) between the stars."""
 
@@ -74,10 +74,10 @@ class SmallTile:
         self.path_background = self.path("T.background.fits")
         paths = [self.path_tile, self.path("T.weight.fits"), self.path("T.satmap.fits")]
 
-        # stack and kept file
+        # exposure and kept file
         hdus = [fits.PrimaryHDU(header=header), fits.ImageHDU(weight, header)]
         for name in (".fits", ".weight.fits", ".satmap.fits"):
-            fits.HDUList(hdus).writeto(self.path(f"T_01.stack{name}"))
+            fits.HDUList(hdus).writeto(self.path(f"T_01.resamp{name}"))
         fits.writeto(paths[1], weight, header)
         for kind, value in (("mjd.eff", 58000.5), ("exptime", 60), ("nimg", 2)):
             data = np.full((SIZE, SIZE), value, "u2" if kind == "nimg" else "f8")
@@ -85,7 +85,7 @@ class SmallTile:
         blank = np.zeros((SIZE, SIZE), "f4")
         fits.writeto(self.path_tile, blank, header)
         fits.HDUList([fits.PrimaryHDU(), self._model()]).writeto(
-            self.path("T_01.stack.psf")
+            self.path("T_01.resamp.psf")
         )
         scale = Table(rows=[(1, 1, 1.0)], names=("EXPOSURE", "DETECTOR", "G"))
         r = np.geomspace(4, 300, 20)
@@ -101,11 +101,11 @@ class SmallTile:
             saturate=SATURATE,
             gain=100.0,
             n_sources=0,
-            stacks=stack_hdus(
-                [self.path("T_01.stack.fits")],
+            detectors=detector_hdus(
+                [self.path("T_01.resamp.fits")],
                 header,
                 "H",
-                [self.path("T_01.stack.satmap.fits")],
+                [self.path("T_01.resamp.satmap.fits")],
             ),
         )
         tables = [fits.BinTableHDU(t, name=n) for t, n in tables]
@@ -126,7 +126,7 @@ class SmallTile:
         self.flux = 10 ** rng.uniform(2.6, 4.8, self.x.size)  # S/N 20 to 3500
         image = rng.normal(SKY, NOISE, (SIZE + 400, SIZE + 400))
         mix = psfmix.read_mix(self.path_mix, self.path_tile)
-        psf = psfmix.StackPSF(mix, 0, 0, SIZE, "test")
+        psf = psfmix.MixedPSF(mix, 0, 0, SIZE, "test")
         stars = zip(np.r_[self.x, SATSTAR[0]], np.r_[self.y, SATSTAR[1]])
         for (x0, y0), f in zip(stars, np.r_[self.flux, 1e7]):
             i, j = round(y0) + 200, round(x0) + 200
@@ -155,14 +155,14 @@ class SmallTile:
         )
 
     def strip(self, x: float, y: float, flux: float) -> None:
-        """A star, and data only in the first 20 columns of tile and stack."""
+        """A star, and data only in the first 20 columns of tile and exposure."""
         mix = psfmix.read_mix(self.path_mix, self.path_tile)
-        stamp = psfmix.StackPSF(mix, 0, 0, SIZE, "test")(y, x, stampsz=59)
+        stamp = psfmix.MixedPSF(mix, 0, 0, SIZE, "test")(y, x, stampsz=59)
         i, j = round(y), round(x)
         with fits.open(self.path_tile, mode="update") as f:
             f[0].data[i - 29 : i + 30, : j + 30] += flux * stamp[:, 29 - j :]
             f[0].data[:, 20:] = np.nan
-        for name in ("T.weight", "T.satmap", "T_01.stack.weight"):
+        for name in ("T.weight", "T.satmap", "T_01.resamp.weight"):
             with fits.open(self.path(f"{name}.fits"), mode="update") as f:
                 f[-1].data[:, 20:] = 0
         psfmix._close_weights()
@@ -171,7 +171,7 @@ class SmallTile:
     def tilt(self, slope: float) -> None:
         """The sum of the PSF model changes with x as 1 + slope x."""
         hdus = [fits.PrimaryHDU(), self._model(slope)]
-        fits.HDUList(hdus).writeto(self.path("T_01.stack.psf"), overwrite=True)
+        fits.HDUList(hdus).writeto(self.path("T_01.resamp.psf"), overwrite=True)
 
     def _model(self, slope: float | None = None) -> fits.BinTableHDU:
         y, x = np.mgrid[-24:25, -24:25] / 2 / (self.fwhm / 2.355)
@@ -625,7 +625,7 @@ class TestTileFit(unittest.TestCase):
         self.assertEqual((found[0], found[-1]), (0.8, 1.0))
         self.assertEqual(psffit._noise_at(blocks[:1], {0: None}, x[:1], x[:1]), [1])
 
-    def star(self, win: psffit.Window, psf: psfmix.StackPSF) -> float:
+    def star(self, win: psffit.Window, psf: psfmix.MixedPSF) -> float:
         """Adds a star at x = 300.3, y = 600.2 to a window; returns its flux."""
         flux = 90 * NOISE * 3
         win.image[571:630, 271:330] += flux * psf(600.2, 300.3, stampsz=59)
@@ -1035,7 +1035,7 @@ class TestTileFit(unittest.TestCase):
         with self.assertRaisesRegex(PipelineValueError, "made with other pixels"):
             self.tile.fit()
 
-    def test_stacks_of_another_weight(self):
+    def test_exposures_of_another_weight(self):
         block = self.in_process().blocks[0]
         win = read_window(block)
         win.weight = win.weight * 1.02
@@ -1049,13 +1049,13 @@ class TestTileFit(unittest.TestCase):
         weights add up to that of the tile with its clip log only."""
         tile = SmallTile(self.enterContext(tempfile.TemporaryDirectory()))
         for kind in ("fits", "weight.fits", "satmap.fits", "psf"):
-            paths = (tile.path(f"T_{k:02d}.stack.{kind}") for k in (1, 2))
+            paths = (tile.path(f"T_{k:02d}.resamp.{kind}") for k in (1, 2))
             shutil.copy(*paths)
-        images = [tile.path(f"T_{k:02d}.stack.fits") for k in (1, 2)]
+        images = [tile.path(f"T_{k:02d}.resamp.fits") for k in (1, 2)]
         header = fits.getheader(tile.path_tile)
         satmaps = [p.replace(".fits", ".satmap.fits") for p in images]
-        stacks = stack_hdus(images, header, "H", satmaps)
-        tile.inputs = replace(tile.inputs, stacks=stacks)
+        detectors = detector_hdus(images, header, "H", satmaps)
+        tile.inputs = replace(tile.inputs, detectors=detectors)
         rows = [(1, 1, 1.0), (2, 1, 1.0)]
         scale = Table(rows=rows, names=("EXPOSURE", "DETECTOR", "G"))
         scale = fits.BinTableHDU(scale, tile.tables[0].header, name="SCALE")

@@ -15,7 +15,7 @@ from tests.test_sdpcheck import WCS
 from vircampype.fits.images import sky
 from vircampype.fits.images.sky import SkyImagesResampled
 from vircampype.pipeline.errors import PipelineError
-from vircampype.tools.psfinputs import stack_hdus
+from vircampype.tools.psfinputs import detector_hdus
 
 # exposure (number of the file in the input list), detector, row, column: one bad pixel
 SPIKES = {(2, 1, 5, 20), (1, 7, 30, 14), (4, 16, 0, 31)}
@@ -60,7 +60,7 @@ class TestClipLog(unittest.TestCase):
         lines = np.loadtxt(self.setup.path_coadd_cliplog, ndmin=2)
         paths = self.images.paths_tile_inputs
         tile = fits.getheader(self.setup.path_coadd)
-        detectors = stack_hdus(paths, tile, "Ks", paths)
+        detectors = detector_hdus(paths, tile, "Ks", paths)
         self.assertEqual(len(detectors), 64)
         found = set()
         for k, x, y in lines[:, :3].astype(int).tolist():

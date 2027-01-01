@@ -1,4 +1,4 @@
-# PSF star detection on the detector stacks (4.0 PSF photometry). Copy of psfex.yml
+# PSF star detection on the detectors of the exposures (4.0 PSF photometry). Copy of psfex.yml
 # with the research recipe (owlphot walkthrough psf_build.py): deep deblending, a large
 # pixel stack and the background check image for the star cutouts.
 
@@ -88,7 +88,7 @@ BACK_FILTTHRESH:  0.0            # Threshold above which the background-
 
 #------------------------------ Check Image ----------------------------------
 
-CHECKIMAGE_TYPE:  BACKGROUND        # background map of the stack (cutouts)
+CHECKIMAGE_TYPE:  BACKGROUND        # background map of the detector (cutouts)
                                  # MINIBACKGROUND, MINIBACK_RMS, -BACKGROUND,
                                  # FILTERED, OBJECTS, -OBJECTS, SEGMENTATION,
                                  # or APERTURES

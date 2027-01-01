@@ -91,7 +91,7 @@ class Files:
             saturate=1.0,
             gain=1.0,
             n_sources=5,
-            stacks=(),
+            detectors=(),
         )
 
     def fitted(self) -> Table:

@@ -46,8 +46,8 @@ from vircampype.fits.tables.sources import MasterPhotometry2Mass
 from vircampype.pipeline.errors import PipelineValueError
 from vircampype.tools.psfinputs import (
     BANDS,
+    DetectorHdu,
     PsfInputs,
-    StackHdu,
     catalog_positions,
     named_errors,
     read_pixels,
@@ -397,7 +397,7 @@ def _fit_stars(
     return flux, sky
 
 
-def _stack_law(d: dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _wing_law(d: dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """The law on RADII (NaN where it is not measured), and flux and sky of the stars."""
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", "All-NaN slice", RuntimeWarning)
@@ -452,7 +452,7 @@ def _reached(s: np.ndarray) -> float:
 def _tile_law(t: _Field) -> tuple[Wing, float]:
     """The law of the tile and the radius out to which it is measured. It must reach
     R_TOTAL: the scales of all detectors come from the flux inside."""
-    s, _, _ = _stack_law(_measure_profiles(t))
+    s, _, _ = _wing_law(_measure_profiles(t))
     radius = _reached(s)
     if radius < R_TOTAL:
         raise PipelineValueError(
@@ -463,13 +463,13 @@ def _tile_law(t: _Field) -> tuple[Wing, float]:
 
 
 def _paste(
-    stacks: list[StackHdu], shape: tuple[int, int]
+    detectors: list[DetectorHdu], shape: tuple[int, int]
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Image and weight of the detectors of one exposure on the tile grid, and the
     pixels that are good there: covered, finite, not saturated."""
     image, weight = np.zeros(shape, "f4"), np.zeros(shape, "f4")
     good = np.zeros(shape, bool)
-    for s in stacks:
+    for s in detectors:
         ya, yb = max(s.y0, 0), min(s.y0 + s.shape[0], shape[0])
         xa, xb = max(s.x0, 0), min(s.x0 + s.shape[1], shape[1])
         part = np.s_[ya - s.y0 : yb - s.y0, xa - s.x0 : xb - s.x0]
@@ -500,7 +500,10 @@ def _drop_bad_stars(
 
 
 def _detector_light(
-    d: dict[str, np.ndarray], flux: np.ndarray, sky: np.ndarray, stacks: list[StackHdu]
+    d: dict[str, np.ndarray],
+    flux: np.ndarray,
+    sky: np.ndarray,
+    detectors: list[DetectorHdu],
 ) -> list[tuple[int, float, float]]:
     """(stars, dev, error of dev) per detector, unsaturated stars of an exposure."""
     area = np.pi * (EDGES[1:] ** 2 - EDGES[:-1] ** 2)
@@ -509,7 +512,7 @@ def _detector_light(
     light = (area * sb)[:, ring].sum(1) / flux
     use = (d["sample"] == 0) & np.isfinite(light)
     mean, out = np.median(light[use]), []
-    for s in stacks:
+    for s in detectors:
         m = use & (d["x"] >= s.x0) & (d["x"] < s.x0 + s.shape[1])
         m &= (d["y"] >= s.y0) & (d["y"] < s.y0 + s.shape[0])
         n, dev, err = int(m.sum()), 0.0, 0.0
@@ -541,9 +544,9 @@ def measure_wings(inputs: PsfInputs, path_2mass: str) -> list[fits.BinTableHDU]:
         PSFWINGR of SCALE is the radius (px) out to which the law of the tile is
         measured; it is extrapolated beyond.
     """
-    if not inputs.stacks:
+    if not inputs.detectors:
         raise PipelineValueError(f"{inputs.path_tile}: no exposures")
-    if None in (s.path_satmap for s in inputs.stacks):
+    if None in (s.path_satmap for s in inputs.detectors):
         raise PipelineValueError(f"{inputs.path_tile}: no saturation maps given")
     field = _read_field(inputs, path_2mass)
     with named_errors(inputs.path_tile):
@@ -551,8 +554,8 @@ def measure_wings(inputs: PsfInputs, path_2mass: str) -> list[fits.BinTableHDU]:
     log.info(f"{inputs.path_tile}: wing law measured out to {radius:g} px")
     w_tile = tile_law.flux(RNORM, R_TOTAL)
     rows, laws = [], []
-    for number in sorted({s.exposure for s in inputs.stacks}):
-        own = [s for s in inputs.stacks if s.exposure == number]
+    for number in sorted({s.exposure for s in inputs.detectors}):
+        own = [s for s in inputs.detectors if s.exposure == number]
         image, weight, good = _paste(own, inputs.shape)
         with named_errors(own[0].path):
             found = _measure_profiles(replace(field, image=image, weight=weight))
@@ -562,7 +565,7 @@ def measure_wings(inputs: PsfInputs, path_2mass: str) -> list[fits.BinTableHDU]:
             raise PipelineValueError(
                 f"{own[0].path}: wing law: no unsaturated star with good pixels"
             )
-        s, flux, sky = _stack_law(d)
+        s, flux, sky = _wing_law(d)
         ok = (RADII > R_NEAR) & (RADII < R_TOTAL + 5)
         if not (np.isfinite(s[ok]).all() and (s[ok] > 0).all()):
             raise PipelineValueError(
@@ -570,8 +573,8 @@ def measure_wings(inputs: PsfInputs, path_2mass: str) -> list[fits.BinTableHDU]:
                 f"{R_TOTAL + 5:g}"
             )
         with named_errors(own[0].path):
-            w_stack = Wing(RADII[ok], s[ok]).flux(RNORM, R_TOTAL)
-        g = (1 + w_tile) / (1 + w_stack)
+            w_exp = Wing(RADII[ok], s[ok]).flux(RNORM, R_TOTAL)
+        g = (1 + w_tile) / (1 + w_exp)
         near = (RADII > R_NEAR) & (RADII < R_TOTAL)
         far = tile_law.r > R_TOTAL
         table = Table(
@@ -582,12 +585,12 @@ def measure_wings(inputs: PsfInputs, path_2mass: str) -> list[fits.BinTableHDU]:
         )
         laws.append(fits.BinTableHDU(table, name=f"I_{number:03d}"))
         for one, (n, dev, err) in zip(own, _detector_light(d, flux, sky, own)):
-            scale = (1 + w_tile) / (1 + w_stack + dev)
-            rows.append((number, one.detector, scale, w_stack, n, dev, err))
+            scale = (1 + w_tile) / (1 + w_exp + dev)
+            rows.append((number, one.detector, scale, w_exp, n, dev, err))
         dropped = len(found["x"]) - len(d["x"])
         log.info(
             f"Wing law of exposure {number}: {n_unsat} unsaturated stars, "
-            f"{dropped} dropped, flux in 6-30 px {w_stack:.4f} (tile {w_tile:.4f})"
+            f"{dropped} dropped, flux in 6-30 px {w_exp:.4f} (tile {w_tile:.4f})"
         )
     few = sum(r[4] < MIN_STARS for r in rows)
     log.info(

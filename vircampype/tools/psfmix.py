@@ -41,8 +41,8 @@ from scipy.ndimage import distance_transform_edt, spline_filter, spline_filter1d
 
 from vircampype.pipeline.errors import PipelineFileNotFoundError, PipelineValueError
 from vircampype.tools.psfinputs import (
+    DetectorHdu,
     PsfInputs,
-    StackHdu,
     named_errors,
     positive_card,
     read_band,
@@ -53,7 +53,7 @@ from vircampype.tools.psfmodel import psf_model_at
 from vircampype.tools.psfwing import R_TOTAL, RNORM, Wing, load_wings
 from vircampype.tools.wcstools import integer_wcs_offset
 
-__all__ = ["PsfMix", "StackPSF", "check_mix", "mix_id", "read_mix", "write_mix"]
+__all__ = ["MixedPSF", "PsfMix", "check_mix", "mix_id", "read_mix", "write_mix"]
 
 MIX_VERSION = 1  # layout and meaning of the file; those of stacks have no MIXVERS
 CLIP_OFF_MAX = 0.001  # share of lines of the clip log that are on no pixel with weight
@@ -83,7 +83,7 @@ class PsfMix:
     """Content of a kept file, placed on the tile grid."""
 
     path: str
-    stacks: tuple[StackHdu, ...]  # path and HDU are those of the weight in this file
+    detectors: tuple[DetectorHdu, ...]  # path and HDU: of the weight in this file
     models: tuple[tuple[fits.Header, np.ndarray], ...]  # header and PSFEx planes
     wings: dict[int, Wing]  # by exposure
     tile_law: Wing
@@ -139,7 +139,7 @@ def _read_clip_log(path: str) -> np.ndarray:
     return lines[np.argsort(lines["input"], kind="stable")]
 
 
-def _reject(weight: np.ndarray, s: StackHdu, lines: np.ndarray) -> int:
+def _reject(weight: np.ndarray, s: DetectorHdu, lines: np.ndarray) -> int:
     """Set the weight of a detector to 0 where the coadd rejected it (lines of the clip
     log). Returns the number of lines on pixels that had no weight."""
     row, column = lines["y"] - 1 - s.y0, lines["x"] - 1 - s.x0
@@ -224,10 +224,10 @@ def write_mix(
     """
     lines = _read_clip_log(path_cliplog)
     # the lines of input k: first[k] to first[k + 1]
-    first = np.searchsorted(lines["input"], np.arange(len(inputs.stacks) + 1))
+    first = np.searchsorted(lines["input"], np.arange(len(inputs.detectors) + 1))
     n_off = len(lines) - (first[-1] - first[0])
     models, weights = [], []
-    for k, s in enumerate(inputs.stacks):
+    for k, s in enumerate(inputs.detectors):
         key = f"{s.exposure:03d}_{s.detector:02d}"
         name = os.path.basename(s.path).removesuffix(".fits") + ".psf"
         path_model = os.path.join(folder_models, name)
@@ -237,7 +237,7 @@ def write_mix(
                 f"'psf_models_resampled'"
             )
         with named_errors(path_model), fits.open(path_model) as f:
-            if len(f) - 1 != sum(o.path == s.path for o in inputs.stacks):
+            if len(f) - 1 != sum(o.path == s.path for o in inputs.detectors):
                 raise PipelineValueError(
                     f"{len(f) - 1} models, other than its exposure"
                 )
@@ -265,7 +265,9 @@ def write_mix(
     h = hdul[0].header
     h["TILE"], h["BAND"] = _tile_name(inputs.path_tile), inputs.band
     h["NHDU"], h["MIXVERS"] = len(hdul), MIX_VERSION
-    h.update({f"EXP{s.exposure:03d}": os.path.basename(s.path) for s in inputs.stacks})
+    h.update(
+        {f"EXP{s.exposure:03d}": os.path.basename(s.path) for s in inputs.detectors}
+    )
     h["SHA_IMG"] = _pixel_hash(inputs.path_tile)
     h["SHA_WHT"] = _pixel_hash(inputs.path_weight)
     with replacing(path) as tmp:
@@ -343,7 +345,7 @@ def read_mix(path: str, path_tile: str) -> PsfMix:
     tile = _tile_name(path_tile)
     with named_errors(path_tile):
         header = fits.getheader(path_tile, 0)
-    stacks, models = [], []
+    detectors, models = [], []
     with named_errors(path), fits.open(path) as f:
         card, wanted = f[0].header, (tile, read_band(header, tile))
         _check_version(card)
@@ -355,7 +357,7 @@ def read_mix(path: str, path_tile: str) -> PsfMix:
             h = hdu.header
             with named_errors(hdu.name):
                 x0, y0 = integer_wcs_offset(header, h)
-                stack = StackHdu(
+                detector = DetectorHdu(
                     path=path,
                     hdu=k,
                     path_weight=path,
@@ -369,11 +371,11 @@ def read_mix(path: str, path_tile: str) -> PsfMix:
                     gain=h["GAIN"],
                 )
                 model = f[hdu.name.replace("WEIGHT_", "PSF_")]
-            stacks.append(stack)
+            detectors.append(detector)
             models.append(_read_model(model, model.name))
         wings, scale, tile_law = load_wings(f, "wing laws")
         radius = positive_card(f["SCALE"].header, "PSFWINGR", "SCALE")
-    keys = [(s.exposure, s.detector) for s in stacks]
+    keys = [(s.exposure, s.detector) for s in detectors]
     if not keys or len(set(keys)) != len(keys):
         raise PipelineValueError(f"{path}: needs one weight per detector")
     if set(scale) != set(keys):
@@ -382,7 +384,7 @@ def read_mix(path: str, path_tile: str) -> PsfMix:
         raise PipelineValueError(
             f"{path}: wing law measured only out to {radius:g} px, not {R_TOTAL:g}"
         )
-    return PsfMix(path, tuple(stacks), tuple(models), wings, tile_law, scale, radius)
+    return PsfMix(path, tuple(detectors), tuple(models), wings, tile_law, scale, radius)
 
 
 _OPEN: dict[tuple, fits.HDUList] = {}  # the kept file in use, see _open_weights
@@ -405,7 +407,7 @@ def _open_weights(path: str) -> fits.HDUList:
     return _OPEN[key]
 
 
-def _read_weight(s: StackHdu, x0: int, y0: int, size: int) -> np.ndarray | None:
+def _read_weight(s: DetectorHdu, x0: int, y0: int, size: int) -> np.ndarray | None:
     """Weight of a detector on a tile window, None if it does not reach it."""
     xa, ya = max(s.x0, x0), max(s.y0, y0)
     xb, yb = min(s.x0 + s.shape[1], x0 + size), min(s.y0 + s.shape[0], y0 + size)
@@ -569,7 +571,7 @@ class _Renderer:
         return out
 
 
-class StackPSF:
+class MixedPSF:
     """
     PSF of a square tile window with the interface of crowdsource: called with positions
     in the window, x along its first axis (tile rows).
@@ -589,7 +591,7 @@ class StackPSF:
     def __init__(self, mix: PsfMix, x0: int, y0: int, size: int, where: str):
         self.x0, self.y0, self.size = x0, y0, size
         self.parts = []
-        for s, m in zip(mix.stacks, mix.models, strict=True):
+        for s, m in zip(mix.detectors, mix.models, strict=True):
             w = _read_weight(s, x0, y0, size)
             if w is not None:
                 self.parts.append((s, m, w))
