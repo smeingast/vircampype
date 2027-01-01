@@ -407,6 +407,7 @@ class TestCatalog(unittest.TestCase):
         """A common shift of all positions does not change scale and floor."""
         rows, header, share, gaia = self.gaia_field(20000)
         expected = calibrate_positions("T", rows, header, share, gaia)
+        self.assertGreater(min(expected.n_scale, expected.n_floor), 1000)
         rows["DEC"] += 20 / 3.6e6
         p = calibrate_positions("T", rows, header, share, gaia)
         self.assertAlmostEqual(p.scale, expected.scale, delta=0.02)

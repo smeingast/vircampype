@@ -334,7 +334,8 @@ def calibrate_positions(
         if same:
             break
     low, high = SCALE_LIMITS
-    if not (same and low <= scale <= high and min(floor[:2]) > 0):  # also stops NaN
+    enough = n_floor == 0 or n_floor >= FLOOR_STARS  # after the clipping
+    if not (same and enough and low <= scale <= high and min(floor[:2]) > 0):
         log.warning(
             f"PSF positions of {name} against Gaia: no usable scale and floor of the "
             f"errors (scale {scale:.3g}, floor {floor[0]:.3g} and {floor[1]:.3g} mas "

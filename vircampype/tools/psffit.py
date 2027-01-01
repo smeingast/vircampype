@@ -465,8 +465,8 @@ def _fit_errors(
     for sz in np.unique(sizes):
         idx = np.flatnonzero(sizes == sz)
         h = sz // 2
-        parts = max(len(idx) * int(sz) ** 2 // STAMP_PIXELS, len(idx) // 500) + 1
-        for part in np.array_split(idx, parts):
+        most = max(1, min(500, STAMP_PIXELS // int(sz) ** 2))  # sources at once
+        for part in np.array_split(idx, -(-len(idx) // most)):
             ws = np.array(
                 [
                     wp[a - h : a + h + 1, b - h : b + h + 1]
