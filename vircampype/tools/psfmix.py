@@ -166,7 +166,10 @@ def write_mix(
         name = os.path.basename(s.path).removesuffix(".fits") + ".psf"
         path_model = os.path.join(folder_models, name)
         if not os.path.isfile(path_model):
-            raise PipelineFileNotFoundError(f"{path_model}: no PSF model for {s.path}")
+            raise PipelineFileNotFoundError(
+                f"{path_model}: no PSF model for {s.path}: reset the run from "
+                f"'psf_models_resampled'"
+            )
         with named_errors(path_model), fits.open(path_model) as f:
             if len(f) - 1 != sum(o.path == s.path for o in inputs.stacks):
                 raise PipelineValueError(

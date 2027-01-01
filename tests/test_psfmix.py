@@ -14,6 +14,7 @@ from vircampype.pipeline.errors import PipelineFileNotFoundError, PipelineValueE
 from vircampype.tools import psfmix
 from vircampype.tools.psfinputs import PsfInputs, stack_hdus
 from vircampype.tools.psfmix import StackPSF, check_mix, mix_id, read_mix, write_mix
+from vircampype.tools.satmap import saturation_map_path
 
 SHAPE = (190, 200)  # tile
 SIZE = 180  # window
@@ -115,7 +116,8 @@ class Files(unittest.TestCase):
                 hdul.writeto(path)
             models = [fits.PrimaryHDU(), *(_model(SIGMA[k]) for k in keys)]
             fits.HDUList(models).writeto(self.path(f"T_{offset:02d}.stack.psf"))
-        stacks = stack_hdus(paths, header, "H")
+        satmaps = [saturation_map_path(p) for p in paths]
+        stacks = stack_hdus(paths, header, "H", satmaps)
         self.inputs = PsfInputs(
             band="H",
             path_tile=self.tile,

@@ -1001,15 +1001,16 @@ class Pipeline:
         """0/1 saturation map of every resampled pawprint (FLAG_IMAGE source)."""
         self.resampled.build_saturation_maps()
 
+    @pipeline_step("psf_models_resampled", message="PAWPRINT PSF MODELS")
+    def build_psf_models_resampled(self):
+        """PSFEx model of every detector of the resampled pawprints (4.0 PSF photometry)."""
+        if self._psf_from_exposures():
+            self.resampled.build_psf_models()
+
     @pipeline_step("saturation_map_stacks", message="STACK SATURATION MAPS")
     def build_saturation_map_stacks(self):
         """Saturation count maps of the stacks (FLAG_IMAGE of their catalogs)."""
         self.resampled.build_saturation_maps_stacks()
-
-    @pipeline_step("psf_models_stacks", message="STACK PSF MODELS")
-    def build_psf_models_stacks(self):
-        """PSFEx model of every detector stack (4.0 PSF photometry)."""
-        self.stacks.build_psf_models()
 
     @pipeline_step("saturation_map_tile", message="TILE SATURATION MAP")
     def build_saturation_map_tile(self):
@@ -1439,8 +1440,8 @@ class Pipeline:
 
     def _tile_catalog_dependents(self) -> list[str]:
         """Tile files derived from the full catalog (``<name>.full.fits.tab``). The kept
-        PSF mix is one only if the run has the stacks to make it again; without them it is
-        an input, and must not be named as a file to delete."""
+        PSF mix is one only if the run has the exposures to make it again; without them it
+        is an input, and must not be named as a file to delete."""
         setup, base = self.setup, self.setup.path_coadd.removesuffix(".fits")
         paths = [
             f"{base}.full.fits.ctab",
@@ -1450,7 +1451,7 @@ class Pipeline:
         ]
         if setup.build_psf_photometry:
             paths += [setup.path_coadd_psf_sources, setup.path_coadd_psf_qc]
-            if setup.build_stacks:
+            if self._psf_from_exposures():
                 paths.append(setup.path_coadd_psfmix)
         return paths
 
@@ -1860,15 +1861,31 @@ class Pipeline:
 
     # =========================================================================== #
     # PSF photometry of the tile (4.0)
-    def check_psf_mix(self):
-        """Without stacks the PSF of the tile comes from the file that an earlier run
-        kept: stop at once if it is missing or damaged, not after hours. Its pixels are
-        compared with those of the tile in ``psf_mix_tile``."""
-        if self.setup.build_stacks or not self.setup.build_psf_photometry:
-            return
-        from vircampype.tools.psfmix import verify_mix
+    def _psf_from_exposures(self) -> bool:
+        """The PSF of the tile is made from the resampled exposures if the run has them
+        (True). If all of them are gone (archived or cleaned run), the kept file is used
+        (False). Stops if only some are gone: a PSF is never made from a part of them."""
+        paths = self._paths_resampled
+        missing = [p for p in paths if not os.path.isfile(p)]
+        if missing and len(missing) < len(paths):
+            raise PipelineValueError(
+                f"{len(missing)} of {len(paths)} resampled exposures are missing (e.g. "
+                f"'{missing[0]}'), the PSF of the tile needs all: restore them or reset "
+                f"the run from 'resampled'",
+                logger=self.log,
+            )
+        return not missing
 
-        verify_mix(self.setup.path_coadd_psfmix, self.setup.name)
+    def check_psf_mix(self):
+        """Stop at once, not after hours, if the kept PSF of the tile is missing or damaged
+        and will not be made in this run. Its pixels are compared with those of the tile
+        in ``psf_mix_tile``."""
+        if not (self.setup.build_psf_photometry and self.status.resampled):
+            return
+        if self.status.psf_mix_tile or not self._psf_from_exposures():
+            from vircampype.tools.psfmix import verify_mix
+
+            verify_mix(self.setup.path_coadd_psfmix, self.setup.name)
 
     def check_psf_catalog(self):
         """A PSF catalog that the status calls finished must be there with the file of
@@ -1887,9 +1904,9 @@ class Pipeline:
 
     @pipeline_step("psf_mix_tile", message="TILE PSF")
     def psf_mix_tile(self):
-        """Keep the PSF of the tile: stack weights, PSF models and wings."""
-        paths = self.stacks.paths_full if self.setup.build_stacks else None
-        self.tile.build_psf_mix(paths_stacks=paths)
+        """Keep the PSF of the tile: weights, PSF models and wings of the exposures."""
+        exposures = self.resampled if self._psf_from_exposures() else None
+        self.tile.build_psf_mix(exposures)
 
     @pipeline_step("psf_photometry_tile", message="TILE PSF PHOTOMETRY")
     def psf_photometry_tile(self):
@@ -2105,6 +2122,10 @@ class Pipeline:
         # Saturation map of every pawprint (stacks, tile and pawprints count them)
         self.build_saturation_maps_resampled()
 
+        # PSF model of every pawprint (for the PSF photometry of the tile)
+        if self.setup.build_psf_photometry:
+            self.build_psf_models_resampled()
+
         # Single-exposure pawprint products: catalogs, files with their photometric cards,
         # CRDER
         if self.setup.build_pawprints:
@@ -2120,8 +2141,6 @@ class Pipeline:
         if self.setup.build_stacks:
             self.build_stacks()
             self.build_saturation_map_stacks()
-            if self.setup.build_psf_photometry:
-                self.build_psf_models_stacks()
             self.photometry_stacks()
             self.qc_photometry_stacks()
             self.qc_astrometry_stacks()

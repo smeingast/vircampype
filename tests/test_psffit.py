@@ -100,7 +100,12 @@ class SmallTile:
             saturate=SATURATE,
             gain=100.0,
             n_sources=0,
-            stacks=stack_hdus([self.path("T_01.stack.fits")], header, "H"),
+            stacks=stack_hdus(
+                [self.path("T_01.stack.fits")],
+                header,
+                "H",
+                [self.path("T_01.stack.satmap.fits")],
+            ),
         )
         tables = [fits.BinTableHDU(t, name=n) for t, n in tables]
         tables[0].header["PSFWINGR"] = 300.0
@@ -1027,7 +1032,9 @@ class TestTileFit(unittest.TestCase):
         block = self.in_process().blocks[0]
         win = read_window(block)
         win.weight = win.weight * 1.02
-        with self.assertRaisesRegex(PipelineValueError, "block 0000: stack weights do"):
+        with self.assertRaisesRegex(
+            PipelineValueError, "block 0000: exposure weights do"
+        ):
             window_psf(block, win)
 
     def test_too_few_blocks_with_a_noise_width(self):

@@ -7,6 +7,8 @@ from tempfile import NamedTemporaryFile
 from vircampype.pipeline.errors import PipelineValueError
 from vircampype.pipeline.status import (
     _PAWPRINT_STEPS,
+    _PSF_MODELS,
+    _PSF_STEPS,
     _SCIENCE_PREFIX,
     _STACK_STEPS,
     _TAIL,
@@ -71,23 +73,26 @@ class TestPipelineStatus(unittest.TestCase):
             "master_twilight_flat",
             "master_weight_global",
         }
-        groups = _SCIENCE_PREFIX + _PAWPRINT_STEPS + _STACK_STEPS + _TILE_STEPS + _TAIL
+        groups = _SCIENCE_PREFIX + _PAWPRINT_STEPS + _STACK_STEPS + _TILE_STEPS
+        groups += _PSF_MODELS + _TAIL
         self.assertEqual(len(groups), len(set(groups)))
         self.assertEqual(set(groups) | calib, set(PipelineStatus().dict))
 
-    def test_load_drops_phase3(self):
-        with NamedTemporaryFile(delete=False) as f:
-            pickle.dump(
-                {"phase3": True, "master_bpm": True, "version": _running_version()}, f
-            )
-        try:
-            status = PipelineStatus()
-            with self.assertLogs("vircampype.pipeline.status", "WARNING"):
-                status.load(f.name)
-            self.assertNotIn("phase3", status.dict)
-            self.assertTrue(status.master_bpm)
-        finally:
-            os.remove(f.name)
+    def test_load_drops_removed_steps(self):
+        for key in ("phase3", "psf_models_stacks"):
+            with NamedTemporaryFile(delete=False) as f:
+                pickle.dump(
+                    {key: True, "master_bpm": True, "version": _running_version()}, f
+                )
+            try:
+                status = PipelineStatus()
+                with self.assertLogs("vircampype.pipeline.status", "WARNING"):
+                    status.load(f.name)
+                self.assertNotIn(key, status.dict)
+                self.assertTrue(status.master_bpm)
+                self.assertFalse(status.psf_models_resampled)
+            finally:
+                os.remove(f.name)
 
     def test_load_unknown_key_raises(self):
         with NamedTemporaryFile(delete=False) as f:
@@ -157,7 +162,7 @@ class TestPipelineStatus(unittest.TestCase):
             | set(_STACK_STEPS)
             | set(_TILE_STEPS)
         )
-        expected |= set(_TAIL)
+        expected |= set(_PSF_MODELS) | set(_TAIL)
         self.assertEqual(self._false_names(status), expected)
 
     def test_reset_from_pawprint_branch(self):
@@ -184,6 +189,10 @@ class TestPipelineStatus(unittest.TestCase):
         status.reset_from("stacks")
         self.assertTrue(status.pawprints)
         self.assertTrue(status.qc_astrometry_pawprints)
+        # nor of the stacks
+        self.assertEqual(
+            self._false_names(status), set(_STACK_STEPS) | {"qc_summary", "archive"}
+        )
 
     def test_reset_from_stack_branch(self):
         status = self._all_true()
@@ -198,8 +207,9 @@ class TestPipelineStatus(unittest.TestCase):
                 "statistics_stacks",
                 "classification_stacks",
                 "public_catalog_stacks",
-            }
-            | set(_TAIL),
+                "qc_summary",
+                "archive",
+            },
         )
 
     def test_reset_from_tile_branch(self):
@@ -210,14 +220,20 @@ class TestPipelineStatus(unittest.TestCase):
         self.assertFalse(status.public_catalog)
 
     def test_reset_from_psf_photometry(self):
-        """Any step before clears the PSF steps; the catalog can be made again alone, and
-        its plots too."""
+        """Any step of the tile clears the PSF steps, but not the PSF models of the
+        exposures; the catalog can be made again alone, and its plots too."""
         plots = {"qc_psf_photometry_tile", "qc_summary", "archive"}
-        psf = {"psf_mix_tile", "psf_photometry_tile", "qc_psf_photometry_tile"}
-        for step in ("stacks", "psf_models_stacks", "tile", "public_catalog"):
+        for step in ("tile", "public_catalog"):
             status = self._all_true()
             status.reset_from(step)
-            self.assertLessEqual(psf, self._false_names(status), step)
+            self.assertLessEqual(set(_PSF_STEPS), self._false_names(status), step)
+            self.assertTrue(status.psf_models_resampled)
+        status = self._all_true()
+        status.reset_from("psf_models_resampled")
+        self.assertEqual(self._false_names(status), {*_PSF_MODELS, *_TAIL})
+        status = self._all_true()
+        status.reset_from("saturation_maps_resampled")
+        self.assertFalse(status.psf_models_resampled)
         status = self._all_true()
         status.reset_from("psf_photometry_tile")
         self.assertEqual(self._false_names(status), {"psf_photometry_tile"} | plots)

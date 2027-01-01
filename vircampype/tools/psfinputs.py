@@ -1,6 +1,5 @@
 """Inputs of the tile PSF photometry (4.0): the tile, its weight, saturation map and
 'full' catalog, and the exposures (resampled pawprints) the PSF models are built from.
-One with several exposures in it, a stack, is used in the same way.
 
 Every extension must lie on the tile grid at an integer pixel offset, carry its
 own SATURATE and GAIN, and have the band of the tile. Anything missing or inconsistent
@@ -11,7 +10,7 @@ import contextlib
 import os
 import uuid
 import warnings
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -56,7 +55,7 @@ class StackHdu:
     path_weight: str
     path_satmap: str | None  # None: read from the kept file, which has none
     exposure: int  # 1, 2, ... in the order of the files given
-    detector: int
+    detector: int  # number of the extension
     x0: int  # 0-based tile column of pixel (1, 1)
     y0: int  # 0-based tile row of pixel (1, 1)
     shape: tuple[int, int]  # (rows, columns)
@@ -202,18 +201,16 @@ def _stack_headers(path: str) -> list[fits.Header]:
 
 
 def stack_hdus(
-    paths_stacks: list[str],
+    paths_stacks: Sequence[str],
     tile_header: fits.Header,
     band: str,
-    paths_satmaps: list[str] | None = None,
+    paths_satmaps: Sequence[str],
 ) -> tuple[StackHdu, ...]:
     """
     All detector extensions of the exposures (extension k = detector k) with their
-    weights (``.weight.fits``) and saturation maps (``paths_satmaps``, default
-    ``.satmap.fits`` next to them), placed on the tile grid. Exposure k is file k.
+    weights (``.weight.fits`` next to them) and saturation maps, placed on the tile grid.
+    Exposure k is file k.
     """
-    if paths_satmaps is None:
-        paths_satmaps = [saturation_map_path(p) for p in paths_stacks]
     if len(paths_satmaps) != len(paths_stacks):
         raise PipelineValueError(
             f"{len(paths_satmaps)} saturation maps for {len(paths_stacks)} exposures"
@@ -260,17 +257,16 @@ def stack_hdus(
 
 def psf_inputs(
     path_tile: str,
-    paths_stacks: list[str],
+    paths_stacks: Sequence[str] = (),
+    paths_satmaps: Sequence[str] = (),
     stacks: tuple[StackHdu, ...] | None = None,
-    paths_satmaps: list[str] | None = None,
 ) -> PsfInputs:
     """
     Collect and check the inputs of one tile: ``<tile>.fits`` with ``.weight.fits``,
     ``.satmap.fits`` and ``.full.fits.tab`` next to it, and the exposures with their
-    saturation maps (see ``stack_hdus``). The catalog is
-    the one before the calibration, which sets bad values (e.g. a negative ellipticity)
-    to NaN. ``stacks`` replaces the files by an explicit list (those of the kept
-    file).
+    saturation maps (see ``stack_hdus``). The catalog is the one before the calibration,
+    which sets bad values (e.g. a negative ellipticity) to NaN. ``stacks`` replaces the
+    files of the exposures by an explicit list (that of the kept file).
     """
     name = os.path.basename(path_tile)
     header = read_headers(_require(path_tile))[0]

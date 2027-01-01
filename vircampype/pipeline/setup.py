@@ -64,8 +64,8 @@ class Setup:
     build_stacks: bool = False  # Build stacked images per offset position
     build_tile: bool = True  # Build the final coadded tile
     # PSF photometry of the tile (4.0, in development; needs build_tile). Runs in
-    # n_jobs_psf processes. With build_stacks the PSF is made anew from the stacks,
-    # without it <tile>.psfmix.fits of an earlier run is used
+    # n_jobs_psf processes. The PSF is made from the resampled exposures; if they are gone,
+    # <tile>.psfmix.fits of an earlier run is used
     build_psf_photometry: bool = False
     classification_n_seeing: int = 32  # Number of SEEING_FWHM grid points
     classification_seeing_step_warn: float = 0.05  # Warn if step exceeds this (arcsec)
@@ -567,8 +567,8 @@ class Setup:
         self.path_coadd_det_rms = f"{_det_base}.det.rms.fits"
         self.path_coadd_expmap = self.path_coadd.replace(".fits", ".expmap.fits")
         self.path_coadd_sources = self.path_coadd.replace(".fits", ".sources.fits")
-        # PSF photometry: the PSF of the tile with all that is needed of the stacks, the
-        # catalog and the data of its QC plots (all durable), temporary model and sky image
+        # PSF photometry: the PSF of the tile with all that is needed of the exposures,
+        # the catalog and the data of its QC plots (all durable), temporary model and sky
         self.path_coadd_psfmix = self.path_coadd.replace(".fits", ".psfmix.fits")
         self.path_coadd_psf_sources = self.path_coadd.replace(
             ".fits", ".psf.sources.fits"
@@ -1016,8 +1016,8 @@ class Setup:
         # Create folder for stacks if set
         if self.build_stacks:
             folders_object += [self.folders["stacks"]]
-            if self.build_psf_photometry:
-                folders_object += [self.folders["psf"]]
+        if self.build_psf_photometry:
+            folders_object += [self.folders["psf"]]
         if self.build_pawprints:
             folders_object += [self.folders["pawprints"]]
 

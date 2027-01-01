@@ -1,5 +1,6 @@
 """Pipeline steps of the PSF photometry: what they read, their order, cleaning up."""
 
+import logging
 import os
 import tempfile
 import unittest
@@ -11,7 +12,7 @@ from astropy.io import fits
 from astropy.table import Table
 
 from tests.test_cube import make_test_setup
-from vircampype.fits.images.sky import Tile
+from vircampype.fits.images.sky import SkyImagesResampled, Tile
 from vircampype.pipeline.errors import PipelineFileNotFoundError, PipelineValueError
 from vircampype.pipeline.main import Pipeline
 from vircampype.pipeline.status import PipelineStatus
@@ -44,33 +45,120 @@ class StepCase(unittest.TestCase):
 
 
 class TestPsfMix(StepCase):
-    def test_check_at_the_start(self):
-        """Without stacks a missing or damaged file stops the run before all steps."""
-        stub = SimpleNamespace(setup=self.setup)
-        with self.assertRaisesRegex(PipelineFileNotFoundError, "psfmix.fits"):
-            Pipeline.check_psf_mix(stub)
+    """Made from the exposures, or kept if they are gone. All without stacks."""
+
+    def setUp(self):
+        super().setUp()
+        self.assertFalse(self.setup.build_stacks)
+        folder = self.setup.folders["resampled"]
+        self.exposures = [f"{folder}{n}.resamp.fits" for n in "BA"]
+        for path in self.exposures:
+            open(path, "w").close()
+        self.pipeline = Pipeline.__new__(Pipeline)
+        self.pipeline.setup, self.pipeline.status = self.setup, PipelineStatus()
+        self.pipeline.status.resampled = True
+        self.pipeline.path_status = f"{self.setup.folders['temp']}status.p"
+        self.pipeline.log = logging.getLogger("test")
+        resampled = MagicMock(
+            paths_tile_inputs=self.exposures, paths_saturation_maps="m"
+        )
+        for name, value in (
+            ("_paths_resampled", self.exposures),
+            ("resampled", resampled),
+            ("tile", Mock()),
+        ):
+            p = patch.object(Pipeline, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def remove_exposures(self) -> None:
+        for path in self.exposures:
+            os.remove(path)
+
+    def write_mix(self) -> None:
         header = fits.Header({"TILE": self.setup.name, "NHDU": 1})
         path = self.setup.path_coadd_psfmix
-        fits.PrimaryHDU(header=header).writeto(path)
-        with self.assertRaisesRegex(PipelineValueError, "no CHECKSUM"):
-            Pipeline.check_psf_mix(stub)
         fits.PrimaryHDU(header=header).writeto(path, checksum=True, overwrite=True)
-        with self.assertRaisesRegex(PipelineValueError, "psfmix.fits: needs one table"):
-            Pipeline.check_psf_mix(stub)
-        os.remove(path)
-        self.setup.build_stacks = True
-        Pipeline.check_psf_mix(stub)
-        self.setup.build_stacks = self.setup.build_psf_photometry = False
-        Pipeline.check_psf_mix(stub)
 
-    def test_from_stacks_or_kept(self):
-        stub = SimpleNamespace(setup=self.setup, tile=Mock())
-        stub.stacks = SimpleNamespace(paths_full=["a.stack.fits"])
-        for stacks, expected in ((True, ["a.stack.fits"]), (False, None)):
-            self.setup.build_stacks = stacks
-            Pipeline.psf_mix_tile.__wrapped__(stub)
-            stub.tile.build_psf_mix.assert_called_with(paths_stacks=expected)
+    def test_kept_file_is_checked_at_the_start(self):
+        """A missing or damaged file stops the run before all steps, if the exposures
+        are gone or the step is finished."""
+        check, path = self.pipeline.check_psf_mix, self.setup.path_coadd_psfmix
+        for finished in (True, False):
+            self.pipeline.status.psf_mix_tile = finished
+            if not finished:
+                self.remove_exposures()
+            with self.subTest(finished=finished):
+                with self.assertRaisesRegex(PipelineFileNotFoundError, "psfmix.fits"):
+                    check()
+                self.write_mix()
+                with self.assertRaisesRegex(PipelineValueError, "needs one table"):
+                    check()
+                os.truncate(path, 1000)
+                with self.assertRaisesRegex(PipelineValueError, "psfmix.fits: "):
+                    check()
+                os.remove(path)
+        self.pipeline.status.resampled = False  # a new run
+        check()
+        self.pipeline.status.resampled = True
+        self.setup.build_psf_photometry = False
+        check()
 
+    def test_part_of_the_exposures(self):
+        """No PSF from a part of them, and no silent use of the kept file."""
+        os.remove(self.exposures[1])
+        for run in (
+            self.pipeline.check_psf_mix,
+            self.pipeline.build_psf_models_resampled,
+            self.pipeline.psf_mix_tile,
+        ):
+            with self.assertRaisesRegex(PipelineValueError, "1 of 2 .*A.resamp.fits"):
+                run()
+        self.pipeline.resampled.build_psf_models.assert_not_called()
+        self.pipeline.tile.build_psf_mix.assert_not_called()
+        self.assertFalse(self.pipeline.status.psf_mix_tile)
+
+    def test_steps_with_exposures(self):
+        self.pipeline.build_psf_models_resampled()
+        self.pipeline.psf_mix_tile()
+        self.pipeline.resampled.build_psf_models.assert_called_once_with()
+        self.pipeline.tile.build_psf_mix.assert_called_once_with(
+            self.pipeline.resampled
+        )
+        status = PipelineStatus()
+        status.load(self.pipeline.path_status)
+        self.assertTrue(status.psf_models_resampled and status.psf_mix_tile)
+        self.pipeline.build_psf_models_resampled()  # finished
+        self.pipeline.resampled.build_psf_models.assert_called_once_with()
+
+    def test_steps_without_exposures(self):
+        self.remove_exposures()
+        self.pipeline.build_psf_models_resampled()
+        self.pipeline.psf_mix_tile()
+        self.pipeline.resampled.build_psf_models.assert_not_called()
+        self.pipeline.tile.build_psf_mix.assert_called_once_with(None)
+
+    def test_order_of_the_steps(self):
+        """Without stacks; the models need the saturation maps of the pawprints."""
+        pipeline = MagicMock(setup=self.setup)
+        Pipeline.process_science.__wrapped__(pipeline)
+        names = [c[0] for c in pipeline.method_calls]
+        steps = ("resample", "build_saturation_maps_resampled")
+        steps += ("build_psf_models_resampled", "build_tile", "build_public_catalog")
+        steps += ("psf_mix_tile", "psf_photometry_tile", "qc_psf_photometry_tile")
+        self.assertEqual([n for n in names if n in steps], list(steps))
+        self.assertNotIn("build_stacks", names)
+        self.assertLess(names.index("check_psf_mix"), names.index("resample"))
+
+    def test_models_use_the_inputs_of_the_tile(self):
+        images = self.pipeline.resampled
+        images.setup = self.setup
+        build = Mock()
+        self.patch("psfmodel", build_stack_psf_models=build)
+        SkyImagesResampled.build_psf_models(images)
+        build.assert_called_once_with(self.exposures, "m", self.setup)
+
+    def test_build_or_check(self):
         calls = Mock()
         self.patch("psfmix", check_mix=calls.check, write_mix=calls.write)
         self.patch("psfmix", mix_id=lambda path: "ID")
@@ -80,9 +168,9 @@ class TestPsfMix(StepCase):
         Tile.build_psf_mix(self.tile, None)
         calls.check.assert_called_once_with(path, self.path, self.tile.paths_weights[0])
         calls.write.assert_not_called()
-        Tile.build_psf_mix(self.tile, ["a.stack.fits"])
+        Tile.build_psf_mix(self.tile, self.pipeline.resampled)
         calls.check.assert_called_once()
-        calls.inputs.assert_called_once_with(self.path, ["a.stack.fits"])
+        calls.inputs.assert_called_once_with(self.path, self.exposures, "m")
         inputs, wings = calls.inputs.return_value, calls.wings.return_value
         calls.wings.assert_called_once_with(inputs, "2mass.fits")
         folder = self.setup.folders["psf"]
@@ -142,7 +230,7 @@ class TestPsfCatalog(StepCase):
         path_ctab = self.path.replace(".fits", ".full.fits.ctab")
         inputs = calls.psf_inputs.return_value
         mix = calls.read_mix.return_value
-        calls.psf_inputs.assert_called_once_with(self.path, [], stacks=mix.stacks)
+        calls.psf_inputs.assert_called_once_with(self.path, stacks=mix.stacks)
         calls.TileFit.assert_called_once_with(
             inputs=inputs,
             path_background=setup.path_coadd_background,

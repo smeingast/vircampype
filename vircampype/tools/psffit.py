@@ -100,7 +100,7 @@ SHAPES = ("FWHM", "ELLIPTICITY")  # px, 1 - b/a; see source_shapes
 SHAPE_WEIGHT = 1.5  # sigma of the weight of the moments / sigma of the tile PSF
 SHAPE_RANGE = 0.3, 30.0  # px, sigmas of a source that its stamp can measure
 SIGMA_BAD = 1e29  # noise of pixels without data is above this
-WEIGHT_OFF_MAX = 0.1  # share of pixels with stack and tile weight more than 1 % apart
+WEIGHT_OFF_MAX = 0.1  # share of pixels, weights of exposures and tile over 1 % apart
 MATCH_RADIUS = 0.3  # arcsec; two rows closer than this are the same source
 MIN_BLANK = 5000  # blank pixels needed to measure a noise width
 NOISE_RADIUS = 1.5  # FWHM around a source where its fit takes noise out of the residual
@@ -274,10 +274,10 @@ def read_window(b: Block) -> Window:
 
 
 def window_psf(b: Block, win: Window) -> StackPSF:
-    """PSF of a window; stops if it is not normalized or if the weights of the stacks do
-    not add up to the weight of the tile, i.e. the stacks are not those of the tile."""
+    """PSF of a window; stops if it is not normalized or if the weights of the exposures
+    do not add up to the weight of the tile, i.e. they are not those of the tile."""
     psf = StackPSF(_MIX[0], b.x0, b.y0, SIZE, win.where)
-    center = psf.nearest[:, SIZE // 2, SIZE // 2]  # or the nearest pixel with a stack
+    center = psf.nearest[:, SIZE // 2, SIZE // 2]  # or the nearest pixel with data
     stamp = psf(*center, stampsz=STAMP_BRIGHT)
     g = np.arange(STAMP_BRIGHT) - STAMP_BRIGHT // 2
     total = float(stamp[g[:, None] ** 2 + g[None, :] ** 2 <= RNORM**2].sum())
@@ -287,8 +287,8 @@ def window_psf(b: Block, win: Window) -> StackPSF:
     median, off = float(np.median(ratio)), float((np.abs(ratio - 1) > 0.01).mean())
     if not (abs(median - 1) <= 0.01 and off <= WEIGHT_OFF_MAX):
         raise PipelineValueError(
-            f"{win.where}: stack weights do not add up to the tile weight: median ratio "
-            f"{median:.4f}, {off:.1%} of the pixels more than 1 % off"
+            f"{win.where}: exposure weights do not add up to the tile weight: median "
+            f"ratio {median:.4f}, {off:.1%} of the pixels more than 1 % off"
         )
     return psf
 
@@ -606,7 +606,7 @@ def _catalog(
     for name in ("rchi2", "fracflux", "spread_model", "dspread_model"):
         t[name.upper()] = stars[name]
     t["STAMPSZ"], t["SUPPORT"] = sizes, support
-    # distance (px) to the pixel whose stack mixture was used, 0 = the source's own
+    # distance (px) to the pixel whose PSF mixture was used, 0 = the source's own
     t["PSF_FALLBACK"] = psf.fallback(cx, cy).astype("f4")
     return t
 
@@ -802,7 +802,7 @@ class TileFit:
     path_background : str
         Detection background of the tile.
     mix : PsfMix
-        Everything of the stacks (``read_mix``); the kept file is checked here.
+        Everything of the exposures (``read_mix``); the kept file is checked here.
     n_workers : int
         Number of processes. Each takes 1 to 1.8 GB + 0.13 MB per source of a window,
         and about 11 MB more per saturated star.

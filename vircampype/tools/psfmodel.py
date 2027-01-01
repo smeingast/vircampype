@@ -1,20 +1,20 @@
-"""PSF models of the detector stacks (4.0 PSF photometry, step 2).
+"""PSF models of the resampled exposures (4.0 PSF photometry, step 2).
 
-For every detector of every stack: SExtractor (preset ``psf_stars``) finds the sources
+For every detector of every exposure: SExtractor (preset ``psf_stars``) finds the sources
 and the background, ``select_psf_stars`` picks unsaturated stars on the stellar FWHM
 locus, their 25 x 25 px cutouts (background subtracted, no pixel masked) replace the
 SExtractor VIGNET, and PSFEx (preset ``stack_psf``) builds one pixel model per detector
 (0.5 px sampling, PSFVAR degree 2). In sharp images these models ring around the core,
 which ``correct_psf_residuals`` removes with the residuals of the bright stars. One
-PSFEx file per stack holds the 16 detector models, in the extension order of the stack.
+PSFEx file per exposure holds the 16 detector models, in the extension order of the
+exposure.
 
 A detector with fewer than ``MIN_STARS`` selected or accepted stars, or a model that is
-not usable, raises, naming the stack and the extension. PSF stars may have neighbors,
+not usable, raises, naming the exposure and the extension. PSF stars may have neighbors,
 also in crowded fields: leaving out those with a neighbor within 8 or 10 px takes up to
 90 % of the stars there and does not lower the neighbor light in the models.
 """
 
-import glob
 import logging
 import os
 import re
@@ -39,7 +39,6 @@ from vircampype.tools.psfinputs import (
     read_pixels,
     replacing,
 )
-from vircampype.tools.satmap import saturation_map_path
 from vircampype.tools.systemtools import (
     make_folder,
     remove_file,
@@ -51,10 +50,7 @@ __all__ = [
     "MIN_STARS",
     "build_stack_psf_models",
     "correct_psf_residuals",
-    "plot_stack_models",
-    "plot_stack_selection",
     "plot_stack_summary",
-    "plot_stack_variation",
     "psf_cutouts",
     "psf_ellipticity",
     "psf_fwhm",
@@ -65,12 +61,12 @@ __all__ = [
 
 log = logging.getLogger(__name__)
 
-MIN_STARS = 50  # accepted PSF stars per detector stack, else the step raises
+MIN_STARS = 50  # accepted PSF stars per detector, else the step raises
 HALF = 12  # cutouts are (2 * HALF + 1) px square (the VIGNET of psf_stars.param)
 EDGE = 20  # minimum distance of a PSF star from the image edge (px)
 SN_MIN = 20.0  # SNR_WIN
 SN_LOCUS = 50.0  # stars that define the FWHM locus
-PEAK_MAX = 0.8  # FLUX_MAX below this fraction of the stack SATURATE
+PEAK_MAX = 0.8  # FLUX_MAX below this fraction of SATURATE
 ELLIP_MAX = 0.3
 FWHM_LOOSE = (0.5, 8.0)  # FWHM_IMAGE range before the locus (px)
 LOCUS_WIDTH = 1.3  # the locus FWHM is measured within this factor, and the high cut
@@ -115,7 +111,7 @@ def select_psf_stars(
     cat: np.ndarray, saturate: float, unusable: np.ndarray
 ) -> tuple[np.ndarray, dict]:
     """
-    PSF stars of one detector stack (walkthrough step 3 recipe).
+    PSF stars of one detector (walkthrough step 3 recipe).
 
     Loose cuts (SExtractor FLAGS 0 or 2, FLAGS_WEIGHT 0, S/N >= 20, ellipticity < 0.3,
     FWHM 0.5-8 px, FLUX_RADIUS 0.6-4 px, ISOAREA 5-2000 px, FLUX_MAX < 0.8 SATURATE,
@@ -222,7 +218,7 @@ def _write_ldac(path: str, path_source: str, hdus: list) -> None:
 def _stack_files(
     path_stack: str, path_satmap: str, folder: str, cache: str
 ) -> dict[str, str]:
-    """Inputs and outputs of one exposure or stack."""
+    """Inputs and outputs of one exposure."""
     base = os.path.basename(path_stack).removesuffix(".fits")
     return dict(
         image=path_stack,
@@ -235,13 +231,12 @@ def _stack_files(
     )
 
 
-def _select_stack(files: dict[str, str], path_plot: str | None) -> list[dict]:
-    """Select the PSF stars of every detector of one stack, write the PSFEx input
-    catalog (LDAC, one extension pair per detector, plus a VIGNET column of cutouts)
-    and plot the selection, if there is a path for it."""
+def _select_stack(files: dict[str, str]) -> list[dict]:
+    """Select the PSF stars of every detector of one exposure and write the PSFEx input
+    catalog (LDAC, one extension pair per detector, plus a VIGNET column of cutouts)."""
     name = os.path.basename(files["image"])
     hdus_out = [fits.PrimaryHDU()]
-    infos, points = [], []
+    infos = []
     paths = [files[k] for k in ("image", "weight", "satmap", "background")]
     headers, *others = (read_headers(p) for p in paths)
     n_det = len(headers) - 1
@@ -297,11 +292,8 @@ def _select_stack(files: dict[str, str], path_plot: str | None) -> list[dict]:
                 objects.data[col] = stars[col]
             objects.header["EXTNAME"] = "LDAC_OBJECTS"
             hdus_out += [imhead, objects]
-            infos.append(dict(info, hdu=idx, saturate=saturate, shape=data.shape))
-            points.append((np.array(cat["FWHM_IMAGE"]), np.array(cat["SNR_WIN"]), good))
+            infos.append(dict(info, hdu=idx, saturate=saturate))
         _write_ldac(files["stars"], files["sex"], hdus_out)
-    if path_plot is not None:
-        plot_stack_selection(infos, points, f"{name} PSF star selection", path_plot)
     return infos
 
 
@@ -371,209 +363,48 @@ def psf_ellipticity(stamp: np.ndarray, sampling: float) -> float:
 
 def _reference_stamp(hdu: fits.BinTableHDU) -> np.ndarray:
     """PSF model of one detector at its reference position (POLZERO, the center of
-    the PSF stars' bounding box; the stack extension center can lie outside the data
+    the PSF stars' bounding box; the center of the extension can lie outside the data
     of a detector cut by the tile edge)."""
     return np.asarray(hdu.data["PSF_MASK"][0][0], dtype=float)
 
 
-def _focal_plane():
-    """Figure and the 16 axes of the VIRCAM focal-plane grid (axes[i] = detector
-    i + 1)."""
+def plot_stack_summary(infos: list[list[dict]], path_plot: str) -> None:
+    """FWHM, ellipticity and accepted PSF stars of every model of a tile: detector by
+    exposure, one panel each. ``infos``: per exposure the statistics of its detectors."""
     import matplotlib
 
     matplotlib.use("Agg")
-
-    from vircampype.tools.plottools import get_plotgrid
-
-    fig, axes = get_plotgrid(layout=[4, 4], xsize=3, ysize=3)
-    return fig, axes.ravel()
-
-
-def _save(fig, title: str, path_plot: str) -> None:
     import matplotlib.pyplot as plt
 
-    fig.suptitle(title, fontsize=10)
-    fig.savefig(path_plot, dpi=150, bbox_inches="tight")
-    plt.close(fig)
-
-
-def plot_stack_selection(
-    infos: list[dict], points: list[tuple], title: str, path_plot: str
-) -> None:
-    """FWHM_IMAGE vs SNR_WIN per detector: all SExtractor detections (gray), the PSF
-    stars selected and given to PSFEx (red; PSFEx may reject some), the final FWHM
-    window and S/N limit (dashed)."""
-    fig, axes = _focal_plane()
-    for info, (fw, sn, good), ax in zip(infos, points, axes):
-        ok = np.isfinite(fw) & np.isfinite(sn) & (fw > 0) & (sn > 0)
-        ax.scatter(fw[ok & ~good], sn[ok & ~good], s=1, c="0.6", lw=0, rasterized=True)
-        ax.scatter(fw[good], sn[good], s=1, c="crimson", lw=0, rasterized=True)
-        if "fwhm_min" in info:
-            for v in (info["fwhm_min"], info["fwhm_max"]):
-                ax.axvline(v, c="k", ls="--", lw=0.6)
-        ax.axhline(SN_MIN, c="k", ls="--", lw=0.6)
-        ax.set_xscale("log")
-        ax.set_yscale("log")
-        ax.set_xlim(*FWHM_LOOSE)
-        ax.set_xticks([0.5, 1, 2, 4, 8], ["0.5", "1", "2", "4", "8"])
-        ax.minorticks_off()
-        ax.set_ylim(3, 1e4)
-        ax.text(
-            0.04,
-            0.96,
-            f"det {info['hdu']}\nselected {info['selected']} of {info['detected']}",
-            transform=ax.transAxes,
-            va="top",
-            fontsize=7,
-        )
-        ax.tick_params(labelsize=6)
-    _save(fig, f"{title}: FWHM_IMAGE (px, x) vs SNR_WIN (y)", path_plot)
-
-
-def plot_stack_models(path_model: str, infos: list[dict], path_plot: str) -> None:
-    """PSF of every detector at its reference position (log scale, relative to the
-    peak) on the focal-plane grid, with the selected and accepted stars, FWHM,
-    ellipticity and chi2."""
-    fig, axes = _focal_plane()
-    with fits.open(path_model) as hdul:
-        for info, hdu, ax in zip(infos, hdul[1:], axes):
-            stamp = _reference_stamp(hdu)
-            half = stamp.shape[0] // 2 * float(hdu.header["PSF_SAMP"])
-            image = np.log10(np.clip(stamp / stamp.max(), 1e-4, None))
-            ax.imshow(
-                image,
-                origin="lower",
-                cmap="magma",
-                vmin=-4,
-                vmax=0,
-                extent=(-half, half, -half, half),
-            )
-            ax.text(
-                0.04,
-                0.96,
-                f"det {info['hdu']}\nselected {info['selected']}\n"
-                f"accepted {info['accepted']}\nFWHM {info['fwhm']:.2f} px\n"
-                f"ell. {info['ellipticity']:.3f}\nchi2 {info['chi2']:.2f}\n"
-                f"at ({hdu.header['POLZERO1']:.0f}, {hdu.header['POLZERO2']:.0f})",
-                transform=ax.transAxes,
-                va="top",
-                ha="left",
-                color="white",
-                fontsize=8,
-            )
-            ax.set_xticks([])
-            ax.set_yticks([])
-    _save(
-        fig,
-        f"{os.path.basename(path_model)}: PSF at the center of the PSF stars (x, y), "
-        "log10 of the peak fraction (-4 to 0), axes +-12 px",
-        path_plot,
+    panels = (
+        ("fwhm", "FWHM (px)", "{:.2f}"),
+        ("ellipticity", "Ellipticity 1 - b/a", "{:.2f}"),
+        ("accepted", "Accepted stars", "{:.0f}"),
     )
-
-
-def plot_stack_variation(
-    path_model: str,
-    path_weight: str,
-    path_stars: str,
-    infos: list[dict],
-    paths_plot: dict[str, str],
-    n_grid: int = 20,
-) -> None:
-    """FWHM and ellipticity of the PSF model on an n_grid x n_grid grid across every
-    detector, evaluated at the cell centers (cells less than half covered by weight
-    left blank; FWHM scale per stack, ellipticity 0-0.1), with the selected PSF
-    stars as dots. ``paths_plot``: output file per
-    quantity ('fwhm', 'ellipticity')."""
-    values = {"fwhm": [], "ellipticity": []}
-    with fits.open(path_model) as hdul, fits.open(path_weight, memmap=True) as wei:
-        for info, hdu in zip(infos, hdul[1:]):
-            ny, nx = info["shape"]
-            coeffs = np.asarray(hdu.data["PSF_MASK"][0], dtype=float)
-            sampling = float(hdu.header["PSF_SAMP"])
-            ex = np.linspace(0, nx, n_grid + 1).astype(int)  # cell edges (0-based)
-            ey = np.linspace(0, ny, n_grid + 1).astype(int)
-            grids = {k: np.full((n_grid, n_grid), np.nan) for k in values}
-            covered = np.asarray(wei[info["hdu"]].data) > 0
-            for i in range(n_grid):
-                for j in range(n_grid):
-                    if covered[ey[i] : ey[i + 1], ex[j] : ex[j + 1]].mean() < 0.5:
-                        continue  # cell mostly outside the detector footprint
-                    xx = (ex[j] + ex[j + 1]) / 2 + 0.5  # 1-based cell center
-                    yy = (ey[i] + ey[i + 1]) / 2 + 0.5
-                    stamp = psf_model_at(hdu.header, coeffs, xx, yy)
-                    grids["fwhm"][i, j] = psf_fwhm(stamp, sampling)
-                    grids["ellipticity"][i, j] = psf_ellipticity(stamp, sampling)
-            for k in values:
-                values[k].append(grids[k])
-    with fits.open(path_stars) as stars:
-        positions = [
-            (
-                stars[2 * info["hdu"]].data["XWIN_IMAGE"],
-                stars[2 * info["hdu"]].data["YWIN_IMAGE"],
-            )
-            for info in infos
-        ]
-    labels = {"fwhm": "FWHM (px)", "ellipticity": "ellipticity 1 - b/a (r <= 6 px)"}
-    for key, grids in values.items():
-        finite = np.concatenate([g[np.isfinite(g)] for g in grids])
-        vmin, vmax = (finite.min(), finite.max()) if finite.size else (0, 1)
-        if key == "ellipticity":
-            vmin, vmax = 0.0, 0.1  # fixed, comparable between stacks and tiles
-        fig, axes = _focal_plane()
-        for info, grid, (x, y), ax in zip(infos, grids, positions, axes):
-            ny, nx = info["shape"]
-            im = ax.imshow(
-                grid,
-                origin="lower",
-                cmap="viridis",
-                vmin=vmin,
-                vmax=vmax,
-                extent=(0.5, nx + 0.5, 0.5, ny + 0.5),
-                interpolation="nearest",
-            )
-            ax.scatter(x, y, s=0.3, c="w", lw=0, alpha=0.5, rasterized=True)
-            ax.set_title(f"det {info['hdu']}", fontsize=7, pad=2)
-            ax.set_xticks([])
-            ax.set_yticks([])
-        fig.colorbar(im, ax=list(axes), shrink=0.6, label=labels[key])
-        _save(
-            fig,
-            f"{os.path.basename(path_model)}: model {labels[key]} on a {n_grid}x"
-            f"{n_grid} grid per detector (stack pixel axes; the detectors are rotated "
-            "on the tile grid), dots: selected PSF stars",
-            paths_plot[key],
-        )
-
-
-def plot_stack_summary(stats: dict[str, list[dict]], path_plot: str) -> None:
-    """FWHM and accepted PSF stars of every detector stack (detector x stack)."""
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    names = sorted(stats)
-    labels = [os.path.basename(n).removesuffix(".stack.fits")[-2:] for n in names]
-    n_det = max(len(v) for v in stats.values())
-    panels = (("fwhm", "FWHM (px)", "{:.2f}"), ("accepted", "accepted stars", "{:d}"))
-    fig, axes = plt.subplots(1, 2, figsize=(4 + 1.6 * len(names), 9))
+    n_exp, n_det = len(infos), max(len(v) for v in infos)
+    fig, axes = plt.subplots(
+        3, 1, figsize=(3 + 0.33 * n_exp, 3 + 0.6 * n_det), layout="constrained"
+    )
     for ax, (key, title, fmt) in zip(axes, panels):
-        grid = np.full((n_det, len(names)), np.nan)
-        for j, n in enumerate(names):
-            for info in stats[n]:
+        grid = np.full((n_det, n_exp), np.nan)
+        for j, detectors in enumerate(infos):
+            for info in detectors:
                 grid[info["hdu"] - 1, j] = info[key]
         im = ax.imshow(grid, origin="lower", cmap="viridis", aspect="auto")
         for (i, j), v in np.ndenumerate(grid):
             if np.isfinite(v):
-                text = fmt.format(int(v) if key == "accepted" else v)
-                ax.text(j, i, text, ha="center", va="center", fontsize=7, color="w")
-        ax.set_xticks(range(len(names)), labels)
-        ax.set_yticks(range(n_det), [str(d + 1) for d in range(n_det)])
-        ax.set_xlabel("stack (offset)")
-        ax.set_ylabel("detector")
-        ax.set_title(title)
-        fig.colorbar(im, ax=ax, shrink=0.8)
-    _save(fig, "Stack PSF models (FWHM at the center of the PSF stars)", path_plot)
+                color = "k" if im.norm(v) > 0.6 else "w"
+                text = fmt.format(v)
+                ax.text(j, i, text, ha="center", va="center", fontsize=6, color=color)
+        ax.set_xticks(range(n_exp), range(1, n_exp + 1), fontsize=7)
+        ax.set_yticks(range(n_det), range(1, n_det + 1), fontsize=7)
+        ax.set_ylabel("Detector")
+        ax.set_title(title, fontsize=10)
+        fig.colorbar(im, ax=ax, pad=0.01)
+    axes[-1].set_xlabel("Exposure (number in the PSF mix file)")
+    fig.suptitle("PSF models at the center of the PSF stars", fontsize=10)
+    fig.savefig(path_plot, dpi=150)
+    plt.close(fig)
 
 
 def correct_psf_residuals(
@@ -648,7 +479,7 @@ def correct_psf_residuals(
 
 
 def _correct_stack_models(files: dict[str, str], infos: list[dict]) -> None:
-    """Check the models of all detectors of a stack, see ``_check_model``, and correct
+    """Check the models of all detectors of an exposure, see ``_check_model``, and correct
     them, see ``correct_psf_residuals``. The file is replaced only if all are good. The
     log names the detectors that are not corrected."""
     path = files["model"]
@@ -715,25 +546,20 @@ def _check_model(hdu: fits.BinTableHDU, label: str, info: dict) -> None:
 
 
 def build_stack_psf_models(
-    paths_stacks: list[str], setup, paths_satmaps: list[str] | None = None
-) -> dict[str, list[dict]]:
+    paths_stacks: list[str], paths_satmaps: list[str], setup
+) -> list[list[dict]]:
     """
-    PSF models of all detectors of exposures or stacks (``paths_stacks``, with their
-    saturation maps, default ``.satmap.fits`` next to them): ``<folders['psf']>/<name>.psf``
-    (PSFEx, one extension per detector) and ``<name>.cat`` (the PSF stars given to PSFEx);
-    with ``qc_plots`` also ``<name>.{selection,models,fwhm,ellipticity}.png`` in
-    ``<folders['qc_psf']>/stacks/`` and ``stack_models.png`` in ``qc_psf``. Existing
-    outputs are replaced.
+    PSF models of all detectors of the exposures, with their saturation maps in the same
+    order: ``<folders['psf']>/<name>.psf`` (PSFEx, one extension per detector) and
+    ``<name>.cat`` (the PSF stars given to PSFEx); with ``qc_plots`` also one figure of all
+    models, ``<setup name>.psf.models.png`` in ``qc_psf``. Existing outputs are replaced.
 
-    Returns the selection and model statistics per stack and detector.
+    Returns the selection and model statistics per exposure and detector.
     """
     folder = setup.folders["psf"]
-    folder_qc = os.path.join(setup.folders["qc_psf"], "stacks")
     cache = setup.local_cache_dir or setup.folders["temp"]
-    for f in (folder, folder_qc, cache):
+    for f in (folder, cache):
         make_folder(f)
-    if paths_satmaps is None:
-        paths_satmaps = [saturation_map_path(p) for p in paths_stacks]
     stacks = [
         _stack_files(p, m, folder, cache)
         for p, m in zip(paths_stacks, paths_satmaps, strict=True)
@@ -750,11 +576,8 @@ def build_stack_psf_models(
                 raise PipelineFileNotFoundError(f"PSF models: {files[key]} not found")
         for key in ("sex", "background", "stars", "model"):
             remove_file(files[key])
-        base = os.path.basename(files["model"]).removesuffix(".psf")
-        for path in glob.glob(os.path.join(folder_qc, f"*{base}*")):
-            remove_file(path)  # also the PSFEx check plots of earlier versions
 
-    # SExtractor: sources and background of every stack
+    # SExtractor: sources and background of every exposure
     sxs = SextractorSetup(setup=setup)
     sex_config = yml2config(
         path_yml=sxs.path_yml(preset="psf_stars"),
@@ -780,19 +603,12 @@ def build_stack_psf_models(
     )
 
     # PSF stars per detector, then the SExtractor outputs are no longer needed
-    stats = {}
-    qc = {}
+    stats = []
     for files in stacks:
-        base = os.path.basename(files["model"]).removesuffix(".psf")
-        qc[files["image"]] = {
-            k: os.path.join(folder_qc, f"{base}.{k}.png")
-            for k in ("selection", "models", "fwhm", "ellipticity")
-        }
         for key in ("sex", "background"):
             if not os.path.isfile(files[key]):
                 raise PipelineFileNotFoundError(f"SExtractor wrote no {files[key]}")
-        path_plot = qc[files["image"]]["selection"] if setup.qc_plots else None
-        stats[files["image"]] = _select_stack(files, path_plot)
+        stats.append(_select_stack(files))
         for key in ("sex", "background"):
             remove_file(files[key])
 
@@ -809,19 +625,12 @@ def build_stack_psf_models(
     run_commands_shell_parallel(
         cmds=cmds, n_jobs=setup.n_jobs, label="PSF models", raise_on_error=True
     )
-    for files in stacks:
-        _correct_stack_models(files, stats[files["image"]])
-
-    if setup.qc_plots:
-        for files in stacks:
-            infos, paths = stats[files["image"]], qc[files["image"]]
-            plot_stack_models(files["model"], infos, paths["models"])
-            plot_stack_variation(
-                files["model"], files["weight"], files["stars"], infos, paths
-            )
-        path_plot = os.path.join(setup.folders["qc_psf"], "stack_models.png")
-        plot_stack_summary(stats, path_plot)
-    for path, infos in stats.items():
+    for files, infos in zip(stacks, stats):
+        _correct_stack_models(files, infos)
         for info in infos:
-            log.info(f"PSF model {os.path.basename(path)}[{info['hdu']}]: {info}")
+            name = os.path.basename(files["image"])
+            log.info(f"PSF model {name}[{info['hdu']}]: {info}")
+    if setup.qc_plots:
+        path_plot = f"{setup.folders['qc_psf']}{setup.name}.psf.models.png"
+        plot_stack_summary(stats, path_plot)
     return stats

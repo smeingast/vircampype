@@ -24,6 +24,7 @@ from vircampype.tools.psfwing import (
     measure_wings,
     saturated_records,
 )
+from vircampype.tools.satmap import saturation_map_path
 
 NY, NX = SHAPE = 1920, 2560
 SATURATE = 40000.0
@@ -314,7 +315,9 @@ class TestMeasureWings(unittest.TestCase):
                 h["SATURATE"], h["GAIN"] = SATURATE, 40.0
                 hdul.append(fits.ImageHDU(d, h))
             hdul.writeto(cls.path_stack.replace(".fits", suffix))
-        cls.inputs = psf_inputs(cls.path_tile, [cls.path_stack])
+        cls.inputs = psf_inputs(
+            cls.path_tile, [cls.path_stack], [saturation_map_path(cls.path_stack)]
+        )
 
     def test_records_and_magnitudes(self):
         t = psfwing._read_field(self.inputs, self.path_2mass).sat

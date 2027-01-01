@@ -2912,6 +2912,16 @@ class SkyImagesResampled(SkyImagesProcessed):
             logger=log,
         )
 
+    def build_psf_models(self) -> None:
+        """PSFEx model of every detector of every exposure of the tile (4.0 PSF photometry;
+        see tools/psfmodel.py)."""
+        from vircampype.tools.psfmodel import build_stack_psf_models
+
+        print_header(header="PAWPRINT PSF MODELS", silent=self.setup.silent, right=None)
+        build_stack_psf_models(
+            self.paths_tile_inputs, self.paths_saturation_maps, self.setup
+        )
+
     def build_saturation_maps_stacks(self):
         """Count maps of the stacks: per stack extension, the number of pawprints of
         its offset whose same detector is saturated in a pixel. Always rebuilt (cheap;
@@ -4269,14 +4279,6 @@ class Stacks(SkyImages):
     def __init__(self, setup, file_paths=None):
         super(Stacks, self).__init__(setup=setup, file_paths=file_paths)
 
-    def build_psf_models(self):
-        """PSFEx model of every detector stack, with its QC plots (4.0 PSF photometry;
-        see tools/psfmodel.py)."""
-        from vircampype.tools.psfmodel import build_stack_psf_models
-
-        print_header(header="STACK PSF MODELS", silent=self.setup.silent, right=None)
-        return build_stack_psf_models(paths_stacks=self.paths_full, setup=self.setup)
-
 
 class Pawprints(SkyImages):
     """Single-exposure pawprint products, one MEF per raw exposure."""
@@ -4320,16 +4322,16 @@ class Tile(SkyImages):
         """The weight file of each tile image."""
         return self.paths_weights
 
-    def build_psf_mix(self, paths_stacks: list[str] | None) -> None:
+    def build_psf_mix(self, exposures: SkyImagesResampled | None) -> None:
         """
-        Write ``<tile>.psfmix.fits`` with all that the PSF photometry needs of the stacks
+        Write ``<tile>.psfmix.fits`` with all that the PSF photometry needs of the exposures
         (tools/psfmix.py).
 
         Parameters
         ----------
-        paths_stacks : list[str] | None
-            Stacks of the tile, with their PSF models in the folder ``psf``. None: there
-            are none, the file of an earlier run is checked instead.
+        exposures : SkyImagesResampled | None
+            The exposures the tile was made from, with their PSF models in the folder
+            ``psf``. None: they are gone, the file of an earlier run is checked instead.
         """
         from vircampype.tools.psfinputs import psf_inputs
         from vircampype.tools.psfmix import check_mix, mix_id, write_mix
@@ -4338,10 +4340,12 @@ class Tile(SkyImages):
         print_header(header="TILE PSF", silent=self.setup.silent, right=None)
         path = self.setup.path_coadd_psfmix
         path_tile, path_weight = self.paths_full[0], self.paths_weights[0]
-        if paths_stacks is None:
+        if exposures is None:
             check_mix(path, path_tile, path_weight)
         else:
-            inputs = psf_inputs(path_tile, paths_stacks)
+            inputs = psf_inputs(
+                path_tile, exposures.paths_tile_inputs, exposures.paths_saturation_maps
+            )
             wings = measure_wings(inputs, self.get_master_photometry().paths_full[0])
             write_mix(path, inputs, self.setup.folders["psf"], wings)
         logging.getLogger(__name__).info(f"PSF of the tile: {path}, ID {mix_id(path)}")
@@ -4367,7 +4371,7 @@ class Tile(SkyImages):
         # All inputs are read and checked before the fit, which takes long
         mix, identity = read_mix(path_mix, path_tile), mix_id(path_mix)
         logging.getLogger(__name__).info(f"PSF from {path_mix}, ID {identity}")
-        inputs = psf_inputs(path_tile, [], stacks=mix.stacks)
+        inputs = psf_inputs(path_tile, stacks=mix.stacks)
         header = fits.getheader(path_tile)
         master = self.get_master_photometry()
         reference = psfrows.read_reference(master, inputs.band, path_ctab)
@@ -4447,7 +4451,7 @@ class Tile(SkyImages):
         print_header(header="TILE QC PSF PHOTOMETRY", silent=setup.silent, right=None)
         path_tile, path = self.paths_full[0], setup.path_coadd_psf_sources
         mix = read_mix(setup.path_coadd_psfmix, path_tile)
-        inputs = psf_inputs(path_tile, [], stacks=mix.stacks)
+        inputs = psf_inputs(path_tile, stacks=mix.stacks)
         header = fits.getheader(path_tile)
         reference = psfrows.read_reference(
             self.get_master_photometry(),

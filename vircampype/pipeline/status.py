@@ -70,7 +70,6 @@ _PAWPRINT_STEPS = (
 _STACK_STEPS = (
     "stacks",
     "saturation_map_stacks",
-    "psf_models_stacks",
     "photometry_stacks",
     "qc_photometry_stacks",
     "qc_astrometry_stacks",
@@ -92,8 +91,9 @@ _TILE_STEPS = (
     "classification_tile",
     "public_catalog",
 )
-# The PSF photometry (4.0) needs everything of the tile and the stacks, nothing of the
-# pawprints
+# The PSF photometry (4.0) needs the PSF models of the resampled pawprints and everything of
+# the tile, nothing of the pawprint products and the stacks
+_PSF_MODELS = ("psf_models_resampled",)
 _PSF_STEPS = ("psf_mix_tile", "psf_photometry_tile", "qc_psf_photometry_tile")
 _TAIL = (*_PSF_STEPS, "qc_summary", "archive")
 
@@ -143,6 +143,8 @@ class PipelineStatus:
         Status of Statistics for Resampled, defaults to False.
     saturation_maps_resampled : bool
         Status of the pawprint saturation maps, defaults to False.
+    psf_models_resampled : bool
+        Status of the pawprint PSF models (4.0 PSF photometry), defaults to False.
     photometry_pawprints : bool
         Status of Photometry Pawprints, defaults to False.
     photerr_internal : bool
@@ -155,8 +157,6 @@ class PipelineStatus:
         Status of Stacks, defaults to False.
     saturation_map_stacks : bool
         Status of the stack saturation maps, defaults to False.
-    psf_models_stacks : bool
-        Status of the stack PSF models (4.0 PSF photometry), defaults to False.
     statistics_stacks : bool
         Status of Statistics Stacks, defaults to False.
     classification_stacks : bool
@@ -208,6 +208,7 @@ class PipelineStatus:
     resampled: bool = False
     statistics_resampled: bool = False
     saturation_maps_resampled: bool = False
+    psf_models_resampled: bool = False
     photometry_pawprints: bool = False
     photerr_internal: bool = False
     pawprints: bool = False
@@ -217,7 +218,6 @@ class PipelineStatus:
     public_catalog_pawprints: bool = False
     stacks: bool = False
     saturation_map_stacks: bool = False
-    psf_models_stacks: bool = False
     statistics_stacks: bool = False
     classification_stacks: bool = False
     photometry_stacks: bool = False
@@ -274,8 +274,9 @@ class PipelineStatus:
     def reset_from(self, step: str) -> None:
         """
         Clears `step` and everything that depends on it (later steps of its
-        group plus the tail, for a pawprint step without the PSF photometry of the
-        tile; a prefix step also clears the pawprint, stack and tile branches).
+        group plus the tail, for a pawprint or stack step without the PSF photometry of
+        the tile; a prefix step also clears the pawprint, stack and tile branches and
+        the PSF models).
         Does not save; callers save.
 
         Raises
@@ -291,6 +292,7 @@ class PipelineStatus:
             _PAWPRINT_STEPS,
             _STACK_STEPS,
             _TILE_STEPS,
+            _PSF_MODELS,
             _TAIL,
         ):
             if step in group:
@@ -298,10 +300,10 @@ class PipelineStatus:
         else:
             raise ValueError(f"Unknown pipeline step '{step}'")
         names = group[group.index(step) :] + (() if group is _TAIL else _TAIL)
-        if group is _PAWPRINT_STEPS:
+        if group in (_PAWPRINT_STEPS, _STACK_STEPS):
             names = tuple(n for n in names if n not in _PSF_STEPS)
         if group is _SCIENCE_PREFIX:
-            names += _PAWPRINT_STEPS + _STACK_STEPS + _TILE_STEPS
+            names += _PAWPRINT_STEPS + _STACK_STEPS + _TILE_STEPS + _PSF_MODELS
         for name in names:
             setattr(self, name, False)
 
@@ -350,9 +352,10 @@ class PipelineStatus:
         with open(path, "rb") as f:
             status = pickle.load(f)
         _check_version(path, status.pop("version", None))
-        if "phase3" in status:
-            log.warning("Dropping removed pipeline status key 'phase3'")
-            del status["phase3"]
+        for key in ("phase3", "psf_models_stacks"):
+            if key in status:
+                log.warning(f"Dropping removed pipeline status key '{key}'")
+                del status[key]
         self.update(**status)
 
     @property

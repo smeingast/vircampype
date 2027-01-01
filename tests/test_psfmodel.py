@@ -1,6 +1,5 @@
-"""Stack PSF models (tools/psfmodel.py): star selection, cutouts, LDAC writing, FWHM,
-plots and the setup switch. The SExtractor and PSFEx runs are checked on real stacks
-(dev run), not here."""
+"""PSF models of the exposures (tools/psfmodel.py): star selection, cutouts, LDAC writing,
+FWHM, plot and the setup switch. SExtractor and PSFEx are replaced by scripts."""
 
 import os
 import shutil
@@ -9,6 +8,7 @@ import unittest
 from subprocess import CalledProcessError
 from unittest import mock
 
+import matplotlib.pyplot as plt
 import numpy as np
 from astropy.io import fits
 from numpy.lib import recfunctions
@@ -19,6 +19,7 @@ from vircampype.pipeline.errors import PipelineFileNotFoundError, PipelineValueE
 from vircampype.tools import psfmix
 from vircampype.tools import psfmodel as pm
 from vircampype.tools import psfwing
+from vircampype.tools.satmap import saturation_map_path
 
 COLUMNS = (
     "XWIN_IMAGE",
@@ -290,53 +291,29 @@ class TestModelEvaluation(unittest.TestCase):
 
 
 class TestPlots(unittest.TestCase):
-    def test_plots_are_written(self):
-        stamp = gaussian(sx=1.1, sy=1.1).astype("f4")
-        planes = np.stack([stamp] + [np.zeros_like(stamp)] * 5)
-        hdus = [fits.PrimaryHDU()] + [model_hdu(planes) for _ in range(16)]
+    def test_summary(self):
+        """One figure for any number of exposures, each value at its place."""
         infos = [
-            {
-                "hdu": i,
-                "accepted": 100,
-                "fwhm": 2.6,
-                "ellipticity": 0.02,
-                "chi2": 1.0,
-                "selected": 3,
-                "detected": 5,
-                "fwhm_min": 2.2,
-                "fwhm_max": 3.0,
-                "shape": (80, 100),
-            }
-            for i in range(1, 17)
-        ]
-        rng = np.random.default_rng(2)
-        points = [
-            (rng.uniform(1, 5, 5), rng.uniform(10, 500, 5), np.arange(5) < 3)
-        ] * 16
-        with tempfile.TemporaryDirectory() as d:
-            path = os.path.join(d, "T_01.stack.psf")
-            fits.HDUList(hdus).writeto(path)
-            weight = os.path.join(d, "T_01.stack.weight.fits")
-            fits.HDUList(
-                [fits.PrimaryHDU()]
-                + [fits.ImageHDU(np.ones((80, 100), "f4")) for _ in range(16)]
-            ).writeto(weight)
-            stars = os.path.join(d, "T_01.stack.cat")
-            cols = [
-                fits.Column(name=c, format="D", array=np.array([10.0, 50.0]))
-                for c in ("XWIN_IMAGE", "YWIN_IMAGE")
+            [
+                {"hdu": i, "fwhm": 2 + 0.1 * i, "ellipticity": 0.1, "accepted": 100 + e}
+                for i in range(1, 17)
             ]
-            table = fits.BinTableHDU.from_columns(cols)
-            fits.HDUList(
-                [fits.PrimaryHDU()] + [fits.BinTableHDU(), table] * 16
-            ).writeto(stars)
-            out = {k: os.path.join(d, f"{k}.png") for k in ("fwhm", "ellipticity")}
-            pm.plot_stack_models(path, infos, os.path.join(d, "models.png"))
-            pm.plot_stack_selection(infos, points, "T", os.path.join(d, "sel.png"))
-            pm.plot_stack_variation(path, weight, stars, infos, out, n_grid=3)
-            pm.plot_stack_summary({"T_01.stack.fits": infos}, os.path.join(d, "s.png"))
-            for name in ("models", "sel", "fwhm", "ellipticity", "s"):
-                self.assertTrue(os.path.getsize(os.path.join(d, f"{name}.png")) > 0)
+            for e in range(30)
+        ]
+        infos[3][7]["accepted"] = 77
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "s.png")
+            with mock.patch("matplotlib.pyplot.close"):
+                pm.plot_stack_summary(infos, path)
+            figure = plt.gcf()
+            self.addCleanup(plt.close, figure)
+            self.assertGreater(os.path.getsize(path), 0)
+        fwhm, _, accepted = (
+            a.get_images()[0].get_array() for a in figure.axes if a.get_images()
+        )
+        self.assertEqual(fwhm.shape, (16, 30))
+        np.testing.assert_allclose(fwhm[:, 5], 2 + 0.1 * np.arange(1, 17))
+        self.assertEqual((accepted[7, 3], accepted[7, 4]), (77, 104))
 
 
 class TestSelectStack(unittest.TestCase):
@@ -349,7 +326,7 @@ class TestSelectStack(unittest.TestCase):
         self.folder = tmp.name
         image = os.path.join(self.folder, "T_01.stack.fits")
         self.files = pm._stack_files(
-            image, pm.saturation_map_path(image), self.folder, self.folder
+            image, saturation_map_path(image), self.folder, self.folder
         )
         for key in ("image", "weight", "satmap", "background"):
             value = 1 if key == "weight" else 0
@@ -362,18 +339,14 @@ class TestSelectStack(unittest.TestCase):
         fits.HDUList([fits.PrimaryHDU(), *hdus]).writeto(self.files["sex"])
 
     def test_selection(self):
-        with mock.patch.object(pm, "plot_stack_selection") as plot:
-            (info,) = pm._select_stack(self.files, None)
-            plot.assert_not_called()
-            pm._select_stack(self.files, "selection.png")
-            self.assertEqual(plot.call_args[0][3], "selection.png")
+        (info,) = pm._select_stack(self.files)
         self.assertGreaterEqual(info["selected"], pm.MIN_STARS)
         with fits.open(self.files["stars"]) as hdul:
             self.assertEqual(hdul[2].data["VIGNET"].shape, (info["selected"], 25, 25))
 
     def fails(self, message):
         with self.assertRaisesRegex(PipelineValueError, message):
-            pm._select_stack(self.files, None)
+            pm._select_stack(self.files)
 
     def test_source_of_the_ldac_headers_is_named(self):
         with fits.open(self.files["sex"]) as hdul:
@@ -415,7 +388,7 @@ class TestSelectStack(unittest.TestCase):
         """Only what is wrong with a file is a pipeline error that names it."""
         hdu = model_hdu(np.stack([gaussian().astype("f4")] * 6))
         for name, run in (
-            ("select_psf_stars", lambda: pm._select_stack(self.files, None)),
+            ("select_psf_stars", lambda: pm._select_stack(self.files)),
             ("psf_fwhm", lambda: pm._check_model(hdu, "T", {"hdu": 1})),
             ("psf_ellipticity", lambda: pm._check_model(hdu, "T", {"hdu": 1})),
         ):
@@ -448,12 +421,12 @@ class TestFailedPrograms(unittest.TestCase):
             setup = make_test_setup(
                 d,
                 build_psf_photometry=True,
-                build_stacks=True,
                 qc_plots=False,
                 bin_sex=program(d, "sex", sex),
                 bin_psfex=program(d, "psfex", psfex),
             )
-            pm.build_stack_psf_models([os.path.join(d, "T_01.stack.fits")], setup)
+            image = os.path.join(d, "T_01.stack.fits")
+            pm.build_stack_psf_models([image], [saturation_map_path(image)], setup)
 
     def test_step_stops(self):
         for ends, name, code in (
@@ -470,36 +443,56 @@ class TestFailedPrograms(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="one tile ") as d:
             setup = make_test_setup(d, build_psf_photometry=True)
             with self.assertRaisesRegex(PipelineValueError, "one tile .*no spaces"):
-                pm.build_stack_psf_models([os.path.join(d, "T_01.stack.fits")], setup)
+                pm.build_stack_psf_models(
+                    [os.path.join(d, "T.fits")], ["m.fits"], setup
+                )
 
 
 class TestQcPlots(unittest.TestCase):
     def test_only_with_qc_plots(self):
-        """The programs are replaced, SExtractor by one that leaves empty files."""
-        plots = ("plot_stack_models", "plot_stack_variation", "plot_stack_summary")
-        others = ("_correct_stack_models", "_select_stack")
-        new = dict.fromkeys(plots + others, mock.DEFAULT)
+        """One figure of all exposures. The programs are replaced, SExtractor by one that
+        leaves empty files."""
+        names = ("plot_stack_summary", "_correct_stack_models", "_select_stack")
         for on in (True, False):
             with self.subTest(qc_plots=on), tempfile.TemporaryDirectory() as d:
                 setup = make_test_setup(
                     d,
                     build_psf_photometry=True,
-                    build_stacks=True,
                     qc_plots=on,
                     bin_sex=program(
                         d, "sex", 'touch "$CATALOG_NAME" "$CHECKIMAGE_NAME"'
                     ),
                     bin_psfex=program(d, "psfex", "exit 0"),
                 )
-                stack = os.path.join(d, "T_01.stack.fits")
-                for suffix in (".fits", ".weight.fits", ".satmap.fits"):
-                    open(stack.replace(".fits", suffix), "w").close()
-                with mock.patch.multiple(pm, **new) as mocks:
-                    mocks["_select_stack"].return_value = [{"hdu": 1}]
-                    pm.build_stack_psf_models([stack], setup)
-                self.assertEqual([mocks[n].called for n in plots], [on] * 3)
-                path = mocks["_select_stack"].call_args[0][1]
-                self.assertEqual(path is not None, on)
+                images = [os.path.join(d, f"{n}.fits") for n in "BA"]
+                satmaps = [os.path.join(d, f"{n}.maps.fits") for n in "BA"]
+                for path in images:
+                    for file in (path, path.replace(".fits", ".weight.fits")):
+                        open(file, "w").close()
+                for path in satmaps:
+                    open(path, "w").close()
+                with mock.patch.multiple(
+                    pm, **dict.fromkeys(names, mock.DEFAULT)
+                ) as mocks:
+                    stats = [[{"hdu": 1}], [{"hdu": 2}]]
+                    mocks["_select_stack"].side_effect = stats
+                    out = pm.build_stack_psf_models(images, satmaps, setup)
+                self.assertEqual(out, stats)
+                files = [c[0][0] for c in mocks["_select_stack"].call_args_list]
+                self.assertEqual([f["image"] for f in files], images)
+                self.assertEqual([f["satmap"] for f in files], satmaps)
+                path = f"{setup.folders['qc_psf']}{setup.name}.psf.models.png"
+                calls = [mock.call(stats, path)] if on else []
+                self.assertEqual(mocks["plot_stack_summary"].call_args_list, calls)
+
+    def test_missing_satmap(self):
+        with tempfile.TemporaryDirectory() as d:
+            setup = make_test_setup(d, build_psf_photometry=True)
+            image = os.path.join(d, "A.fits")
+            for path in (image, image.replace(".fits", ".weight.fits")):
+                open(path, "w").close()
+            with self.assertRaisesRegex(PipelineFileNotFoundError, "none.fits not"):
+                pm.build_stack_psf_models([image], [f"{d}/none.fits"], setup)
 
 
 class TestSetupSwitch(unittest.TestCase):
@@ -507,11 +500,12 @@ class TestSetupSwitch(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             with self.assertRaisesRegex(PipelineValueError, "needs build_tile"):
                 make_test_setup(d, build_psf_photometry=True, build_tile=False)
-            for stacks in (True, False):  # without: the kept file of an earlier run
+            for stacks in (True, False):  # the PSF does not need them
                 setup = make_test_setup(
                     d, build_psf_photometry=True, build_stacks=stacks
                 )
-                self.assertEqual(os.path.isdir(setup.folders["psf"]), stacks)
+                self.assertEqual(os.path.isdir(setup.folders["stacks"]), stacks)
+                self.assertTrue(os.path.isdir(setup.folders["psf"]))
                 shutil.rmtree(setup.folders["object"])
             self.assertTrue(setup.folders["psf"].endswith("processing/psf/"))
 
