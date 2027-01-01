@@ -403,6 +403,26 @@ class TestCatalog(unittest.TestCase):
         rows["DEC"] += 1  # no Gaia star at all
         self.assertEqual(calibrate_positions("T", rows, header, share, gaia), default)
 
+    def test_shift_against_gaia_is_no_error(self):
+        """A common shift of all positions does not change scale and floor."""
+        rows, header, share, gaia = self.gaia_field(20000)
+        expected = calibrate_positions("T", rows, header, share, gaia)
+        rows["DEC"] += 20 / 3.6e6
+        p = calibrate_positions("T", rows, header, share, gaia)
+        self.assertAlmostEqual(p.scale, expected.scale, delta=0.02)
+        np.testing.assert_allclose(p.floor, expected.floor, atol=0.1)
+
+    def test_positions_that_do_not_fit_gaia(self):
+        """Errors ten times too large: nothing is believed, the defaults with a warning."""
+        rows, header, share, gaia = self.gaia_field(20000)
+        rows["DX"], rows["DY"] = rows["DX"] * 10, rows["DY"] * 10
+        with self.assertLogs(psfcatalog.log, "WARNING") as logs:
+            p = calibrate_positions("T", rows, header, share, gaia)
+        self.assertEqual(
+            p, PositionErrors(psfcatalog.POS_SCALE, psfcatalog.POS_FLOOR, 0, 0)
+        )
+        self.assertIn("the defaults are taken", logs.output[0])
+
     def test_rows_that_cannot_be_published(self):
         for change, message in (
             (lambda t: t["RA"].__setitem__(4, np.nan), "rows without a position"),
@@ -585,11 +605,15 @@ class TestCatalog(unittest.TestCase):
             ("QFLG", "", "psf.sources.fits: QFLG .'', 'Q'., not one of ABCDEHX"),
             ("SNR", np.nan, "psf.sources.fits: 1 usable rows without a positive SNR"),
             ("SNR", 0.0, "psf.sources.fits: 1 usable rows without a positive SNR"),
+            ("PSFERRV", 4, "psf.sources.fits: error model 4 .PSFERRV., this version"),
         ):
             with self.subTest(column=column, value=value):
                 files.write(path, files.build())
                 with fits.open(path, mode="update") as f:
-                    f[1].data[column][0] = value
+                    if column == "PSFERRV":
+                        f[1].header[column] = value
+                    else:
+                        f[1].data[column][0] = value
                     if column == "QFLG":
                         f[1].data[column][1] = "Q"
                 with open(path, "rb") as f:

@@ -381,6 +381,7 @@ class TestTileFit(unittest.TestCase):
             cat["SATSTAR"] = -1
             for c in ("DFLUX", "DX", "DY", "SNR", "RCHI2", "DSPREAD_MODEL"):
                 cat[c] = 1.0
+            cat["XYCORR"] = 0.0
             if len(x) > 1:  # no error of the double row that has no coverage
                 cat["DX"][0] = np.nan
             numbers = {"iterations": 5, "at_limit": 0, "noise": 1.0}
@@ -508,6 +509,24 @@ class TestTileFit(unittest.TestCase):
         win.satstars, win.start = np.zeros(0, int), np.zeros((2, 0))
         return block, win
 
+    def test_noise_of_the_core_only(self):
+        """The noise of a block is that of its own core, not of the window around it: two
+        blocks with the same window."""
+        block, win = self.window()
+        psf = window_psf(block, win)
+        residual = np.random.default_rng(2).normal(0, 1, win.image.shape)
+        residual[:, 1024:] *= 3
+        w, none = np.ones(win.image.shape, "f4"), np.zeros(0)
+        left, right = make_blocks((SIZE, SIZE))[:2]
+        self.assertEqual((left.x0, right.x0, right.cx0), (0, 0, 1024))
+        for b, expected in ((left, 1), (right, 3)):
+            width = psffit._residual_width(win, residual, w, none, none, psf, b.core)
+            self.assertAlmostEqual(width / expected, 1, delta=0.05)
+        # too few pixels: no value
+        win.good[:, 34:] = False
+        found = psffit._residual_width(win, residual, w, none, none, psf, left.core)
+        self.assertIsNone(found)
+
     def test_window_without_a_star(self):
         block, win = self.window()
         cat, model, sky, _ = psffit.fit_window(block, win, window_psf(block, win), 1.0)
@@ -542,8 +561,9 @@ class TestTileFit(unittest.TestCase):
         for c in ("DFLUX", "DX", "DY", "SNR", "DSPREAD_MODEL", "RCHI2"):
             ratio = np.asarray(b[c], float) / np.asarray(a[c], float)
             self.assertAlmostEqual(np.median(ratio), 1, delta=0.03, msg=c)
-        for line, noise in zip(lines, ("0.98", "0.66")):
-            self.assertRegex(line, f"median {noise}")
+        noise = [float(re.search(r"median ([\d.]+)", line)[1]) for line in lines]
+        self.assertAlmostEqual(noise[0], 1, delta=0.05)
+        self.assertAlmostEqual(noise[1] * 1.5 / noise[0], 1, delta=0.01)
 
     def test_position_errors_at_two_seeings(self):
         """Width of (position - truth) / error: x, y, and across the axes, for a PSF that
@@ -573,13 +593,17 @@ class TestTileFit(unittest.TestCase):
                 self.assertAlmostEqual(width, 1, delta=0.05, msg=f"{fwhm} px")
 
     def test_noise_between_the_blocks(self):
-        """The value of a block at its center, no steps, no value: the median."""
+        """The value of a block at its center, no steps, no value: that of the nearest
+        block with one."""
         blocks = make_blocks((2100, 3000))  # cores of 1024 px, the last 52 and 952 px
-        noise = {0: 0.8, 1: 1.2, 2: 1.0, 100: 1.1, 101: None, 200: 0.9}
+        noise = {0: 0.8, 1: 1.2, 2: 1.0, 100: 1.1, 101: None, 102: 1.3, 200: 0.9}
         x = np.array([511.5, 1535.5, 2523.5])
-        rows = [[0.8, 1.2, 1.0], [1.1, 1.0, 1.0], [0.9, 1.0, 1.0]]
+        rows = [[0.8, 1.2, 1.0], [1.1, None, 1.3], [0.9, 0.9, 1.3]]
         for y, row in zip((511.5, 1535.5, 2073.5), rows):
             found = psffit._noise_at(blocks, noise, x, np.full(3, y))
+            if row[1] is None:  # three blocks are as near
+                self.assertIn(found[1], (1.2, 1.1, 1.3))
+                row[1] = found[1]
             np.testing.assert_allclose(found, row, rtol=1e-12)
         x = np.arange(-1, 3001.0)  # over all edges
         found = psffit._noise_at(blocks, noise, x, np.full(len(x), 100.0))

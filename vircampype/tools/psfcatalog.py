@@ -74,6 +74,8 @@ FLOOR_SIGMA = 2.0  # mas, largest formal error of the stars of the floor
 FLOOR_STARS, SCALE_STARS = 30, 200
 SCALE_FLOORS = 2.0  # smallest formal error of the stars of the scale, in floors
 POS_ITER = 20
+SCALE_LIMITS = 0.5, 2.0  # a scale outside is not believed
+CORR_MAX = 0.95  # of the floor, as for the SX list
 # mag, of MAGERR. H: scatter of bright isolated stars in two tiles of the same field,
 # 14.0 +- 0.2 mmag. J, Ks: not measured, the floor of the SX list
 PHOT_FLOOR = {"J": 0.01, "H": 0.014, "Ks": 0.01}
@@ -271,7 +273,13 @@ def calibrate_positions(
     The floor is what the scatter of the bright stars has in excess of their errors and
     those of Gaia, as for the SX list (``estimate_astrms_floor``). The scale makes the
     robust width of (difference / error) of the faint stars 1. Each needs the other, so
-    both are repeated until they stay.
+    both are repeated until they stay. Without enough stars for one of them it keeps its
+    default; if the result does not settle or is not plausible, both do.
+
+    The errors of Gaia are those of the master at its epoch plus the proper-motion error
+    over the time to the epoch of the row. The covariance of the two is not known here:
+    exact for a master at the epoch of Gaia, and good for rows within about a year of
+    the epoch of a moved master.
 
     Parameters
     ----------
@@ -302,26 +310,37 @@ def calibrate_positions(
     diff, var, cov = diff[:, known], var[:, known], cov[:, known]
     formal = np.sqrt(cov[:2].max(axis=0))  # of the worse axis
 
-    scale, floor, n_scale, n_floor = POS_SCALE, POS_FLOOR, 0, 0
+    # The stars of each are fixed, so that the repeats cannot jump between two answers
+    bright = POS_SCALE * formal < FLOOR_SIGMA
+    faint = POS_SCALE * formal > SCALE_FLOORS * max(POS_FLOOR[:2])
+    n_floor = int(bright.sum()) if bright.sum() >= FLOOR_STARS else 0
+    n_scale = int(faint.sum()) if faint.sum() >= SCALE_STARS else 0
+    # a common shift is no error of the single star (the floor takes it out itself)
+    shifted = diff[:, faint]
+    if n_scale:
+        shifted = shifted - np.median(shifted, axis=1, keepdims=True)
+    scale, floor, same = POS_SCALE, POS_FLOOR, False
     for _ in range(POS_ITER):
-        before = scale, floor
-        k = scale * formal < FLOOR_SIGMA
-        *measured, n = estimate_astrms_floor(
-            *diff[:, k], *(scale**2 * cov[:, k]), *var[:, k]
-        )
-        good = n >= FLOOR_STARS and min(measured[:2]) > 0
-        floor, n_floor = (tuple(measured), n) if good else (POS_FLOOR, 0)
-        k = scale * formal > SCALE_FLOORS * max(floor[:2])
-        n_scale = int(k.sum())
-        if n_scale < SCALE_STARS:
-            scale, n_scale = POS_SCALE, 0
-        else:
-            total = _with_floor(cov[:, k], scale, floor)[:2] + var[:, k]
-            pull = diff[:, k] / np.sqrt(total)
-            pull -= np.median(pull, axis=1, keepdims=True)
-            scale *= 1.4826 * float(np.median(np.abs(pull)))
-        if np.allclose((scale, *floor), (before[0], *before[1]), rtol=1e-4, atol=1e-4):
+        before = scale, *floor
+        if n_floor:
+            a1, a2, r, n_floor = estimate_astrms_floor(
+                *diff[:, bright], *(scale**2 * cov[:, bright]), *var[:, bright]
+            )
+            floor = a1, a2, float(np.clip(r, -CORR_MAX, CORR_MAX))
+        if n_scale:
+            total = _with_floor(cov[:, faint], scale, floor)[:2] + var[:, faint]
+            scale *= 1.4826 * float(np.median(np.abs(shifted / np.sqrt(total))))
+        same = np.allclose((scale, *floor), before, rtol=1e-4, atol=1e-4)
+        if same:
             break
+    low, high = SCALE_LIMITS
+    if not (same and low <= scale <= high and min(floor[:2]) > 0):  # also stops NaN
+        log.warning(
+            f"PSF positions of {name} against Gaia: no usable scale and floor of the "
+            f"errors (scale {scale:.3g}, floor {floor[0]:.3g} and {floor[1]:.3g} mas "
+            f"from {n_scale} and {n_floor} stars), the defaults are taken"
+        )
+        scale, floor, n_scale, n_floor = POS_SCALE, POS_FLOOR, 0, 0
     a1, a2, r = floor
     log.info(
         f"PSF positions of {name} against Gaia, {diff.shape[1]} isolated stars: scale of "
@@ -577,7 +596,7 @@ def write_catalog(
     zero_point : tuple[float, float, int]
         Zero point of the PSF fluxes, its error, number of stars.
     k_sigma : float
-        Noise scale of the fit.
+        Noise of the detection over that of the weight map.
     mix_id : str
         Identity of the kept file.
     wing_radius : float
@@ -595,7 +614,7 @@ def write_catalog(
         ("PSFNZP", n, "Number of stars of PSFZP"),
         ("PSFERRV", ERROR_MODEL, "Version of the error model"),
         ("PSFFSCAL", FLUX_SCALE, "Scale of the formal flux errors"),
-        ("PSFKSIG", k_sigma, "Noise of the detection in units of the weight map"),
+        ("PSFKSIG", k_sigma, "Detection noise over noise of the weight map"),
         ("PSFMIXID", mix_id, ""),
         ("PSFWINGR", wing_radius, "PSF wings measured to this radius (px)"),
         ("CSCOMMIT", CSCOMMIT, "crowdsource version"),
@@ -646,6 +665,11 @@ def refresh_catalog(path: str, floor: float | None) -> None:
         if other := set(data["QFLG"]) - set(FLAGS):
             raise PipelineValueError(f"QFLG {sorted(other)}, not one of {FLAGS}")
         usable = data["QFLG"] != "X"
+        if (version := hdul[1].header.get("PSFERRV")) != ERROR_MODEL:
+            raise PipelineValueError(
+                f"error model {version} (PSFERRV), this version has {ERROR_MODEL}: "
+                f"build the catalog again"
+            )
         floor = photometric_floor(floor, read_band(hdul[0].header, path))
         err = magnitude_errors(data["SNR"], floor)
         if bad := (usable & ~np.isfinite(err)).sum():

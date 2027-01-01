@@ -94,6 +94,7 @@ PEAK_BRIGHT = 100.0  # significance of the peak pixel above which a star is brig
 DEBLEND_RADIUS = 12.0  # px around the masks of saturated stars, peaks are not split
 SKY_RADIUS = 60  # px around them that are no blank sky; the larger of the two zones
 STAMP_PIXELS = 1_000_000  # of the stamps whose errors are computed together
+DET_MIN = 1e-6  # of the position matrix over the product of its diagonal: else singular
 SUPPORT_MIN = 0.8  # share of the PSF on usable pixels of a VALID source
 SHAPES = ("FWHM", "ELLIPTICITY")  # px, 1 - b/a; see source_shapes
 SHAPE_WEIGHT = 1.5  # sigma of the weight of the moments / sigma of the tile PSF
@@ -348,21 +349,33 @@ def noise_width(b: Block) -> tuple[bool, float | None]:
         return False, None
     psf = window_psf(b, win)
     blank = _blank_sky(win, _TILE[0].fwhm)
+    if blank.sum() < MIN_BLANK:
+        return True, None
     diff = win.image - win.background
     return True, _lower_width(_significance(diff, win.isig(), psf)[blank])
 
 
 def _residual_width(
-    win: Window, residual: np.ndarray, w: np.ndarray, x, y, psf: StackPSF
+    win: Window,
+    residual: np.ndarray,
+    w: np.ndarray,
+    x: np.ndarray,
+    y: np.ndarray,
+    psf: StackPSF,
+    core: tuple[slice, slice],
 ) -> float | None:
-    """``_lower_width`` of the significance image of the residual of the fit, away from
-    all fitted sources (x, y in the window) and from saturated stars: the noise of the
-    window in units of the one the fit was made with."""
-    sources = np.ones(win.image.shape, bool)
-    i, j = (np.clip(np.rint(q).astype(int), 0, SIZE - 1) for q in (y, x))
-    sources[i, j] = False
-    away = ndimage.distance_transform_edt(sources) > NOISE_RADIUS * _TILE[0].fwhm
-    blank = _inside(win.good & (win.to_sat > SKY_RADIUS) & away)
+    """``_lower_width`` of the significance image of the residual of the fit in the core
+    of the window, away from all fitted sources (x, y in the window) and from saturated
+    stars: the noise of the block in units of the one the fit was made with."""
+    blank = np.zeros(win.image.shape, bool)
+    blank[core] = _inside(win.good & (win.to_sat > SKY_RADIUS))[core]
+    if len(x):
+        sources = np.ones(win.image.shape, bool)
+        i, j = (np.clip(np.rint(q).astype(int), 0, SIZE - 1) for q in (y, x))
+        sources[i, j] = False
+        blank &= ndimage.distance_transform_edt(sources) > NOISE_RADIUS * _TILE[0].fwhm
+    if blank.sum() < MIN_BLANK:
+        return None
     return _lower_width(_significance(residual, w, psf)[blank])
 
 
@@ -439,7 +452,8 @@ def _fit_errors(
     Returns
     -------
     dict[str, ndarray]
-        ``dflux`` (at a fixed position; a free one adds less than 1 %), ``dx``, ``dy``
+        ``dflux`` (at a fixed position; a free one adds less than 1 % for a star on good
+        pixels, more beside masked ones), ``dx``, ``dy``
         (px), ``corr`` (correlation of the errors in x and y) and ``support``, the share
         of the PSF in 19 x 19 px on good pixels.
     """
@@ -451,7 +465,8 @@ def _fit_errors(
     for sz in np.unique(sizes):
         idx = np.flatnonzero(sizes == sz)
         h = sz // 2
-        for part in np.array_split(idx, len(idx) * sz**2 // STAMP_PIXELS + 1):
+        parts = max(len(idx) * int(sz) ** 2 // STAMP_PIXELS, len(idx) // 500) + 1
+        for part in np.array_split(idx, parts):
             ws = np.array(
                 [
                     wp[a - h : a + h + 1, b - h : b + h + 1]
@@ -473,7 +488,8 @@ def _fit_errors(
                 hxx, hyy = hxx - hfx**2 / hff, hyy - hfy**2 / hff
                 hxy = hxy - hfx * hfy / hff
                 det = hxx * hyy - hxy**2
-                ok = (hff > 0) & (hxx > 0) & (det > 0) & (flux[part] != 0)
+                ok = (hff > 0) & (hxx > 0) & (det > DET_MIN * hxx * hyy)
+                ok &= np.isfinite(flux[part]) & (flux[part] != 0)
                 f2 = det * flux[part] ** 2
                 new = {
                     "dflux": np.where(hff > 0, 1 / np.sqrt(hff), np.inf),
@@ -664,7 +680,7 @@ def _fit_block(
     residual = win.image - sky - model
     xy, star = np.array([cat["X_TILE"], cat["Y_TILE"]]), np.asarray(cat["SATSTAR"])
     numbers["noise"] = _residual_width(
-        win, residual, win.isig(k_sigma), xy[0] - b.x0, xy[1] - b.y0, psf
+        win, residual, win.isig(k_sigma), xy[0] - b.x0, xy[1] - b.y0, psf, b.core
     )
     xy[:, star >= 0] = _TILE[0].records[:, star[star >= 0]]
     cat = cat[b.in_core(*xy)]
@@ -750,22 +766,26 @@ def _noise_at(
         All blocks of the tile.
     noise : dict[int, float | None]
         Noise of the fitted blocks by number, see ``_residual_width``. A block without a
-        value takes the median of the others; 1 if no block has one.
+        value takes that of the nearest block with one; 1 if no block has one.
     x, y : ndarray
         Positions (px).
     """
-    known = [v for v in noise.values() if v is not None]
-    default = float(np.median(known)) if known else 1.0
     rows, columns = (
         sorted({getattr(b, k) for b in blocks}) for k in ("cy0", "cx0")
     )  # starts of the cores
-    grid = np.empty((len(rows), len(columns)))
+    grid = np.full((len(rows), len(columns)), np.nan)
     cy, cx = np.empty(len(rows)), np.empty(len(columns))
     for b in blocks:
         i, j = rows.index(b.cy0), columns.index(b.cx0)
-        value = noise.get(b.number)
-        grid[i, j] = default if value is None else value
+        grid[i, j] = np.nan if noise.get(b.number) is None else noise[b.number]
         cy[i], cx[j] = (b.cy0 + b.cy1 - 1) / 2, (b.cx0 + b.cx1 - 1) / 2
+    if (missing := np.isnan(grid)).all():
+        grid[:] = 1.0
+    else:
+        nearest = ndimage.distance_transform_edt(
+            missing, return_distances=False, return_indices=True
+        )
+        grid = grid[tuple(nearest)]
     at = [np.interp(q, c, np.arange(len(c))) for q, c in ((y, cy), (x, cx))]
     return ndimage.map_coordinates(grid, at, order=1, mode="nearest")
 
@@ -1012,12 +1032,14 @@ class TileFit:
     def _check(self, cat: Table) -> None:
         """Every source has a position, a VALID one also a usable error and shift."""
         valid = np.asarray(cat["VALID"])
-        for c in ("DFLUX", "DX", "DY", "RA", "DEC"):
+        for c in ("DFLUX", "DX", "DY", "XYCORR", "RA", "DEC"):
             bad = (valid | (c in ("RA", "DEC"))) & ~np.isfinite(
                 np.asarray(cat[c], float)
             )
             if c == "DFLUX":
                 bad |= valid & ~(np.asarray(cat[c]) > 0)
+            if c == "XYCORR":
+                bad |= valid & ~(np.abs(np.asarray(cat[c])) < 1)
             if bad.any():
                 raise PipelineValueError(
                     f"{self.tile.path_tile}: {bad.sum()} sources with a bad {c}"

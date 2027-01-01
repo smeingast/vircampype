@@ -1756,7 +1756,8 @@ class Pipeline:
             )
         log.info(
             "Refreshing photometry with photometric_error_floor="
-            f"{self.setup.photometric_error_floor}"
+            f"{self.setup.photometric_error_floor}, psf_photometric_error_floor="
+            f"{self.setup.psf_photometric_error_floor}"
         )
 
         # Photometric cards first: the source lists copy them from the images
