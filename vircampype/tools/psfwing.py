@@ -46,6 +46,7 @@ from vircampype.fits.tables.sources import MasterPhotometry2Mass
 from vircampype.pipeline.errors import PipelineValueError
 from vircampype.tools.psfinputs import (
     BANDS,
+    ClipLog,
     DetectorHdu,
     PsfInputs,
     catalog_positions,
@@ -463,10 +464,11 @@ def _tile_law(t: _Field) -> tuple[Wing, float]:
 
 
 def _paste(
-    detectors: list[DetectorHdu], shape: tuple[int, int]
+    detectors: list[DetectorHdu], shape: tuple[int, int], clip_log: ClipLog
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Image and weight of the detectors of one exposure on the tile grid, and the
-    pixels that are good there: covered, finite, not saturated."""
+    """Image and weight of the detectors of one exposure on the tile grid, without the
+    pixels that the coadd rejected, and the pixels that are good there: covered, finite,
+    not saturated."""
     image, weight = np.zeros(shape, "f4"), np.zeros(shape, "f4")
     good = np.zeros(shape, bool)
     for s in detectors:
@@ -475,6 +477,7 @@ def _paste(
         part = np.s_[ya - s.y0 : yb - s.y0, xa - s.x0 : xb - s.x0]
         paths = (s.path, s.path_weight, s.path_satmap)
         i, w, n = (read_pixels(path, s.hdu, part) for path in paths)
+        clip_log.reject(w, s, xa, ya)
         ok = np.isfinite(i) & np.isfinite(w) & (w > 0)
         image[ya:yb, xa:xb][ok], weight[ya:yb, xa:xb][ok] = i[ok], w[ok]
         good[ya:yb, xa:xb][ok] = ((n == 0) & (i < s.saturate))[ok]
@@ -523,7 +526,9 @@ def _detector_light(
     return out
 
 
-def measure_wings(inputs: PsfInputs, path_2mass: str) -> list[fits.BinTableHDU]:
+def measure_wings(
+    inputs: PsfInputs, path_2mass: str, clip_log: ClipLog
+) -> list[fits.BinTableHDU]:
     """
     Measure the wing laws of the exposures of a tile and the flux scales of their
     detectors.
@@ -535,6 +540,8 @@ def measure_wings(inputs: PsfInputs, path_2mass: str) -> list[fits.BinTableHDU]:
     path_2mass : str
         2MASS master of the tile (columns RAJ2000, DEJ2000 and the magnitude in the
         band of the tile, in extension 1).
+    clip_log : ClipLog
+        Pixels that the coadd of the tile rejected; they are not used.
 
     Returns
     -------
@@ -556,7 +563,7 @@ def measure_wings(inputs: PsfInputs, path_2mass: str) -> list[fits.BinTableHDU]:
     rows, laws = [], []
     for number in sorted({s.exposure for s in inputs.detectors}):
         own = [s for s in inputs.detectors if s.exposure == number]
-        image, weight, good = _paste(own, inputs.shape)
+        image, weight, good = _paste(own, inputs.shape, clip_log)
         with named_errors(own[0].path):
             found = _measure_profiles(replace(field, image=image, weight=weight))
         d = _drop_bad_stars(found, good)

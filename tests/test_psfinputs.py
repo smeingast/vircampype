@@ -3,12 +3,19 @@
 import os
 import tempfile
 import unittest
+from types import SimpleNamespace
 
 import numpy as np
 from astropy.io import fits
 
 from vircampype.pipeline.errors import PipelineFileNotFoundError, PipelineValueError
-from vircampype.tools.psfinputs import PsfInputs, psf_inputs, read_band, replacing
+from vircampype.tools.psfinputs import (
+    ClipLog,
+    PsfInputs,
+    psf_inputs,
+    read_band,
+    replacing,
+)
 from vircampype.tools.satmap import saturation_map_path
 
 WCS = {
@@ -53,6 +60,18 @@ class TestReplacing(unittest.TestCase):
                 f.write("half")
             raise ZeroDivisionError
         self.assertEqual(os.listdir(folder), ["a.fits"])
+
+
+class TestClipLog(unittest.TestCase):
+    def test_reject_in_a_part_of_a_detector(self):
+        """The part begins at column 10 and row 20 of the tile. Pixels next to it must not
+        come back at its other side."""
+        x, y = (11, 15, 10, 16, 12, 12), (21, 23, 22, 22, 20, 24)  # 1-based
+        pixels = np.array(list(zip(x, y)), [("x", "i4"), ("y", "i4")])
+        s = SimpleNamespace(exposure=2, detector=7)
+        weight = np.ones((3, 5))
+        ClipLog("log", {(2, 7): pixels}).reject(weight, s, 10, 20)
+        self.assertEqual(np.argwhere(weight == 0).tolist(), [[0, 0], [2, 4]])
 
 
 class TestPsfInputs(unittest.TestCase):

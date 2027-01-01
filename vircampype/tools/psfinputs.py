@@ -25,6 +25,8 @@ from vircampype.tools.wcstools import integer_wcs_offset
 
 __all__ = [
     "BANDS",
+    "CLIP_RESET",
+    "ClipLog",
     "PsfInputs",
     "DetectorHdu",
     "catalog_positions",
@@ -33,6 +35,7 @@ __all__ = [
     "positive_card",
     "psf_inputs",
     "read_band",
+    "read_clip_log",
     "read_headers",
     "read_pixels",
     "replacing",
@@ -44,6 +47,9 @@ BANDS = ("J", "H", "Ks")
 
 # Catalog columns every later step relies on (others are checked where they are used)
 CATALOG_COLUMNS = ("NUMBER", "XWIN_IMAGE", "YWIN_IMAGE", "IMAFLAGS_ISO")
+
+# A tile that is there with its weight and its clip log is not made again
+CLIP_RESET = "delete the clip log and reset the run from 'tile'"
 
 
 @dataclass(frozen=True)
@@ -84,6 +90,25 @@ class PsfInputs:
             sorted(self.detectors, key=lambda s: (s.exposure, s.detector))
         )
         object.__setattr__(self, "detectors", detectors)
+
+
+@dataclass(frozen=True)
+class ClipLog:
+    """Pixels that SWarp rejected in the coadd of the tile."""
+
+    path: str
+    # by exposure and detector, fields x and y: tile pixels, 1-based. Where SWarp rejects
+    # both of two inputs, x is one too large
+    pixels: dict[tuple[int, int], np.ndarray]
+
+    def reject(self, weight: np.ndarray, s: DetectorHdu, x0: int, y0: int) -> None:
+        """Set the weight of a detector, or a part of it, to 0 where the coadd rejected it.
+        The first pixel of ``weight`` is at column x0 and row y0 of the tile, 0-based."""
+        pixels = self.pixels[s.exposure, s.detector]
+        row, column = pixels["y"] - 1 - y0, pixels["x"] - 1 - x0
+        on = (row >= 0) & (row < weight.shape[0])
+        on &= (column >= 0) & (column < weight.shape[1])
+        weight[row[on], column[on]] = 0
 
 
 @contextlib.contextmanager
@@ -129,6 +154,33 @@ def catalog_positions(catalog: fits.FITS_rec) -> np.ndarray:
     if bad := int((~np.isfinite(xy).all(axis=0)).sum()):
         raise PipelineValueError(f"{bad} sources without a position")
     return np.array(xy)
+
+
+def read_clip_log(path: str, inputs: PsfInputs) -> ClipLog:
+    """Clip log of the coadd of the tile. Its input numbers count the detectors of all
+    exposures from 0, in the order of ``inputs``, that of the input list of the coadd."""
+    if not os.path.isfile(path):
+        raise PipelineFileNotFoundError(
+            f"{path}: no clip log of the tile: reset the run from 'tile'"
+        )
+    columns = [("input", "i4"), ("x", "i4"), ("y", "i4"), ("sigma", "f4")]
+    with warnings.catch_warnings():
+        # a coadd without a rejected pixel
+        warnings.filterwarnings("ignore", ".*input contained no data", UserWarning)
+        try:
+            lines = np.loadtxt(path, dtype=columns, ndmin=1)
+        except ValueError as e:
+            raise PipelineValueError(f"{path}: damaged: {e}: {CLIP_RESET}") from e
+    lines = lines[np.argsort(lines["input"], kind="stable")]
+    number, n = lines["input"], len(inputs.detectors)
+    if len(other := number[(number < 0) | (number >= n)]):
+        raise PipelineValueError(
+            f"{path}: names input {other[0]}, the exposures of the tile are the inputs 0 to "
+            f"{n - 1}: {CLIP_RESET}"
+        )
+    parts = np.split(lines, np.searchsorted(number, np.arange(1, n)))
+    keys = [(s.exposure, s.detector) for s in inputs.detectors]
+    return ClipLog(path, dict(zip(keys, parts, strict=True)))
 
 
 def read_headers(path: str) -> list[fits.Header]:

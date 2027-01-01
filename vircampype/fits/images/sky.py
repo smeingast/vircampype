@@ -4333,7 +4333,7 @@ class Tile(SkyImages):
             The exposures the tile was made from, with their PSF models in the folder
             ``psf``. None: they are gone, the file of an earlier run is checked instead.
         """
-        from vircampype.tools.psfinputs import psf_inputs
+        from vircampype.tools.psfinputs import psf_inputs, read_clip_log
         from vircampype.tools.psfmix import check_mix, mix_id, write_mix
         from vircampype.tools.psfwing import measure_wings
 
@@ -4346,14 +4346,10 @@ class Tile(SkyImages):
             inputs = psf_inputs(
                 path_tile, exposures.paths_tile_inputs, exposures.paths_saturation_maps
             )
-            wings = measure_wings(inputs, self.get_master_photometry().paths_full[0])
-            write_mix(
-                path,
-                inputs,
-                self.setup.folders["psf"],
-                wings,
-                self.setup.path_coadd_cliplog,
-            )
+            clip_log = read_clip_log(self.setup.path_coadd_cliplog, inputs)
+            path_2mass = self.get_master_photometry().paths_full[0]
+            wings = measure_wings(inputs, path_2mass, clip_log)
+            write_mix(path, inputs, self.setup.folders["psf"], wings, clip_log)
         logging.getLogger(__name__).info(f"PSF of the tile: {path}, ID {mix_id(path)}")
 
     def build_psf_catalog(self) -> None:

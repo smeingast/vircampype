@@ -14,7 +14,7 @@ from scipy.spatial import cKDTree
 
 from vircampype.pipeline.errors import PipelineFileNotFoundError, PipelineValueError
 from vircampype.tools import psfwing
-from vircampype.tools.psfinputs import psf_inputs
+from vircampype.tools.psfinputs import ClipLog, PsfInputs, psf_inputs
 from vircampype.tools.psfwing import (
     R_NEAR,
     RADII,
@@ -65,6 +65,19 @@ def _render(law, x, y, flux) -> np.ndarray:
         box = np.s_[ya : ya + yy.size, xa : xa + xx.size]
         image[box] += f0 * law(np.hypot(xx - x0, yy - y0))
     return image.astype("f4")
+
+
+def _clip_log(inputs: PsfInputs, x=(), y=()) -> ClipLog:
+    """Tile pixels (0-based) that the coadd rejected in every detector that has them."""
+    pixels = np.array(
+        [(a + 1, b + 1) for a, b in zip(x, y)], [("x", "i4"), ("y", "i4")]
+    )
+    keys = [(s.exposure, s.detector) for s in inputs.detectors]
+    return ClipLog("T.clip.log", dict.fromkeys(keys, pixels))
+
+
+def _measure(inputs: PsfInputs, path_2mass: str) -> list[fits.BinTableHDU]:
+    return measure_wings(inputs, path_2mass, _clip_log(inputs))
 
 
 class TestWing(unittest.TestCase):
@@ -410,7 +423,7 @@ class TestMeasureWings(unittest.TestCase):
 
     def test_other_band(self):
         with self.assertRaisesRegex(PipelineValueError, "band Y is not one of"):
-            measure_wings(replace(self.inputs, band="Y"), self.path_2mass)
+            _measure(replace(self.inputs, band="Y"), self.path_2mass)
 
     def test_profile_of_a_star(self):
         field = psfwing._read_field(self.inputs, self.path_2mass)
@@ -447,7 +460,7 @@ class TestMeasureWings(unittest.TestCase):
         self.assertTrue(80 < law.r[-1] < radius)
 
     def test_scales_and_laws_of_an_exposure(self):
-        hdus = measure_wings(self.inputs, self.path_2mass)
+        hdus = _measure(self.inputs, self.path_2mass)
         self.assertEqual([h.name for h in hdus], ["SCALE", "TILE_LAW", "I_001"])
         wings, scale, tile_law = load_wings(hdus, "T")
         self.assertEqual(sorted(scale), [(1, 1), (1, 2)])
@@ -475,6 +488,33 @@ class TestMeasureWings(unittest.TestCase):
         r = np.array([35.0, 50.0, 70.0])
         np.testing.assert_allclose(wings[1](r), self.tile_law(r) / g_exp, rtol=0.025)
 
+    def test_rejected_pixels_are_not_measured(self):
+        """Hits in the exposure that are not in the tile, next to the core of 2 of 3
+        unsaturated stars."""
+        clean = _measure(self.inputs, self.path_2mass)[0]
+        hit = np.arange(len(self.x) - 10) % 3 > 0
+        x, y = (np.rint(a[:-10][hit]).astype(int) for a in (self.x + 3, self.y))
+
+        def hits(hdul):
+            for h, s in zip(hdul[1:], self.inputs.detectors):
+                on = (x >= s.x0) & (x < s.x0 + s.shape[1])
+                h.data[y[on], x[on] - s.x0] += 20000
+
+        path = self.changed_file(self.path_exposure, hits)
+        detectors = tuple(replace(s, path=path) for s in self.inputs.detectors)
+        inputs = replace(self.inputs, detectors=detectors)
+        log = _clip_log(inputs, x, y)
+        image, weight, good = psfwing._paste(list(detectors), SHAPE, log)
+        for a in (image, weight, good):
+            self.assertFalse(a[y, x].any())
+        self.assertEqual((weight == 0).sum(), len(set(zip(x, y))))
+        with_hits = _measure(inputs, self.path_2mass)[0]
+        without = measure_wings(inputs, self.path_2mass, log)[0]
+        self.assertTrue((without.data["NSTARS"] < 0.5 * clean.data["NSTARS"]).all())
+        g, bad, same = (h.data["G"] for h in (clean, with_hits, without))
+        self.assertTrue((bad - g > 0.015).all())
+        np.testing.assert_allclose(same, g, atol=0.002)
+
     def changed_file(self, suffix, change) -> str:
         """Copy of a file of the tile or exposure after ``change(hdul)``."""
         path = os.path.join(self.folder, "changed" + os.path.basename(suffix))
@@ -495,7 +535,7 @@ class TestMeasureWings(unittest.TestCase):
         with self.assertRaisesRegex(
             PipelineValueError, "T_01.resamp.fits: wing law: no unsaturated star"
         ):
-            measure_wings(replace(self.inputs, detectors=detectors), self.path_2mass)
+            _measure(replace(self.inputs, detectors=detectors), self.path_2mass)
 
     def test_magnitudes_of_the_band_of_the_tile(self):
         """In Ks the stars are chosen by Kmag; their H is no use then."""
@@ -508,16 +548,16 @@ class TestMeasureWings(unittest.TestCase):
 
         path = self.changed_file(self.path_2mass, red)
         with self.assertLogs("vircampype.tools.psfwing", "INFO") as logs:
-            old = measure_wings(self.inputs, self.path_2mass)
+            old = _measure(self.inputs, self.path_2mass)
         n = old[0].data["NSTARS"]
         expected = f"{(n < 15).sum()} of 2 detectors have fewer than 15 unsaturated"
         self.assertIn(expected, "".join(logs.output))
-        new = measure_wings(replace(self.inputs, band="Ks"), path)
+        new = _measure(replace(self.inputs, band="Ks"), path)
         for a, b in zip(new, old):
             for c in a.data.names:
                 np.testing.assert_array_equal(a.data[c], b.data[c])
         with self.assertRaisesRegex(PipelineValueError, "no saturated star usable"):
-            measure_wings(self.inputs, path)
+            _measure(self.inputs, path)
 
     def test_law_not_measured_far_enough(self):
         # without the stars of H < 7.5 there is no halo to measure: extrapolated
@@ -526,7 +566,7 @@ class TestMeasureWings(unittest.TestCase):
 
         path = self.changed_file(self.path_2mass, faint)
         with self.assertLogs("vircampype.tools.psfwing", "INFO") as logs:
-            hdus = measure_wings(self.inputs, path)
+            hdus = _measure(self.inputs, path)
         radius = hdus[0].header["PSFWINGR"]
         self.assertTrue(30 <= radius < 150)
         self.assertRegex(logs.output[0], rf"T.fits: wing law .* to {radius:g} px")
@@ -538,7 +578,7 @@ class TestMeasureWings(unittest.TestCase):
             mock.patch.object(psfwing, "_reached", return_value=27.0),
             self.assertRaisesRegex(PipelineValueError, message),
         ):
-            measure_wings(self.inputs, path)
+            _measure(self.inputs, path)
 
     def test_law_that_grows_outwards_names_the_file(self):
         s = 1e-3 * RADII**-3.0
@@ -552,7 +592,7 @@ class TestMeasureWings(unittest.TestCase):
                 ),
                 self.assertRaisesRegex(PipelineValueError, f"{name}.*: outer slope"),
             ):
-                measure_wings(self.inputs, self.path_2mass)
+                _measure(self.inputs, self.path_2mass)
 
     def profiles(self) -> dict[str, np.ndarray]:
         return psfwing._measure_profiles(
@@ -574,7 +614,7 @@ class TestMeasureWings(unittest.TestCase):
                 self.subTest(message),
                 self.assertRaisesRegex(PipelineValueError, message),
             ):
-                measure_wings(replace(self.inputs, **changes), self.path_2mass)
+                _measure(replace(self.inputs, **changes), self.path_2mass)
         for path, message in (
             (os.path.join(self.folder, "none.fits"), "none.fits"),
             (

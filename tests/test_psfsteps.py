@@ -178,7 +178,7 @@ class TestPsfMix(StepCase):
         calls = Mock()
         self.patch("psfmix", check_mix=calls.check, write_mix=calls.write)
         self.patch("psfmix", mix_id=lambda path: "ID")
-        self.patch("psfinputs", psf_inputs=calls.inputs)
+        self.patch("psfinputs", psf_inputs=calls.inputs, read_clip_log=calls.log)
         self.patch("psfwing", measure_wings=calls.wings)
         path = self.setup.path_coadd_psfmix
         Tile.build_psf_mix(self.tile, None)
@@ -188,8 +188,9 @@ class TestPsfMix(StepCase):
         calls.check.assert_called_once()
         calls.inputs.assert_called_once_with(self.path, self.exposures, "m")
         inputs, wings = calls.inputs.return_value, calls.wings.return_value
-        calls.wings.assert_called_once_with(inputs, "2mass.fits")
-        folder, log = self.setup.folders["psf"], self.setup.path_coadd_cliplog
+        calls.log.assert_called_once_with(self.setup.path_coadd_cliplog, inputs)
+        folder, log = self.setup.folders["psf"], calls.log.return_value
+        calls.wings.assert_called_once_with(inputs, "2mass.fits", log)
         calls.write.assert_called_once_with(path, inputs, folder, wings, log)
 
 

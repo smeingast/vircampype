@@ -13,7 +13,7 @@ from astropy.table import Table
 
 from vircampype.pipeline.errors import PipelineFileNotFoundError, PipelineValueError
 from vircampype.tools import psfmix
-from vircampype.tools.psfinputs import PsfInputs, detector_hdus
+from vircampype.tools.psfinputs import PsfInputs, detector_hdus, read_clip_log
 from vircampype.tools.psfmix import MixedPSF, check_mix, mix_id, read_mix, write_mix
 from vircampype.tools.satmap import saturation_map_path
 
@@ -163,7 +163,8 @@ class Files(unittest.TestCase):
 
     def write(self, **changes):
         inputs = replace(self.inputs, **changes)
-        write_mix(self.mix, inputs, self.folder, _wings(), self.cliplog)
+        clip_log = read_clip_log(self.cliplog, inputs)
+        write_mix(self.mix, inputs, self.folder, _wings(), clip_log)
 
     def check(self):
         check_mix(self.mix, self.tile, self.inputs.path_weight)
@@ -252,7 +253,8 @@ class TestKeptFile(Files):
         wings = _wings()
         wings[0].data["G"][1] = np.nan
         with self.assertRaisesRegex(PipelineValueError, r"\[SCALE\]: .*bad G"):
-            write_mix(self.mix, self.inputs, self.folder, wings, self.cliplog)
+            clip_log = read_clip_log(self.cliplog, self.inputs)
+            write_mix(self.mix, self.inputs, self.folder, wings, clip_log)
         self.assertEqual(mix_id(self.mix), before)
 
     def test_pixel_hash(self):
@@ -573,11 +575,11 @@ class TestClipLog(Files):
         wings.append(fits.BinTableHDU(wings[-1].data, name="I_003"))
         good = self.block(2, 131, 131) + self.block(3, 111, 31)
         self.coadd(*good)
-        args = self.mix, self.inputs, self.folder, wings, self.cliplog
-        write_mix(*args)
+        args = self.mix, self.inputs, self.folder, wings
+        write_mix(*args, read_clip_log(self.cliplog, self.inputs))
         self.write_cliplog(*((5 - k, x, y) for k, x, y in good))
         with self.assertRaisesRegex(PipelineValueError, "do not add up"):
-            write_mix(*args)
+            write_mix(*args, read_clip_log(self.cliplog, self.inputs))
 
     def test_log_with_few_lines(self):
         """Where SWarp rejects both of two inputs it writes x one too large, here beyond the

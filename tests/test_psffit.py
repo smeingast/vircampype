@@ -30,7 +30,7 @@ from vircampype.tools import psffit, psfmix
 from vircampype.tools.detection import build_background
 from vircampype.tools.miscellaneous import skycoord2visionsid
 from vircampype.tools.psffit import SIZE, TileFit, make_blocks, read_window, window_psf
-from vircampype.tools.psfinputs import PsfInputs, detector_hdus
+from vircampype.tools.psfinputs import PsfInputs, detector_hdus, read_clip_log
 from vircampype.tools.psfmix import write_mix
 
 NOISE, SKY = 5.0, 20.0
@@ -150,9 +150,8 @@ class SmallTile:
         self.write_mix()
 
     def write_mix(self) -> None:
-        write_mix(
-            self.path_mix, self.inputs, self.folder, self.tables, self.path_cliplog
-        )
+        clip_log = read_clip_log(self.path_cliplog, self.inputs)
+        write_mix(self.path_mix, self.inputs, self.folder, self.tables, clip_log)
 
     def strip(self, x: float, y: float, flux: float) -> None:
         """A star, and data only in the first 20 columns of tile and exposure."""
