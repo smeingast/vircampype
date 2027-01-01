@@ -4393,6 +4393,7 @@ class Tile(SkyImages):
                 mix_id=identity,
                 wing_radius=mix.wing_radius,
                 positions=positions,
+                mag5=psfcatalog.limiting_magnitude(fit.tile.name, catalog, share),
             )
             psfqc.write_residuals(
                 path=setup.path_coadd_psf_qc,

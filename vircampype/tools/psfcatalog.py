@@ -67,6 +67,7 @@ __all__ = [
     "check_catalog",
     "check_inputs",
     "halo_level",
+    "limiting_magnitude",
     "magnitude_errors",
     "photometric_floor",
     "quality_flag",
@@ -91,6 +92,7 @@ MAG_SNR = 2.5 / np.log(10)
 FLAGS = "ABCDEHX"  # QFLG
 HALO_MAX = 1.0  # QFLG H from here: the halo is as bright as the noise of the sky
 SPREAD_MAX = 0.01  # QFLG E above; 20 times the scatter of stars
+LIMIT_SNR = 5, 20  # of the stars of the limiting magnitude
 IMAGE_CARDS = ("PHOTSYS", "PSF_FWHM", "ELLIPTIC")  # of the tile, copied to the table
 STATISTICS = ("RCHI2", "FRACFLUX", "SPREAD_MODEL", "DSPREAD_MODEL")  # of crowdsource
 
@@ -601,6 +603,35 @@ def build_catalog(
     return out[[c[0] for c in PSF_COLUMNS]]
 
 
+def limiting_magnitude(name: str, catalog: Table, share: np.ndarray) -> float:
+    """
+    Magnitude (Vega) at which an isolated star has S/N 5, over the tile as a whole.
+
+    Near the limit the noise is that of the sky, S/N is proportional to the flux, and
+    every star with S/N s tells it: MAG + 2.5 log10(s / 5). This is the median of the
+    isolated stars with S/N 5 to 20. The magnitude where the median S/N of the stars in
+    the catalog falls to 5 would be too faint: near the limit only those with a noise
+    below the average are found. Without error floor, so a refresh does not change it.
+
+    Parameters
+    ----------
+    name : str
+        Tile, for errors.
+    catalog : Table
+        ``build_catalog``.
+    share : ndarray
+        Neighbor share of the rows, see ``zero_point``.
+    """
+    mag, snr = (np.asarray(catalog[c], float) for c in ("MAG", "SNR"))
+    use = np.isin(np.asarray(catalog["QFLG"]), list("ABCD")) & (share < ISO_SHARE)
+    use &= np.asarray(catalog["SUPPORT"]) > ZP_SUPPORT
+    use &= (snr >= LIMIT_SNR[0]) & (snr < LIMIT_SNR[1])
+    if not use.any():
+        low, high = LIMIT_SNR
+        raise PipelineValueError(f"{name}: no isolated star with S/N {low} to {high}")
+    return float(np.median(mag[use] + 2.5 * np.log10(snr[use] / 5)))
+
+
 def write_catalog(
     path: str,
     catalog: QTable,
@@ -612,6 +643,7 @@ def write_catalog(
     mix_id: str,
     wing_radius: float,
     positions: PositionErrors,
+    mag5: float,
 ) -> None:
     """
     Write the catalog under a temporary name and move it into place.
@@ -638,6 +670,8 @@ def write_catalog(
         Radius (px) out to which its wing law of the tile is measured.
     positions : PositionErrors
         ``calibrate_positions``.
+    mag5 : float
+        ``limiting_magnitude``.
     """
     zp, zp_err, n = zero_point
     source = "GAIA" if positions.n_floor else "DEFAULT"
@@ -647,6 +681,7 @@ def write_catalog(
         ("PSFZP", zp, "Zero point of the PSF fluxes (Vega mag)"),
         ("PSFZPERR", zp_err, "Uncertainty of PSFZP (mag)"),
         ("PSFNZP", n, "Number of stars of PSFZP"),
+        ("PSFMAG5", mag5, "S/N 5 of an isolated star in PSF fit (Vega mag)"),
         ("PSFERRV", ERROR_MODEL, "Version of the error model"),
         ("PSFFSCAL", FLUX_SCALE, "Scale of the formal flux errors"),
         ("PSFKSIG", k_sigma, "Detection noise over noise of the weight map"),

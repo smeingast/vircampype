@@ -111,6 +111,7 @@ class TestPsfCatalog(StepCase):
         calls.read_sx.return_value = Table({"X": [1.0, 2.0], "Y": [3.0, 4.0]})
         calls.zero_point.return_value = (24.9, 0.001, 345), "share", "calibrators"
         calls.build_catalog.return_value = "catalog"
+        calls.limiting_magnitude.return_value = 20.5
         calls.write_residuals.side_effect = self.residuals
         self.patch("psffit", TileFit=calls.TileFit)
         self.patch("psfinputs", psf_inputs=calls.psf_inputs)
@@ -118,7 +119,7 @@ class TestPsfCatalog(StepCase):
         for n in ("read_reference", "read_sx", "zero_point", "assign_sources"):
             self.patch("psfrows", **{n: getattr(calls, n)})
         names = ("check_inputs", "calibrate_positions", "build_catalog")
-        for n in (*names, "write_catalog"):
+        for n in (*names, "limiting_magnitude", "write_catalog"):
             self.patch("psfcatalog", **{n: getattr(calls, n)})
         for n in ("read_gaia", "write_residuals"):
             self.patch("psfqc", **{n: getattr(calls, n)})
@@ -180,7 +181,9 @@ class TestPsfCatalog(StepCase):
             mix_id="ID",
             wing_radius=270.0,
             positions="positions",
+            mag5=20.5,
         )
+        calls.limiting_magnitude.assert_called_once_with(setup.name, "catalog", "share")
         calls.write_residuals.assert_called_once_with(
             path=setup.path_coadd_psf_qc,
             catalog="catalog",

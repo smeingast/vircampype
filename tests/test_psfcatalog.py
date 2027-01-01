@@ -145,6 +145,7 @@ class Files:
             mix_id=mix_id,
             wing_radius=240.0,
             positions=POSITIONS,
+            mag5=20.5,
         )
 
 
@@ -485,7 +486,7 @@ class TestCatalog(unittest.TestCase):
             h = f[1].header
             expected = {"REFMAGLO": 12.25, "REFMAGHI": 14.5, "PSFZP": 25.0}
             expected |= {"PSFZPERR": 0.0012, "PSFERRV": 5}
-            expected |= {"PSFFSCAL": 1.07}
+            expected |= {"PSFFSCAL": 1.07, "PSFMAG5": 20.5}
             expected |= {"PSFNZP": 345, "PSFKSIG": 1.14, "PSFMIXID": "a" * 64}
             expected |= {
                 "PSFWINGR": 240,
@@ -508,6 +509,26 @@ class TestCatalog(unittest.TestCase):
                 self.assertEqual(cards, [name, tform, comment])
                 a, b = np.asarray(f[1].data[name]), np.asarray(catalog[name])
                 np.testing.assert_array_equal(a, b, name)
+
+    def test_limiting_magnitude(self):
+        """Stars over a sky of uneven noise, of which only S/N > 4 (true noise) is found:
+        the magnitude at which the average star has S/N 5. Other rows do not count."""
+        rng, n, limit = np.random.default_rng(3), 40_000, 20.0
+        mag = rng.uniform(16, 21.5, n)
+        noise = np.exp(rng.normal(0, 0.2, n))  # relative
+        snr = 5 * 10 ** (-0.4 * (mag - limit)) / noise
+        found = snr > 4
+        t = Table({"MAG": mag[found], "SNR": snr[found]})
+        t["QFLG"], t["SUPPORT"], share = "D", 1.0, np.zeros(len(t))
+        # a quarter each: extended, next to a bad pixel, next to another star
+        k = np.arange(len(t)) % 4
+        t["MAG"][k > 0] -= 2
+        t["QFLG"][k == 1], t["SUPPORT"][k == 2], share[k == 3] = "E", 0.99, 0.02
+        mag5 = psfcatalog.limiting_magnitude("T", t, share)
+        self.assertAlmostEqual(mag5, limit, delta=0.03)
+        t["QFLG"] = "X"
+        with self.assertRaisesRegex(PipelineValueError, "T: no isolated star with S/N"):
+            psfcatalog.limiting_magnitude("T", t, share)
 
     def test_columns_from_the_cards(self):
         """MAG, SNR, MAGERR and HALO made again with the cards of the written file."""
