@@ -11,6 +11,7 @@ from unittest.mock import patch
 import numpy as np
 from astropy.coordinates import SkyCoord
 from astropy.io import fits
+from astropy.table import Table
 from astropy.wcs import WCS
 
 import vircampype
@@ -80,10 +81,12 @@ class CatalogCase(ProductCase):
         files.write(self.path, files.build(rows, 0.01), 0.01, mix_id)
         self.write_qc(PROV1="T.fits", PSFMIXID=mix_id)
 
-    def write_qc(self, **cards) -> None:
-        """Of the file of the plots only the cards count here."""
-        hdu = fits.PrimaryHDU(header=fits.Header(cards))
-        hdu.writeto(self.setup.path_coadd_psf_qc, overwrite=True)
+    def write_qc(self, n: int | None = 7, **cards) -> None:
+        """Of the file of the plots only the cards and the number of rows count here."""
+        hdus = [fits.PrimaryHDU(header=fits.Header(cards))]
+        if n is not None:
+            hdus.append(fits.BinTableHDU(Table({"SHARE": np.zeros(n)}), name="ROWS"))
+        fits.HDUList(hdus).writeto(self.setup.path_coadd_psf_qc, overwrite=True)
 
     def write_mix(self, value: float) -> None:
         data = np.full((4, 4), value, "f4")
@@ -264,6 +267,9 @@ class TestResume(CatalogCase):
         ):
             self.write_qc(**cards)
             self.assertStopped(PipelineValueError, f"{message}.*reset the run")
+        for n in (6, None):  # of a fit with other rows, or without its table
+            self.write_qc(n, PROV1="T.fits", PSFMIXID=mix_id)
+            self.assertStopped(PipelineValueError, "qc.fits of another number of rows")
         os.remove(self.setup.path_coadd_psf_qc)
         self.assertStopped(PipelineValueError, "no T.psf.qc.fits.*reset the run")
 

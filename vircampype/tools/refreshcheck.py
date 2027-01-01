@@ -272,5 +272,7 @@ def compare_products(
                 if None in datasum or datasum[0] != datasum[1]:
                     problems.append(f"{label}: DATASUM {datasum[0]} -> {datasum[1]}")
                 problems += _compare_headers(a.header, b.header, _IMAGE, label)
-    problems += sdpcheck.check_batch([path for path, _, _ in products])
+    # as the finalizer: the rules of an ESO batch are not for files without PRODCATG
+    batch = [path for path, prodcatg, _ in products if prodcatg is not None]
+    problems += sdpcheck.check_batch(batch)
     return problems

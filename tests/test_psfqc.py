@@ -291,12 +291,12 @@ class TestNewPlots(unittest.TestCase):
 
     def test_share_and_calibrators_of_the_fit(self):
         """By row in the kept file, which names tile and PSF; not for another catalog."""
-        self.share = np.linspace(0, 0.5, self.N)
+        self.share = np.linspace(0, 0.5, self.N) + 0.01  # 0.01: not isolated
         self.share[3], self.calibrators[::3] = np.nan, False
         self.plot("residuals")
         path = self.path("T.psf.qc.fits")
         kept = psfqc.read_residuals(path, self.N)
-        np.testing.assert_array_equal(kept.share, self.share.astype("f4"))
+        np.testing.assert_array_equal(kept.share, self.share)  # no rounding
         np.testing.assert_array_equal(kept.calibrators, self.calibrators)
         header = fits.getheader(path)
         self.assertEqual((header["PROV1"], header["PSFMIXID"]), ("T.fits", "a" * 64))

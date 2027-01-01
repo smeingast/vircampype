@@ -560,7 +560,7 @@ def write_residuals(
     hdus[0].header["PSFMIXID"] = mix_id, "ID of the PSF mix"
     arrays = {"STAR": star, "REST": rest, "PROFILES": profiles}
     hdus += [fits.ImageHDU(a.astype("f4"), name=n) for n, a in arrays.items()]
-    rows = Table({"SHARE": share.astype("f4"), "CALIBRATOR": calibrators})
+    rows = Table({"SHARE": share, "CALIBRATOR": calibrators})  # as the fit had them
     hdus.append(fits.BinTableHDU(rows, name="ROWS"))
     with replacing(path) as tmp:
         fits.HDUList(hdus).writeto(tmp)

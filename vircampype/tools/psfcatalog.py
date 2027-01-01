@@ -735,14 +735,14 @@ def check_catalog(path: str, path_tile: str, path_mix: str, path_qc: str) -> Non
     if not os.path.isfile(path_qc):
         bad.append(f"no {qc}")
     else:
-        with named_errors(path_qc):
-            header = fits.getheader(path_qc)
-        found = header.get("PROV1"), header.get("PSFMIXID")
-        what = "tile (PROV1)", "PSF mix (PSFMIXID)"
+        with named_errors(path_qc), fits.open(path_qc) as hdul:
+            header = hdul[0].header
+            n = hdul["ROWS"].header["NAXIS2"] if "ROWS" in hdul else None
+        found = header.get("PROV1"), header.get("PSFMIXID"), n
+        expected = tile, mix, table["NAXIS2"]
+        what = "tile (PROV1)", "PSF mix (PSFMIXID)", "number of rows"
         bad += [
-            f"{qc} of another {w}"
-            for w, a, b in zip(what, found, (tile, mix))
-            if a != b
+            f"{qc} of another {w}" for w, a, b in zip(what, found, expected) if a != b
         ]
     if bad:
         raise PipelineValueError(
