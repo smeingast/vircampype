@@ -79,6 +79,28 @@ class TestClipLog(unittest.TestCase):
         self.images.build_tile()
         self.assertTrue(os.path.isfile(self.setup.path_coadd_cliplog))
 
+    def test_old_tile_that_cannot_be_removed(self):
+        """The run stops, and weight and log stay those of the old image."""
+        self.images.build_tile()
+        setup, remove = self.setup, os.remove
+        paths = (setup.path_coadd, setup.path_coadd_weight, setup.path_coadd_cliplog)
+        before = [os.stat(p).st_ino for p in paths]
+
+        def locked(path, *args, **kwargs):
+            if path == setup.path_coadd:
+                raise PermissionError(f"locked: {path}")
+            remove(path, *args, **kwargs)
+
+        setup.overwrite = True
+        with (
+            mock.patch("os.remove", locked),
+            self.assertRaisesRegex(PermissionError, "locked"),
+        ):
+            self.images.build_tile()
+        self.assertEqual([os.stat(p).st_ino for p in paths], before)
+        self.images.build_tile()
+        self.assertFalse(set(before) & {os.stat(p).st_ino for p in paths})
+
     def test_no_log_of_swarp(self):
         """The tile is not written without it."""
 

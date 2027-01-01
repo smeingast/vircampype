@@ -3748,9 +3748,10 @@ class SkyImagesResampled(SkyImagesProcessed):
 
             # Old image out, then the new clip log and weight, then the new image: an
             # interrupted replacement never leaves an old image with a new weight or log;
-            # the setup record goes to qc/
+            # an old image that cannot be removed stops here. The setup record goes to qc/
             # (move_file: across filesystems rsync publishes via a temporary name)
-            remove_file(self.setup.path_coadd)
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(self.setup.path_coadd)
             for src, dst in (
                 (path_cliplog_tmp, self.setup.path_coadd_cliplog),
                 (path_weight_out_tmp, self.setup.path_coadd_weight),
