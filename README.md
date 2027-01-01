@@ -44,7 +44,7 @@ The following tools must be installed and available in `PATH`:
 | [SExtractor](https://github.com/smeingast/sextractor/tree/feature/multi-seeing-class-star) | Source extraction (requires the vircampype fork: multi-seeing CLASS_STAR, `WINPOS_SIGMAP` window cap) |
 | [SCAMP](https://github.com/astromatic/scamp) | Astrometric calibration |
 | [SWarp](https://github.com/astromatic/swarp) | Image resampling and coaddition |
-| [PSFEx](https://github.com/astromatic/psfex) | PSF modelling (completeness testing) |
+| [PSFEx](https://github.com/astromatic/psfex) | PSF modelling (completeness testing, PSF photometry of the tile) |
 | [SkyMaker](https://github.com/astromatic/skymaker) | Artificial image generation (completeness testing) |
 
 **Important:** This pipeline requires a [modified SExtractor build](https://github.com/smeingast/sextractor/tree/feature/multi-seeing-class-star) that supports multi-seeing CLASS_STAR output. The upstream astromatic SExtractor will **not** work (classification runs for every source list). The pipeline verifies this at every start and will raise an error if the installed binary lacks multi-seeing support. The same fork (commit `92c4243`, pinned in the Dockerfile) adds the `WINPOS_SIGMAP` parameter used by `sex_winpos_cap` (with that option on, the pipeline checks for it at startup as well) and fixes the missing factor 2 in the pixel-to-world transform of second moments (upstream PR astromatic/sextractor#101), which biased AWIN/BWIN/THETAWIN_WORLD and thus ELLIPTICITY on rotated tiles. The Docker image includes the correct build, and SCAMP, SWarp, PSFEx and SkyMaker are pinned to commits there as well. Products record the version (`SEXVERS`, `SCAMPVER`, `SWARPVER`, `PSFEXVER`) and the sha256 of each tool binary (`SEXSHA`, `SCAMPSHA`, `SWARPSHA`, `PSFEXSHA`).
@@ -183,7 +183,7 @@ Processes raw science frames through to final co-added products:
 5. **Astrometry (SCAMP)** — astrometric calibration against Gaia DR4 (see [Gaia DR4 reference stars](#gaia-dr4-reference-stars))
 6. **Photometry (2MASS)** — photometric zero-point calibration, with a data-driven bright limit for the reference stars
 7. **Illumination correction** — variable or constant illumination correction map. The spatial shape is fitted to `MAG_AUTO`; one shift per illumination correction group (normally one exposure; `PYPE IC LEVEL`) sets the map to the level of the aperture-corrected magnitudes (6 px aperture plus one 6 to 24 px aperture correction per exposure, `PYPE IC APCOR`)
-8. **Resampling (SWarp)** — resamples exposures to a common grid
+8. **Resampling (SWarp)** — resamples exposures to a common grid; with `build_psf_photometry` PSFEx then makes a PSF model of every detector of every resampled exposure
 9. **Pawprints** — optional single-exposure products from the resampled pawprints (`build_pawprints`): one MEF with 16 detector extensions per raw exposure plus its weight map, `products/pawprints/<name>_NN.pawprint.fits`
 10. **Stacks / Tile** — co-adds resampled images into per-offset stacks and a final tile `<name>.fits` with its weight `<name>.weight.fits` and exact exposure map `<name>.expmap.fits`. All coadds are clipped means (SWarp `CLIPPED`, `CLIP_SIGMA` 3, `CLIP_AMPFRAC` 2.5): star flux is kept where exposures with different seeing overlap; where only two exposures overlap, outliers are not removed (see the image-count map and `NIMG`)
     - **Background keywords** — `BACKMODE`, `BACKSIG` and `BACKSKEW` in every pawprint, stack and tile are medians over meshes of 256 × 256 pixels. Each mesh is clipped at ± 3 sigma around its median, as in SExtractor and SWarp. The background of a mesh is 2.5 × median − 1.5 × mean, or the median in crowded meshes; its sigma is the standard deviation of the remaining pixels; its skew is (mean − median) / sigma. A mesh is used if at least 50% of its area has finite pixels with weight > 0
@@ -284,8 +284,8 @@ path_pype/
     │   ├── basic/                  # Basic-calibrated pawprint images
     │   ├── final/                  # Final-calibrated pawprint images
     │   ├── illumcorr/              # Illumination correction maps
-    │   ├── psf/                    # PSFEx models of the stacks (with build_stacks and build_psf_photometry)
-    │   ├── resampled/              # Resampled pawprint images
+    │   ├── psf/                    # PSFEx models of the resampled exposures and their PSF stars (with build_psf_photometry)
+    │   ├── resampled/              # Resampled pawprint images, clip log of the tile (<name>.clip.log)
     │   └── statistics/             # Statistics images (exptime, nimg, astrms, astrms_corr, mjd; WINVAR headers with sex_winpos_cap)
     ├── products/
     │   ├── pawprints/              # Single-exposure pawprint products and source lists (optional)
@@ -303,7 +303,7 @@ path_pype/
     │   │   └── <name>.psf.quality.pdf     # RCHI2 and FRACFLUX of the fit
     │   ├── sky/
     │   ├── illumcorr/
-    │   ├── psf/                    # PSF diagnostic plots and PSFEx checkplots
+    │   ├── psf/                    # PSF diagnostic plots, PSFEx checkplots, with build_psf_photometry <name>.psf.models.png
     │   └── completeness/           # Completeness QC plots and FITS image
     └── temp/                       # Temporary files and pipeline status
         └── completeness/           # Completeness sub-tiles, PSF models, checkpoints
@@ -361,7 +361,8 @@ A tile must have 1424 px or more in x and in y.
 |---|---|
 | `products/tile/<name>.psf.sources.fits` | the catalog, in the layout of an ESO source list |
 | `products/tile/<name>.psf.qc.fits` | what the QC plots need of the model and sky of the fit: map of the tile without sky and fitted sources in bins of 32 px, median image and radial profiles of stars. The full images are deleted after the fit. And for every row of the catalog the flux share of its neighbors and if it is a star of the zero point |
-| `products/tile/<name>.psfmix.fits` | the PSF of the tile: PSF models, weights and positions of the stacks and the measured PSF wings of the stacks and the tile. Keep it: the catalog can then be made again without the stacks |
+| `products/tile/<name>.psfmix.fits` | the PSF of the tile: PSF models, weights and positions of all detectors of the exposures, and the measured PSF wings of the exposures and the tile. The cards `EXP001`, `EXP002`, ... name the exposures. 0.4 to 1 GB per tile. Keep it: the catalog can then be made again without the exposures |
+| `qc/psf/<name>.psf.models.png` | FWHM, ellipticity and number of accepted stars of the PSF model of every detector and exposure |
 | `qc/photometry/<name>.psf.phot.1D.pdf` | difference to 2MASS, as for SX |
 | `qc/photometry/<name>.psf.compare.pdf` | difference to the SX magnitudes, and the tile without sky and fitted sources |
 | `qc/photometry/<name>.psf.residuals.pdf` | median image and radial profile of up to 2000 isolated stars in the magnitude range of the calibration, before and after the fit is subtracted. The band spans the 16th to 84th percentile |
@@ -374,8 +375,19 @@ A tile must have 1424 px or more in x and in y.
 
 Clean sources are those with `QFLG` A, B or C. The other plots use all rows with a measurement (`QFLG` not X); the stars of `residuals` are those with `QFLG` A to D, so that they do not change with the error floor.
 
-With `build_stacks: true` the PSF is made anew from the stacks of the run, without it the `psfmix` file of an earlier
-run is used; it must belong to the tile. `archive` keeps uncompressed all that is needed to make the catalog and its plots
+**PSF of the tile.** At every place of the tile the PSF is the mean of the PSF models of the exposures that are there, with
+their weights in the coadd. It is made from the exposures and not from stacks of them, because a pixel of a stack can have
+fewer exposures than the pixels next to it and then another PSF, which one smooth model per detector of a stack does not
+follow. Stacks are not needed (`build_stacks` can be off). The coadd rejects outlying pixels of single exposures. SWarp lists
+them in the clip log, `processing/resampled/<name>.clip.log`, and their weight in the PSF is 0. The fit stops if the weights
+of the exposures do not add up to the weight of the tile.
+
+The step `psf_models_resampled` makes the PSF models, and `psf_mix_tile` makes the `psfmix` file, both from the resampled
+exposures. If these are gone (after `archive` or a clean-up), the `psfmix` file of the run is checked and used; it must
+belong to the tile. If only some of them are gone, the run stops. A tile without clip log, or a `psfmix` file of an older
+version, stops the run at its start: reset it from `tile`.
+
+`archive` keeps uncompressed all that is needed to make the catalog and its plots
 again from that file: the three FITS files above, the tile with its weight, its detection background, saturation map and
 maps of epoch, exposure time and number of exposures (`.mjd.eff`, `.exptime`, `.nimg`), and the source list.
 
@@ -385,7 +397,7 @@ made again without a fit. A resumed run stops at its start if a finished catalog
 if the catalog is damaged (checksums) or has other columns, or if one of them is of another tile, PSF (`PSFMIXID`) or
 version of the error model (`PSFERRV`).
 
-**PSF models.** PSFEx makes one model per detector and stack from unsaturated stars; at least 50 are needed. In sharp
+**PSF models.** PSFEx makes one model per detector and exposure from unsaturated stars; at least 50 are needed. In sharp
 images (FWHM up to 2.3 px) PSFEx leaves rings around the core. The median difference between the bright stars and the model
 is then added to the model, if there are 200 stars with S/N of 50 or more, and 30 of them at each of the four half-pixel
 positions of the star centers. The card `PSFCORR` in the PSFEx file says if a model is corrected; the log gives the reason if
