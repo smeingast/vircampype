@@ -418,6 +418,10 @@ class TestExpectedProducts(unittest.TestCase):
             ],
         )
         self.assertTrue(setup.path_coadd_sources.endswith("TestSetup.sources.fits"))
+        setup.build_psf_photometry = True
+        psf = (setup.path_coadd_psf_sources, None, ())  # no PRODCATG
+        products = expected_products(types.SimpleNamespace(setup=setup))
+        self.assertEqual(products, [*tile, psf])
 
         setup = make_test_setup(self._tmp.name, build_stacks=True)
         stacks = [

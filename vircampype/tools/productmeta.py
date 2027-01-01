@@ -31,6 +31,9 @@ from vircampype.tools.gaiatools import GAIA_RELEASE
 log = logging.getLogger(__name__)
 
 Card = tuple[str, object, str]  # (keyword, value, comment)
+# (path, PRODCATG or None, ASSONi basenames). None: sealed as the others, but not an ESO
+# product by itself, so without PRODCATG and the sdpcheck of its layout.
+Product = tuple[str, str | None, tuple[str, ...]]
 
 # Raw TELESCOP values ESO's validator rejects, and the archive value (batch 23808)
 ESO_TELESCOPES = {"VISTA": "ESO-VISTA"}
@@ -273,11 +276,13 @@ def set_cards(
     log.debug(f"Wrote {len(cards)} cards to {path} [HDU {hdu}]")
 
 
-def expected_products(pipeline) -> list[tuple[str, str, tuple[str, ...]]]:
+def expected_products(pipeline) -> list[Product]:
     """Products the setup delivers: (path, PRODCATG, ASSONi basenames), batch order.
 
-    Order: tile, its weight and exposure map, source list, then every stack and
-    pawprint with its weight and source list.
+    Order: tile, its weight and exposure map, source list, PSF catalog, then every stack
+    and pawprint with its weight and source list. The PSF catalog has no PRODCATG: as
+    SCIENCE.SRCTBL it would need PHOTZP, PHOTZPER, ABMAGLIM and ABMAGSAT of the image,
+    which are those of the SExtractor magnitudes and wrong for its own.
     """
     setup = pipeline.setup
     products = []
@@ -290,6 +295,8 @@ def expected_products(pipeline) -> list[tuple[str, str, tuple[str, ...]]]:
             (expmap, "ANCILLARY.EXPMAP", ()),
             (setup.path_coadd_sources, "SCIENCE.SRCTBL", ()),
         ]
+    if setup.build_psf_photometry:
+        products.append((setup.path_coadd_psf_sources, None, ()))
     for flag, attr in (
         (setup.build_stacks, "stacks"),
         (setup.build_pawprints, "pawprints"),
@@ -307,7 +314,7 @@ def expected_products(pipeline) -> list[tuple[str, str, tuple[str, ...]]]:
 
 
 # Products whose PROCSOFT/PROCCOMM name the vircampype version that sealed them
-_SOFTWARE_STAMPED = ("SCIENCE.IMAGE", "SCIENCE.MEFIMAGE", "SCIENCE.SRCTBL")
+_SOFTWARE_STAMPED = ("SCIENCE.IMAGE", "SCIENCE.MEFIMAGE", "SCIENCE.SRCTBL", None)
 
 
 def software_cards(primary: fits.Header) -> list[Card]:
@@ -338,12 +345,13 @@ def finalize_products(pipeline) -> None:
     finalize_files(expected_products(pipeline))
 
 
-def finalize_files(products: list[tuple[str, str, tuple[str, ...]]]) -> None:
+def finalize_files(products: list[Product]) -> None:
     """Check, then seal products with identity cards and checksums, then check again.
 
     ``products`` holds (path, PRODCATG, ASSONi basenames) in batch order (images before
     their source lists). Nothing is written unless every file passes ``sdpcheck`` with
-    ``final=False`` and every HDU has header space for its checksums. ``set_cards``
+    ``final=False`` (without PRODCATG: its checksums, if it has some) and every HDU has
+    header space for its checksums. ``set_cards``
     removes the checksums in every HDU of the file it edits, so after the identity
     cards each HDU gets fresh ones. DATE (UTC, the time of sealing) goes
     into every primary: ESO's validator requires it for the science categories.
@@ -357,7 +365,8 @@ def finalize_files(products: list[tuple[str, str, tuple[str, ...]]]) -> None:
     # sealed products are never silently re-sealed).
     problems = []
     for path, prodcatg, _ in products:
-        problems += sdpcheck.check_product(path, prodcatg, final=False)
+        if prodcatg is not None:
+            problems += sdpcheck.check_product(path, prodcatg, final=False)
         problems += sdpcheck.verify_checksums(path)
     if problems:
         raise PipelineError("Products fail the Phase 3 check:\n" + "\n".join(problems))
@@ -371,7 +380,9 @@ def finalize_files(products: list[tuple[str, str, tuple[str, ...]]]) -> None:
     short = []
     date = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%S")
     for path, prodcatg, asson in products:
-        cards = [("PRODCATG", prodcatg, "Data product category")]
+        cards = []
+        if prodcatg is not None:
+            cards += [("PRODCATG", prodcatg, "Data product category")]
         cards += [
             (f"ASSON{i}", name, "Associated file") for i, name in enumerate(asson, 1)
         ]
@@ -416,11 +427,12 @@ def finalize_files(products: list[tuple[str, str, tuple[str, ...]]]) -> None:
     paths = [path for path, _, _ in products]
     problems = []
     for path, prodcatg, _ in products:
-        problems += sdpcheck.check_product(path, prodcatg)
+        if prodcatg is not None:
+            problems += sdpcheck.check_product(path, prodcatg)
     problems += sdpcheck.check_batch(paths)
     if problems:
         raise PipelineError(
             "Finalized products fail the check:\n" + "\n".join(problems)
         )
     for path, prodcatg, _ in products:
-        log.info(f"Finalized {os.path.basename(path)} ({prodcatg})")
+        log.info(f"Finalized {os.path.basename(path)} ({prodcatg or 'no PRODCATG'})")

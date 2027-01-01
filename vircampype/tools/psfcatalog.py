@@ -37,6 +37,7 @@ from vircampype.tools.psfinputs import (
     read_band,
     replacing,
 )
+from vircampype.tools.psfmix import mix_id
 from vircampype.tools.psfrows import (
     FLUX_SCALE,
     ISO_SHARE,
@@ -63,11 +64,13 @@ __all__ = [
     "PositionErrors",
     "build_catalog",
     "calibrate_positions",
+    "check_catalog",
     "check_inputs",
     "halo_level",
     "magnitude_errors",
     "photometric_floor",
     "quality_flag",
+    "refresh_catalog",
     "write_catalog",
 ]
 
@@ -671,6 +674,27 @@ def write_catalog(
             image_cards=IMAGE_CARDS,
         )
     log.info(f"Written: {path}")
+
+
+def check_catalog(path: str, path_tile: str, path_mix: str) -> None:
+    """
+    Stops if a catalog that the status calls finished is missing, is not a PSF catalog of
+    this version (e.g. the SExtractor source list under its name), or is of another tile
+    or another kept file: then the fit has to be made again.
+    """
+    with named_errors(path):
+        with fits.open(path) as hdul:
+            primary, table = (hdu.header for hdu in hdul[:2])
+            names = tuple(hdul[1].columns.names)
+        found = names, primary["PROV1"], table.get("PSFERRV"), table.get("PSFMIXID")
+        expected = tuple(c[0] for c in PSF_COLUMNS), os.path.basename(path_tile)
+        expected += ERROR_MODEL, mix_id(path_mix)
+        what = "columns", "tile (PROV1)", "error model (PSFERRV)", "PSF mix (PSFMIXID)"
+        if bad := [w for w, a, b in zip(what, found, expected, strict=True) if a != b]:
+            raise PipelineValueError(
+                f"not the PSF catalog of this tile, other {', '.join(bad)}: reset the run "
+                f"from 'psf_photometry_tile'"
+            )
 
 
 def refresh_catalog(path: str, floor: float | None) -> None:

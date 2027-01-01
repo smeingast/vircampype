@@ -209,6 +209,7 @@ class TestResumeCheck(GuardCase):
             log=logging.getLogger("test"),
             process_raw_basic=mock.Mock(side_effect=Reached),
             check_psf_mix=mock.Mock(),
+            check_psf_catalog=mock.Mock(),
             _paths_scamp_headers=[path_ahead],
             raw_science=mock.Mock(n_data_hdu=[2]),
             _path_archive_marker=self.marker,

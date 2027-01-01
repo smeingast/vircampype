@@ -267,6 +267,7 @@ class TestRefreshPhotometry(unittest.TestCase):
     def _pipeline(self):
         folder = self.folder
         setup = types.SimpleNamespace(
+            name="tile",
             build_pawprints=False,
             build_stacks=False,
             build_tile=True,
@@ -276,7 +277,7 @@ class TestRefreshPhotometry(unittest.TestCase):
             photometric_error_floor=FLOOR_NEW,
             psf_photometric_error_floor=0.03,
             qc_plots=True,
-            folders={"qc": folder, "qc_astrometry": folder},
+            folders={"qc": folder, "qc_astrometry": folder, "qc_photometry": folder},
         )
         self.old = [
             f"{folder}tile.sources.fits",
@@ -296,10 +297,16 @@ class TestRefreshPhotometry(unittest.TestCase):
         pipeline = types.SimpleNamespace(
             setup=setup,
             status=types.SimpleNamespace(
-                public_catalog=True, psf_photometry_tile=False
+                public_catalog=True,
+                psf_photometry_tile=False,
+                qc_psf_photometry_tile=False,
             ),
             sources_tile_cal=catalogs,
-            tile=types.SimpleNamespace(paths_full=[f"{folder}tile.fits"]),
+            tile=types.SimpleNamespace(
+                paths_full=[f"{folder}tile.fits"],
+                plot_qc_psf_photometry=unittest.mock.Mock(),
+            ),
+            check_psf_catalog=unittest.mock.Mock(),
             build_qc_summary=unittest.mock.Mock(),
             finalize_products=unittest.mock.Mock(),
         )
@@ -323,20 +330,32 @@ class TestRefreshPhotometry(unittest.TestCase):
         pipeline.finalize_products.assert_called_once()
 
     def test_refreshes_psf_catalog(self):
-        """After the cards of the tile; refused if it is not finished."""
+        """Checked before anything is written, changed after the cards of the tile, its
+        plots made again after the source list; refused if it is not finished."""
         pipeline, catalogs = self._pipeline()
         pipeline.setup.build_psf_photometry = True
-        with self.assertRaisesRegex(PipelineValueError, r"psf_photometry_tile not"):
-            Pipeline.refresh_photometry(pipeline)
+        for step in ("psf_photometry_tile", "qc_psf_photometry_tile"):
+            with self.assertRaisesRegex(PipelineValueError, rf"{step} not"):
+                Pipeline.refresh_photometry(pipeline)
+            setattr(pipeline.status, step, True)
         catalogs.write_photometric_cards.assert_not_called()
-        pipeline.status.psf_photometry_tile = True
+        plot = f"{self.folder}tile.psf.phot.1D.pdf"
+        open(plot, "w").close()
+        pipeline.tile.plot_qc_psf_photometry.side_effect = lambda: self.assertFalse(
+            os.path.exists(plot)
+        )
         calls = unittest.mock.Mock()
+        calls.attach_mock(pipeline.check_psf_catalog, "check")
         calls.attach_mock(catalogs.write_photometric_cards, "cards")
+        calls.attach_mock(catalogs.build_public_catalog, "sources")
+        calls.attach_mock(pipeline.tile.plot_qc_psf_photometry, "plots")
+        calls.attach_mock(pipeline.finalize_products, "seal")
         with unittest.mock.patch(
             "vircampype.tools.psfcatalog.refresh_catalog", calls.refresh
         ):
             Pipeline.refresh_photometry(pipeline)
-        self.assertEqual([c[0] for c in calls.mock_calls], ["cards", "refresh"])
+        order = ["check", "cards", "refresh", "sources", "plots", "seal"]
+        self.assertEqual([c[0] for c in calls.mock_calls], order)
         calls.refresh.assert_called_once_with(
             path=pipeline.setup.path_coadd_psf_sources, floor=0.03
         )

@@ -131,7 +131,9 @@ class Files:
             survey="SURVEY",
         )
 
-    def write(self, path: str, catalog, floor: float = 0.01) -> None:
+    def write(
+        self, path: str, catalog, floor: float = 0.01, mix_id: str = "a" * 64
+    ) -> None:
         write_catalog(
             path=path,
             catalog=catalog,
@@ -140,7 +142,7 @@ class Files:
             limits=self.reference.limits,
             zero_point=(25.0, 0.0012, 345),
             k_sigma=1.14,
-            mix_id="a" * 64,
+            mix_id=mix_id,
             wing_radius=240.0,
             positions=POSITIONS,
         )

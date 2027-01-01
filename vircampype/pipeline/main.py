@@ -1701,7 +1701,8 @@ class Pipeline:
             self.update_status(qc_summary=True)
 
     def finalize_products(self):
-        """Check and seal every Phase 3 product (PRODCATG, ASSONi, checksums).
+        """Check and seal every product (PRODCATG, ASSONi, checksums); the PSF catalog
+        gets no PRODCATG.
 
         Not a status step: it is idempotent and runs at the end of every run, after the
         last header edit.
@@ -1721,12 +1722,13 @@ class Pipeline:
         delivered product family (pawprints, stacks, tile, as built) the
         photometric cards are recomputed from the existing calibrated catalogs and
         written into the images; every card but PHOTZPER must keep its value. Then
-        the source lists (PHOTIERR, MAGERR, QFLG), the ZP and Gaia QC plots and
-        the QC summary are deleted and built again, the PSF catalog gets its new
-        PHOTIERR, MAGERR and QFLG, and all products are sealed again
+        the source lists (PHOTIERR, MAGERR, QFLG), the ZP and Gaia QC plots,
+        those of the PSF catalog and the QC summary are deleted and built again, the PSF
+        catalog gets its new PHOTIERR, MAGERR and QFLG (no new fit), and all products
+        are sealed again
         (PROCSOFT/PROCCOMM of this version, the original ones kept in
-        ORIGSOFT/ORIGCOMM). The status, SExtractor, the calibrated tables, completeness, statistics and
-        classification are not touched, and no pixel data are written. Safe to run
+        ORIGSOFT/ORIGCOMM). The status, SExtractor, the calibrated tables,
+        completeness, statistics and classification are not touched, and no pixel data are written. Safe to run
         again after an interruption.
 
         Raises
@@ -1743,6 +1745,7 @@ class Pipeline:
                 (self.setup.build_stacks, "public_catalog_stacks"),
                 (self.setup.build_tile, "public_catalog"),
                 (self.setup.build_psf_photometry, "psf_photometry_tile"),
+                (self.setup.build_psf_photometry, "qc_psf_photometry_tile"),
             )
             if flag
         ]
@@ -1755,6 +1758,7 @@ class Pipeline:
                 "refresh only finished runs",
                 logger=log,
             )
+        self.check_psf_catalog()
         log.info(
             "Refreshing photometry with photometric_error_floor="
             f"{self.setup.photometric_error_floor}, psf_photometric_error_floor="
@@ -1796,6 +1800,10 @@ class Pipeline:
                     for p in sources
                     for kind in ("refscatter", "pixerror1d")
                 ]
+        if self.setup.build_psf_photometry:
+            # Plots select by MAGERR or QFLG
+            folder = glob.escape(self.setup.folders["qc_photometry"])
+            paths += glob.glob(f"{folder}{glob.escape(self.setup.name)}.psf.*.pdf")
         for path in paths:
             if os.path.isfile(path):
                 os.remove(path)
@@ -1807,6 +1815,8 @@ class Pipeline:
             )
             if zp_plot and self.setup.qc_plots:
                 catalogs.plot_qc_astrometry_scatter()
+        if self.setup.build_psf_photometry and self.setup.qc_plots:
+            self.tile.plot_qc_psf_photometry()  # reads the source list, too
 
         self.build_qc_summary(force=True)
         self.finalize_products()
@@ -1852,6 +1862,19 @@ class Pipeline:
         from vircampype.tools.psfmix import verify_mix
 
         verify_mix(self.setup.path_coadd_psfmix, self.setup.name)
+
+    def check_psf_catalog(self):
+        """A PSF catalog that the status calls finished must be there and be that of this
+        tile, its kept PSF and this version: stop at once if not."""
+        if not (self.setup.build_psf_photometry and self.status.psf_photometry_tile):
+            return
+        from vircampype.tools.psfcatalog import check_catalog
+
+        check_catalog(
+            path=self.setup.path_coadd_psf_sources,
+            path_tile=self.setup.path_coadd,
+            path_mix=self.setup.path_coadd_psfmix,
+        )
 
     @pipeline_step("psf_mix_tile", message="TILE PSF")
     def psf_mix_tile(self):
@@ -2040,6 +2063,7 @@ class Pipeline:
         # astrometry was made with another Gaia release or cut
         self.check_gaia_reference()
         self.check_psf_mix()
+        self.check_psf_catalog()
 
         # Basic processing
         self.process_raw_basic()

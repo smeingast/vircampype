@@ -10,6 +10,9 @@ from what the refresh may change:
 - Source lists: identical rows and columns except MAGERR and QFLG. MAGERR must be the
   old one with the old floor (PHOTIERR) replaced by the new one in quadrature, and
   QFLG the grade of the new MAGERR. PHOTIERR must equal the setup's floor.
+- PSF catalog: identical rows and columns except MAGERR and QFLG. MAGERR must follow
+  from SNR and PHOTIERR, QFLG must be the grade of the new MAGERR, but X, H and E stay.
+  PHOTIERR must equal ``psf_photometric_error_floor`` (or the default of the band).
 - PROCSOFT/PROCCOMM of every science product name the running version, and all
   checksums verify.
 """
@@ -23,7 +26,9 @@ from astropy.io import fits
 import vircampype
 from vircampype.tools import sdpcheck
 from vircampype.tools.photometry import matched_aperture_zp
-from vircampype.tools.productmeta import expected_products, vircampype_commit
+from vircampype.tools.productmeta import Product, expected_products, vircampype_commit
+from vircampype.tools.psfcatalog import photometric_floor
+from vircampype.tools.psfinputs import read_band
 from vircampype.tools.tabletools import QFLG_MAGERR_LIMITS, quality_grade
 
 log = logging.getLogger(__name__)
@@ -66,14 +71,9 @@ def _compare_sources(old_hdul, new_hdul, floor_old, floor_new, where) -> list[st
         label = f"{where}[{index}]"
         problems += _compare_headers(old.header, new.header, _SOURCES_TABLE, label)
         a, b = old.data, new.data
+        problems += _compare_columns(a, b, label)
         if len(a) != len(b) or a.dtype.names != b.dtype.names:
-            problems.append(
-                f"{label}: rows/columns changed ({len(a)} -> {len(b)} rows)"
-            )
             continue
-        for name in a.dtype.names:
-            if name not in _CHANGED_COLUMNS and not _equal(a[name], b[name]):
-                problems.append(f"{label}: column {name} changed")
         magerr_old = a["MAGERR"].astype(float)
         magerr_new = b["MAGERR"].astype(float)
         predicted = np.sqrt(
@@ -94,6 +94,47 @@ def _compare_sources(old_hdul, new_hdul, floor_old, floor_new, where) -> list[st
             problems.append(f"{label}: {bad.sum()} QFLG values not the MAGERR grade")
         changed = np.char.strip(a["QFLG"].astype(str)) != qflg
         log.info(f"{label}: {changed.sum()} of {len(b)} QFLG changed")
+    return problems
+
+
+def _compare_columns(a: fits.FITS_rec, b: fits.FITS_rec, label: str) -> list[str]:
+    """Columns that the refresh leaves alone, or the rows or names if those differ."""
+    if len(a) != len(b) or a.dtype.names != b.dtype.names:
+        return [f"{label}: rows/columns changed ({len(a)} -> {len(b)} rows)"]
+    return [
+        f"{label}: column {name} changed"
+        for name in a.dtype.names
+        if name not in _CHANGED_COLUMNS and not _equal(a[name], b[name])
+    ]
+
+
+def _compare_psf(old_hdul, new_hdul, floor: float | None, where: str) -> list[str]:
+    """PSF catalog; ``floor`` as in the setup, None: default of the band."""
+    primary, label = new_hdul[0].header, f"{where}[1]"
+    floor = photometric_floor(floor, read_band(primary, where))
+    problems = _compare_headers(old_hdul[0].header, primary, _SOURCES_PRIMARY, where)
+    if primary.get("PHOTIERR") != floor:
+        problems.append(
+            f"{where}: PHOTIERR {primary.get('PHOTIERR')}, expected {floor}"
+        )
+    old, new = old_hdul[1], new_hdul[1]
+    problems += _compare_headers(old.header, new.header, _SEALING, label)
+    a, b = old.data, new.data
+    if changed := _compare_columns(a, b, label):
+        return problems + changed
+    snr = b["SNR"].astype(float)
+    snr[~(snr > 0)] = np.nan
+    predicted = np.hypot(2.5 / np.log(10) / snr, floor)
+    bad = ~np.isclose(b["MAGERR"], predicted, rtol=_MAGERR_RTOL, atol=0, equal_nan=True)
+    if bad.any():
+        problems.append(f"{label}: {bad.sum()} MAGERR values do not follow from SNR")
+    before, after = (np.asarray(t["QFLG"]) for t in (a, b))
+    kept = np.isin(before, ("X", "H", "E"))
+    grade = quality_grade(b["MAGERR"], np.zeros(len(b), bool))
+    bad = after != np.where(kept, before, grade)
+    if bad.any():
+        problems.append(f"{label}: {bad.sum()} QFLG values not as expected")
+    log.info(f"{label}: {(before != after).sum()} of {len(b)} QFLG changed")
     return problems
 
 
@@ -144,30 +185,34 @@ def check_refresh(pipeline, reference: str) -> list[str]:
         root=setup.folders["object"],
         reference=reference,
         floor=setup.photometric_error_floor,
+        psf_floor=setup.psf_photometric_error_floor,
     )
     return problems + _photzper_problems(pipeline)
 
 
 def compare_products(
-    products: list[tuple[str, str, tuple[str, ...]]],
+    products: list[Product],
     root: str,
     reference: str,
     floor: float,
+    psf_floor: float | None = None,
 ) -> list[str]:
     """
     Compare refreshed products with their copies before the refresh.
 
     Parameters
     ----------
-    products : list[tuple[str, str, tuple[str, ...]]]
+    products : list[Product]
         (path, PRODCATG, ASSONi) of the refreshed products, as for
-        ``finalize_files``.
+        ``finalize_files``. Without PRODCATG: the PSF catalog.
     root : str
         Folder the product paths are relative to.
     reference : str
         Folder holding the copies before the refresh at the same relative paths.
     floor : float
-        The new photometric error floor (PHOTIERR).
+        The new photometric error floor (PHOTIERR) of the source lists.
+    psf_floor : float | None, optional
+        That of the PSF catalog, None: the default of the band.
 
     Returns
     -------
@@ -192,10 +237,13 @@ def compare_products(
                 problems.append(f"{where}: {len(old)} -> {len(new)} HDUs")
                 continue
             primary = new[0].header
-            if prodcatg.startswith("SCIENCE."):
+            if prodcatg is None or prodcatg.startswith("SCIENCE."):
                 software = (primary.get("PROCSOFT"), primary.get("PROCCOMM"))
                 if software != (procsoft, proccomm):
                     problems.append(f"{where}: PROCSOFT/PROCCOMM {software}")
+            if prodcatg is None:
+                problems += _compare_psf(old, new, psf_floor, where)
+                continue
             if prodcatg == "SCIENCE.SRCTBL":
                 floor_old = old[0].header.get("PHOTIERR")
                 if primary.get("PHOTIERR") != floor_new:
